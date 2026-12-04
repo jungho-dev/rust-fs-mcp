@@ -22,14 +22,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-const INSTRUCTIONS_HEAD: &str = "Use rust-fs-mcp for local filesystem, search, git, and web work (URL fetch, HTML extraction, file download).";
-const INSTRUCTIONS_TAIL: &str = "Find paths by name, extension, size, or mtime with path-find; replace by regex or ast-grep pattern with file-replace (all-or-nothing; dryRun:true previews the diff); compare files without git with file-diff.\nBatch-first rule: when one task needs multiple file, directory, search, git, or URL operations of the same kind, put every item into one rust-fs-mcp tool call instead of calling the same tool repeatedly.\nKeep read batches near 3-8 files per call and split larger sets; oversized results are truncated per item, never hard-rejected.\nUse absolute paths; relative paths resolve against the server working directory.\nFor large arguments, pass a UTF-8 JSON file as {\"args_path\":\"ABSOLUTE_PATH\"} on any tool.";
+const INSTRUCTIONS_HEAD: &str = "Use rust-fs-mcp for local filesystem, search, git, and web work (web search, URL fetch, HTML extraction, file download).";
+const INSTRUCTIONS_TAIL: &str = "Find paths by name, extension, size, or mtime with path-find; replace by regex or ast-grep pattern with file-replace (all-or-nothing; dryRun:true previews the diff); compare files without git with file-diff.\nBatch-first rule: when one task needs several same-kind file, directory, search, git, or URL operations, put every item in one rust-fs-mcp tool call instead of repeating the tool.\nKeep read batches near 3-8 files per call, splitting larger sets; oversized results truncate per item, never hard-reject.\nUse absolute paths; relative paths resolve against the server working directory.\nFor large arguments, pass a UTF-8 JSON file as {\"args_path\":\"ABSOLUTE_PATH\"} on any tool.";
 // sqlite-query 안내 (항상)
 const INSTRUCTIONS_SQLITE: &str = "Run SQL on a local SQLite file with sqlite-query instead of the sqlite3 shell: reads, writes, and multi-statement scripts; readOnly:true for databases another process writes, transaction:true for all-or-nothing writes.";
 // [mysql] 설정 시 추가 안내
 const INSTRUCTIONS_MYSQL: &str = "Query the configured MySQL server with mysql-query: one read-only statement per call, schema reads (SHOW, DESCRIBE) before any SELECT, and a small LIMIT on every SELECT.";
 // [redis] 설정 시 추가 안내
-const INSTRUCTIONS_REDIS: &str = "Run Redis commands on a config.toml target with redis-command: argv arrays, SCAN with scanAll:true instead of KEYS on large keyspaces, and the db argument instead of SELECT; writes and deletes apply at once, so read before you change.";
+const INSTRUCTIONS_REDIS: &str = "Run Redis commands on a config.toml target with redis-command: argv arrays, SCAN with scanAll:true instead of KEYS on large keyspaces, and the db argument instead of SELECT; writes and deletes apply at once, so read before changing.";
 // RFC 5424 로그 레벨
 const LOG_LEVELS: &[&str] = &[
     "debug",
@@ -391,25 +391,25 @@ fn initialize_result(request: &Value, host: ClientHost) -> Value {
 fn server_instructions(host: ClientHost) -> String {
     let routing = match host {
         ClientHost::Codex => {
-            "Prefer rust-fs-mcp over shell reads, listing, search, git, and curl/wget through exec_command; apply_patch stays the route for edits and web_search for search-engine queries."
+            "Prefer rust-fs-mcp over shell reads, listing, search, git, and curl/wget through exec_command; web-search over web_search for search-engine queries; apply_patch stays the route for edits."
         }
         ClientHost::VsCode => {
-            "Prefer rust-fs-mcp over #read/readFile, #search/textSearch, #search/listDirectory, and #web/fetch for raw URL bodies; #edit/editFiles stays the route for edits and #search/codebase for semantic search."
+            "Prefer rust-fs-mcp over #read/readFile, #search/textSearch, #search/listDirectory, and #web/fetch for raw URL bodies, and web-search for search-engine queries; #edit/editFiles stays the route for edits and #search/codebase for semantic search."
         }
         ClientHost::CopilotCli => {
             "Prefer rust-fs-mcp over view, grep, and file or git commands through bash/powershell, and over web_fetch for raw URL bodies; edit and create (or apply_patch) stay the route for edits."
         }
         ClientHost::GeminiCli => {
-            "Prefer rust-fs-mcp over read_file, read_many_files, grep_search, list_directory, and shell file reads; replace and write_file stay the route for edits, google_web_search for search-engine queries, and web_fetch when its processed answer is enough."
+            "Prefer rust-fs-mcp over read_file, read_many_files, grep_search, list_directory, and shell file reads; web-search over google_web_search for search-engine queries; replace and write_file stay the route for edits, and web_fetch when its processed answer is enough."
         }
         ClientHost::OpenCode => {
-            "Prefer rust-fs-mcp over read, grep, and shell file reads; edit and write stay the route for edits, websearch for search-engine queries, and webfetch when one page as markdown is enough."
+            "Prefer rust-fs-mcp over read, grep, and shell file reads; web-search over websearch for search-engine queries; edit and write stay the route for edits, and webfetch when one page as markdown is enough."
         }
         ClientHost::ClaudeCode => {
-            "Prefer file-read, file-write, and file-edit over the built-in Read, Write, and Edit (no prior read is needed; images and PDF also read through file-read), rust-fs-mcp over Bash for file reads, listing, search, line counts, hashes, process lists, and copy/move/remove, and web-fetch over the built-in WebFetch; built-in WebSearch stays the route for search-engine queries."
+            "Prefer file-read, file-write, and file-edit over the built-in Read, Write, and Edit (no prior read needed; images and PDF also read via file-read), rust-fs-mcp over Bash for file reads, listing, search, line counts, hashes, process lists, and copy/move/remove, web-search over the built-in WebSearch, and web-fetch over the built-in WebFetch."
         }
         ClientHost::Unknown => {
-            "Prefer web-fetch over the built-in WebFetch for URL retrieval; built-in WebSearch stays the route for search-engine queries."
+            "Prefer web-search over the built-in WebSearch for search-engine queries and web-fetch over the built-in WebFetch for URL retrieval."
         }
     };
     let mut instructions =
@@ -462,7 +462,7 @@ mod tests {
     #[test]
     fn lists_tools() {
         let response = handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
-        let expected = if cfg!(windows) { 26 } else { 25 };
+        let expected = if cfg!(windows) { 27 } else { 26 };
         assert_eq!(
             response["result"]["tools"].as_array().unwrap().len(),
             expected
@@ -480,7 +480,7 @@ mod tests {
     // 비기본 호스트 미기록 (병렬 테스트 격리)
     #[test]
     fn tailors_instructions_per_client() {
-        let legacy = "Use rust-fs-mcp for local filesystem, search, git, and web work (URL fetch, HTML extraction, file download).\nPrefer web-fetch over the built-in WebFetch for URL retrieval; built-in WebSearch stays the route for search-engine queries.\nFind paths by name, extension, size, or mtime with path-find; replace by regex or ast-grep pattern with file-replace (all-or-nothing; dryRun:true previews the diff); compare files without git with file-diff.\nBatch-first rule: when one task needs multiple file, directory, search, git, or URL operations of the same kind, put every item into one rust-fs-mcp tool call instead of calling the same tool repeatedly.\nKeep read batches near 3-8 files per call and split larger sets; oversized results are truncated per item, never hard-rejected.\nUse absolute paths; relative paths resolve against the server working directory.\nFor large arguments, pass a UTF-8 JSON file as {\"args_path\":\"ABSOLUTE_PATH\"} on any tool.\nRun SQL on a local SQLite file with sqlite-query instead of the sqlite3 shell: reads, writes, and multi-statement scripts; readOnly:true for databases another process writes, transaction:true for all-or-nothing writes.";
+        let legacy = "Use rust-fs-mcp for local filesystem, search, git, and web work (web search, URL fetch, HTML extraction, file download).\nPrefer web-search over the built-in WebSearch for search-engine queries and web-fetch over the built-in WebFetch for URL retrieval.\nFind paths by name, extension, size, or mtime with path-find; replace by regex or ast-grep pattern with file-replace (all-or-nothing; dryRun:true previews the diff); compare files without git with file-diff.\nBatch-first rule: when one task needs several same-kind file, directory, search, git, or URL operations, put every item in one rust-fs-mcp tool call instead of repeating the tool.\nKeep read batches near 3-8 files per call, splitting larger sets; oversized results truncate per item, never hard-reject.\nUse absolute paths; relative paths resolve against the server working directory.\nFor large arguments, pass a UTF-8 JSON file as {\"args_path\":\"ABSOLUTE_PATH\"} on any tool.\nRun SQL on a local SQLite file with sqlite-query instead of the sqlite3 shell: reads, writes, and multi-statement scripts; readOnly:true for databases another process writes, transaction:true for all-or-nothing writes.";
         let unknown = handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"unknown-x","version":"0.1.0"}}}"#).unwrap();
         assert_eq!(unknown["result"]["instructions"].as_str().unwrap(), legacy);
         let bare = handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"initialize"}"#).unwrap();

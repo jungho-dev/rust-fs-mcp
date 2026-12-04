@@ -38,7 +38,9 @@ use crate::tools::search::{handle_fs_search, handle_path_find};
 use crate::tools::sql::handle_mysql_query;
 use crate::tools::sqlite::handle_sqlite_query;
 use crate::tools::sys::handle_proc_list;
-use crate::tools::web::{handle_download_to_file, handle_web_extract, handle_web_fetch};
+use crate::tools::web::{
+    handle_download_to_file, handle_web_extract, handle_web_fetch, handle_web_search,
+};
 use serde_json::Value;
 use std::time::Instant;
 
@@ -78,6 +80,7 @@ fn dispatch_resolved(tool_name: &str, args: &Value) -> RawResult {
         "git-diff" => handle_git_diff(args),
         "git-show" => handle_git_show(args),
         "git-status" => handle_git_status(args),
+        "web-search" => handle_web_search(args),
         "web-fetch" => handle_web_fetch(args),
         "web-extract" => handle_web_extract(args),
         "download-to-file" => handle_download_to_file(args),

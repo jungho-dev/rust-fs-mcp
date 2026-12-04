@@ -194,7 +194,7 @@ fn query_carries_secret(url: &str) -> bool {
 }
 
 // RFC 3986 unreserved 외 모든 byte를 %XX로 (query 값 전체를 한 매개변수로 싣기 위함)
-fn percent_encode(text: &str) -> String {
+pub(super) fn percent_encode(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len() * 3);
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

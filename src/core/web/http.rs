@@ -91,7 +91,43 @@ pub fn http_fetch(
     opts: &FetchOptions,
     allow_private: bool,
 ) -> Result<FetchedPage, String> {
-    let (mut response, final_url) = fetch_final(url, opts, allow_private)?;
+    let (response, final_url) = fetch_final(url, opts, allow_private)?;
+    read_page(response, final_url, opts)
+}
+// Form POST, one hop without redirect follow (search backends answer the POST directly).
+// Same SSRF guard, pinned resolver, and body cap as http_fetch.
+pub fn http_post_form(
+    url: &str,
+    form: &str,
+    referer: &str,
+    opts: &FetchOptions,
+    allow_private: bool,
+) -> Result<FetchedPage, String> {
+    let (parts, addrs) = resolve_and_check(url, allow_private)?;
+    let agent = cached_agent(&agent_cache_key(&parts, &addrs), &addrs);
+    let response = agent
+        .post(url)
+        .config()
+        .timeout_global(Some(Duration::from_millis(opts.timeout_ms)))
+        .build()
+        .header("User-Agent", opts.user_agent.as_str())
+        .header("Accept", DEFAULT_ACCEPT)
+        .header("Accept-Language", DEFAULT_ACCEPT_LANGUAGE)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Referer", referer)
+        .header("Sec-Ch-Ua", DEFAULT_SEC_CH_UA)
+        .header("Sec-Ch-Ua-Mobile", "?0")
+        .header("Sec-Ch-Ua-Platform", DEFAULT_SEC_CH_UA_PLATFORM)
+        .send(form)
+        .map_err(|error| classify_hop_error(url, &error))?;
+    read_page(response, url.to_string(), opts)
+}
+// 본문 상한 읽기 + 챌린지 판정 (GET·POST 공용)
+fn read_page(
+    mut response: ureq::http::Response<ureq::Body>,
+    final_url: String,
+    opts: &FetchOptions,
+) -> Result<FetchedPage, String> {
     let status = response.status().as_u16();
     let content_type = response
         .headers()

@@ -36,6 +36,10 @@ const ALWAYS_LOAD: &[&str] = &[
     "path-copy",
     "path-remove",
     "file-diff",
+    "web-search",
+    "web-fetch",
+    "web-extract",
+    "download-to-file",
     "proc-list",
 ];
 
@@ -69,7 +73,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-read",
             "Read Files",
-            "Read files in parallel; put every file in one paths[] (or items) call; use instead of the built-in Read and shell cat.\nUse items for offset, length, or URL reads. A truncated item ends with next: offset=N; pass that offset to continue.\nUTF-16 (with or without BOM) and EUC-KR/CP949 text is decoded automatically and reported as encoding.\nImages (png, jpg, gif, webp; avif, heic, bmp, tiff, ico, jxl converted to webp) return as image blocks. PDF returns its text; pick pages with items[].pages (\"N\" or \"N-M\").",
+            "Read files in parallel; put every file in one paths[] (or items) call; use instead of built-in Read and shell cat.\nUse items for offset, length, or URL reads. A truncated item ends with next: offset=N; pass that offset to continue.\nUTF-16 (with or without BOM) and EUC-KR/CP949 text decoded automatically, reported as encoding.\nImages (png, jpg, gif, webp; avif, heic, bmp, tiff, ico, jxl converted to webp) return as image blocks. PDF returns text; pick pages with items[].pages (\"N\" or \"N-M\").",
             read_schema(),
             true,
             None,
@@ -78,7 +82,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-read-line-range",
             "Read Line Ranges",
-            "Read line ranges from local text files; each line carries its 1-based number; use instead of shell head, tail, and sed -n.\nUse paths for whole files or items with start_line and line_count, or tail_lines for the last N lines. A truncated item ends with next: start_line=N; pass that start_line to continue.",
+            "Read line ranges from local text files, each line with its 1-based number; use instead of shell head, tail, sed -n.\nUse paths for whole files, items with start_line and line_count, or items with tail_lines for the last N lines. A truncated item ends with next: start_line=N; pass that start_line to continue.",
             line_range_schema(),
             true,
             None,
@@ -87,7 +91,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-write",
             "Write Files",
-            "Write files in parallel; use instead of the built-in Write and shell heredocs (cat > f <<EOF). No prior read is needed. Prefer content_path for large text.",
+            "Write files in parallel; use instead of built-in Write and shell heredocs (cat > f <<EOF). No prior read needed. Prefer content_path for large text.",
             write_schema(),
             false,
             Some(true),
@@ -105,7 +109,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "dir-list",
             "List Directories",
-            "List directories in parallel. Skips node_modules/, target/, and .git/ unless the listed path is inside one.",
+            "List directories in parallel. Skips node_modules/, target/, .git/ unless the listed path is inside one.",
             dir_list_schema(),
             true,
             None,
@@ -132,7 +136,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-remove",
             "Remove Paths",
-            "Delete files or directories in parallel. Use paths[] with shared recursive/force, or items[] for per-path flags.",
+            "Delete files or directories in parallel: paths[] with shared recursive/force, or items[] with per-path flags.",
             remove_schema(),
             false,
             Some(true),
@@ -141,7 +145,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "fs-search",
             "Search File Contents",
-            "Ripgrep-compatible regex content search; prefer over shell rg.\nRust regex syntax with Unicode-aware \\d \\w \\b (Hangul word boundaries work); look-around and backreferences switch to fancy-regex, run in a kill-able worker process stopped at timeout_ms + 1 s; an invalid regex, including a fancy-regex syntax error, falls back to literal search. ^ and $ treat CRLF as one line ending; matching \\r itself needs multiline:true.\nLike rg: smart-case, .gitignore respected (not global excludes or .git/info/exclude), node_modules/ and target/ skipped unless the root is inside one.\nResults are path-sorted; limitReached:true or timedOut:true marks partial results. A missing path is an error.",
+            "Ripgrep-compatible regex content search; prefer over shell rg.\nRust regex syntax, Unicode-aware \\d \\w \\b (Hangul word boundaries work); look-around and backreferences switch to fancy-regex, run in a kill-able worker process stopped at timeout_ms + 1 s; an invalid regex (fancy-regex syntax errors included) falls back to literal search. ^ and $ treat CRLF as one line ending; matching \\r itself needs multiline:true.\nLike rg: smart-case, .gitignore respected (not global excludes or .git/info/exclude), node_modules/ and target/ skipped unless the root is inside one.\nResults path-sorted; limitReached:true or timedOut:true marks partial results. A missing path is an error.",
             search_regex_schema(),
             true,
             None,
@@ -150,7 +154,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-find",
             "Find Paths",
-            "Find files and directories by name regex or glob, type, extension, size, and modification time (fd semantics) without reading contents.\nLike fs-search: smart-case, .gitignore respected, hidden entries and node_modules/, target/, .git/ skipped unless includeHidden or noDefaultExcludes.\nEntries are root-relative (directories end with /) and path-sorted; limitReached:true or timedOut:true marks partial results.",
+            "Find files and directories by name regex or glob, type, extension, size, and mtime (fd semantics) without reading contents.\nLike fs-search: smart-case, .gitignore respected, hidden entries and node_modules/, target/, .git/ skipped unless includeHidden or noDefaultExcludes.\nEntries root-relative (directories end with /), path-sorted; limitReached:true or timedOut:true marks partial results.",
             path_find_schema(),
             true,
             None,
@@ -159,7 +163,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-stat",
             "Path Metadata",
-            "Retrieve metadata for filesystem paths in parallel; a missing path with allowMissing:true is not an error (use instead of shell ls/[ -e ] probes).\nlines:true adds line counts, CRLF/LF counts, final newline, and encoding (shell wc -l, grep -c $'\\r', file); hash:\"sha256\" adds the SHA-256 (shell sha256sum).",
+            "Get metadata for paths in parallel; a missing path with allowMissing:true is no error (use instead of shell ls/[ -e ] probes).\nlines:true adds line counts, CRLF/LF counts, final newline, encoding (shell wc -l, grep -c $'\\r', file); hash:\"sha256\" adds SHA-256 (shell sha256sum).",
             infos_schema(),
             true,
             None,
@@ -168,7 +172,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-edit",
             "Replace Text Blocks",
-            "Apply exact block replacements in parallel. old_string must match exactly expected_replacements times; otherwise the edit fails with the matching line numbers and changes nothing. dryRun:true returns the unified diff without writing. Prefer *_path for large text.",
+            "Apply exact block replacements in parallel. old_string must match exactly expected_replacements times, else the edit fails with the matching line numbers and changes nothing. dryRun:true returns the unified diff without writing. Prefer *_path for large text.",
             edit_schema(),
             false,
             Some(true),
@@ -177,7 +181,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-edit-lines",
             "Edit File Lines",
-            "Replace, insert, or delete by 1-based line numbers; prefer over file-edit when line numbers are known. EOL is auto-detected. after:true inserts after end_line without removing it. Each result returns total_lines; use it as the basis for follow-up edits. dryRun:true returns the unified diff without writing.",
+            "Replace, insert, or delete by 1-based line numbers; prefer over file-edit when line numbers are known. EOL auto-detected. after:true inserts after end_line without removing it. Each result returns total_lines; base follow-up edits on it. dryRun:true returns the unified diff without writing.",
             edit_lines_schema(),
             false,
             Some(true),
@@ -186,7 +190,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-replace",
             "Replace by Pattern",
-            "Regex or literal find-and-replace inside files (sd semantics): $1 and ${name} expand captures, an ambiguous $1a is rejected, and an invalid regex errors instead of falling back.\nEvery item is validated and encoded before any file is written, so one failing item writes nothing; expectedReplacements guards the match count. Each item has a timeout_ms budget (default 25 s) and a 256 MiB result cap.\ndryRun:true returns the unified diff without writing; applied edits return it too. mode:\"ast\" rewrites by ast-grep pattern and requires the ast-grep CLI (RUST_FS_MCP_AST_GREP, beside the server executable on Windows, on PATH, or through an npm install).",
+            "Regex or literal find-and-replace in files (sd semantics): $1 and ${name} expand captures, an ambiguous $1a is rejected, an invalid regex errors instead of falling back.\nEvery item is validated and encoded before any write, so one failing item writes nothing; expectedReplacements guards the match count. Each item has a timeout_ms budget (default 25 s) and a 256 MiB result cap.\ndryRun:true returns the unified diff without writing; applied edits return it too. mode:\"ast\" rewrites by ast-grep pattern, needs the ast-grep CLI (RUST_FS_MCP_AST_GREP, beside the server executable on Windows, on PATH, or via npm install).",
             replace_schema(),
             false,
             Some(true),
@@ -195,7 +199,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-diff",
             "Compare Files",
-            "Compare two local files, or a file against inline text, as a git-style unified diff without git.\nCRLF and LF are folded before comparing and reported as eolChanged; ignoreWhitespace mirrors git diff -b.",
+            "Compare two local files, or a file against inline text, as a git-style unified diff without git.\nCRLF and LF folded before comparing, reported as eolChanged; ignoreWhitespace mirrors git diff -b.",
             file_diff_schema(),
             true,
             None,
@@ -213,7 +217,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-amend",
             "Amend Git Commit",
-            "Amend the last commit in a repository path.\nOmit message to keep it (--no-edit). filesToStage amends ONLY those files (git commit --only; existing staged entries stay staged); resetAuthor resets authorship.\nThe commit timestamp refreshes to the amend time.",
+            "Amend the last commit in a repository path.\nOmit message to keep it (--no-edit). filesToStage amends ONLY those files (git commit --only; existing staged entries stay staged); resetAuthor resets authorship.\nCommit timestamp refreshes to amend time.",
             git_amend_schema(),
             false,
             Some(true),
@@ -222,7 +226,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-commit",
             "Create Git Commit",
-            "Create a commit in a repository path.\nMessage: multi-line Conventional Commit (lowercase English type; the summary may be any language).\n<type>: <summary>\n- <change detail>\n- <verification or behavior detail>\nUse messagePath for long messages. filesToStage commits ONLY those files (git commit --only; existing staged entries stay staged; untracked files are included).",
+            "Create a commit in a repository path.\nMessage: multi-line Conventional Commit (lowercase English type; summary in any language).\n<type>: <summary>\n- <change detail>\n- <verification or behavior detail>\nUse messagePath for long messages. filesToStage commits ONLY those files (git commit --only; existing staged entries stay staged; untracked files are included).",
             git_commit_schema(),
             false,
             Some(true),
@@ -231,7 +235,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-diff",
             "Show Git Diff",
-            "Show differences for a repository path. paths[] scopes to files, nameOnly lists changed files, check flags whitespace errors and conflict markers.",
+            "Show diffs for a repository path. paths[] scopes to files, nameOnly lists changed files, check flags whitespace errors and conflict markers.",
             git_diff_schema(),
             true,
             None,
@@ -256,9 +260,18 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
+            "web-search",
+            "Search the Web",
+            "Search the web (Google first, DuckDuckGo fallback) and return numbered title, URL, and snippet hits; use instead of the built-in WebSearch.\nqueries[] runs several searches in one call. fetchTop:N (max 5) also returns the readable text of the top N hits (fetchChars each), replacing a follow-up web-fetch round.\nGoogle operators (site:, quotes, -term) work inside query.",
+            web_search_schema(),
+            true,
+            None,
+            Some(true),
+        ),
+        tool(
             "web-fetch",
             "Fetch URLs",
-            "Fetch URLs over HTTP/HTTPS (no browser) as markdown, text, links, readability, or raw html. SSRF-guarded, decodes non-UTF-8 charsets, no summarizer pass.\nTier 1 for static or server-rendered pages and JSON endpoints; client-rendered (JS/SPA) pages are not supported.\nA bot challenge (Cloudflare and similar) is named in the error; with fallback (default on) the page is retried through a labeled Wayback Machine snapshot.\nPage long text with offset/maxChars; a cut body ends with next offset=N. Private/link-local hosts are blocked; localhost is allowed.",
+            "Fetch URLs over HTTP/HTTPS (no browser) as markdown, text, links, readability, or raw html. SSRF-guarded, decodes non-UTF-8 charsets, no summarizer pass.\nTier 1 for static or server-rendered pages and JSON endpoints; client-rendered (JS/SPA) pages unsupported.\nA bot challenge (Cloudflare and similar) is named in the error; with fallback (default on) the page retries through a labeled Wayback Machine snapshot.\nPage long text with offset/maxChars; a cut body ends with next offset=N. Private/link-local hosts blocked; localhost allowed.",
             web_fetch_schema(),
             true,
             None,
@@ -267,7 +280,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "web-extract",
             "Extract HTML Content",
-            "Convert held HTML (inline html or a local file path) into markdown, text, links, or readability content without network access. baseUrl resolves relative links.",
+            "Convert held HTML (inline html or a local file path) into markdown, text, links, or readability content without network. baseUrl resolves relative links.",
             web_extract_schema(),
             true,
             None,
@@ -276,7 +289,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "download-to-file",
             "Download Files",
-            "Download URLs to local files over HTTP/HTTPS through a temp file and rename, so partial downloads never land on the destination. Private/link-local hosts are blocked; localhost is allowed. overwrite:true replaces an existing file.",
+            "Download URLs to local files over HTTP/HTTPS via temp file and rename, so partial downloads never land on the destination. Private/link-local hosts blocked; localhost allowed. overwrite:true replaces an existing file.",
             download_schema(),
             false,
             Some(true),
@@ -297,7 +310,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
     tools.push(tool(
         "sqlite-query",
         "Run SQLite SQL",
-        "Run SQL on a local SQLite database file: SELECT, INSERT, UPDATE, DELETE, DDL, PRAGMA, ATTACH, VACUUM, and multi-statement scripts run in order, stopping at the first error.\nEach call opens and closes its own connection: BEGIN and COMMIT must sit in one call, and a transaction left open is rolled back. transaction:true wraps the script and rolls everything back on any error; readOnly:true opens the file read-only. foreign_keys is ON; extension loading and sqlite3 shell dot-commands (.tables, .schema, .dump) are unavailable, so use sqlite_schema and PRAGMA.\nRows return as one JSON object per line (BLOB as 0x hex); bind values with params or namedParams instead of quoting.",
+        "Run SQL on a local SQLite database file: SELECT, INSERT, UPDATE, DELETE, DDL, PRAGMA, ATTACH, VACUUM, and multi-statement scripts run in order, stopping at the first error.\nEach call opens and closes its own connection: BEGIN and COMMIT must sit in one call; a transaction left open rolls back. transaction:true wraps the script, rolling everything back on any error; readOnly:true opens the file read-only. foreign_keys is ON; extension loading and sqlite3 shell dot-commands (.tables, .schema, .dump) are unavailable: use sqlite_schema and PRAGMA.\nRows return as one JSON object per line (BLOB as 0x hex); bind values with params or namedParams instead of quoting.",
         sqlite_query_schema(),
         false,
         Some(true),
@@ -307,7 +320,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tools.push(tool(
             "mysql-query",
             "Query MySQL",
-            "Run one read-only SQL statement against the MySQL server set in the [mysql] section of config.toml.\nAllowed: SELECT, SHOW, DESCRIBE, EXPLAIN, and WITH ... SELECT. Writes, DDL, multiple statements, locking reads, SLEEP/BENCHMARK, EXPLAIN ANALYZE, and INTO OUTFILE are rejected, and every statement runs in a READ ONLY transaction under a time limit (the server stops a SELECT, the client cancels anything else).\nRows return as one JSON object per line (DECIMAL and dates as strings); calls run one at a time. Read the schema first (SHOW, DESCRIBE, information_schema filtered by TABLE_SCHEMA and TABLE_NAME) and keep every SELECT small with LIMIT.",
+            "Run one read-only SQL statement against the MySQL server set in the [mysql] section of config.toml.\nAllowed: SELECT, SHOW, DESCRIBE, EXPLAIN, and WITH ... SELECT. Writes, DDL, multiple statements, locking reads, SLEEP/BENCHMARK, EXPLAIN ANALYZE, and INTO OUTFILE are rejected; every statement runs in a READ ONLY transaction under a time limit (server stops a SELECT, client cancels anything else).\nRows return as one JSON object per line (DECIMAL and dates as strings); calls run one at a time. Read the schema first (SHOW, DESCRIBE, information_schema filtered by TABLE_SCHEMA and TABLE_NAME) and keep every SELECT small with LIMIT.",
             mysql_query_schema(),
             true,
             None,
@@ -318,7 +331,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tools.push(tool(
             "redis-command",
             "Run Redis Commands",
-            "Run Redis commands on a server listed in the [redis] or [redis.<name>] sections of config.toml; no call can name another host or port.\nPass commands as argv arrays, e.g. [[\"HGETALL\",\"user:1\"],[\"DEL\",\"tmp:1\"]]; reads, writes, deletes, MULTI ... EXEC, and admin reads run in order on one connection, stopping at the first error reply outside a transaction.\nBlocked: commands that make the server reach other addresses or change the server itself (MIGRATE, REPLICAOF, FAILOVER, CONFIG SET, DEBUG, SHUTDOWN, MODULE LOAD, cluster changes), Lua scripting (EVAL, FCALL), streaming (SUBSCRIBE, MONITOR), SELECT (use db), AUTH, HELLO, and blocking waits of 0 or past timeout_ms minus 500 ms.\nReplies return as one JSON object per command (binary as {\"base64\":...}); prefer SCAN with MATCH, COUNT, and scanAll:true over KEYS.",
+            "Run Redis commands on a server listed in the [redis] or [redis.<name>] sections of config.toml; no call can name another host or port.\nPass commands as argv arrays, e.g. [[\"HGETALL\",\"user:1\"],[\"DEL\",\"tmp:1\"]]; reads, writes, deletes, MULTI ... EXEC, and admin reads run in order on one connection, stopping at the first error reply outside a transaction.\nBlocked: commands making the server reach other addresses or change itself (MIGRATE, REPLICAOF, FAILOVER, CONFIG SET, DEBUG, SHUTDOWN, MODULE LOAD, cluster changes), Lua scripting (EVAL, FCALL), streaming (SUBSCRIBE, MONITOR), SELECT (use db), AUTH, HELLO, and blocking waits of 0 or past timeout_ms minus 500 ms.\nReplies return as one JSON object per command (binary as {\"base64\":...}); prefer SCAN with MATCH, COUNT, and scanAll:true over KEYS.",
             redis_command_schema(),
             false,
             Some(true),
@@ -444,7 +457,7 @@ fn dry_run() -> Value {
         "boolean",
       "default": false,
       "description":
-        "Return the unified diff and counts without writing the file. Each item is previewed against the file on disk, so several items on one file are not chained."
+        "Return the unified diff and counts without writing. Each item previews against the file on disk, so several items on one file do not chain."
     })
 }
 fn allow_missing() -> Value {
@@ -494,7 +507,7 @@ fn line_range_item_schema() -> Value {
                   "minimum": 1,
                   "default": 1,
                   "description":
-                    "First line to return, using 1-based line numbers."
+                    "First line to return, 1-based."
                 }),
             ),
             (
@@ -504,7 +517,7 @@ fn line_range_item_schema() -> Value {
                     "integer",
                   "minimum": 1,
                   "description":
-                    "Maximum number of lines to return. Omit to read through end of file."
+                    "Max lines to return; omit to read to end of file."
                 }),
             ),
             (
@@ -514,7 +527,7 @@ fn line_range_item_schema() -> Value {
                     "integer",
                   "minimum": 1,
                   "description":
-                    "Return the last N lines with their real 1-based line numbers, plus totalLines and startLine; cannot be combined with start_line or line_count (shell tail -n)."
+                    "Return the last N lines with real 1-based line numbers, plus totalLines and startLine; not combinable with start_line or line_count (shell tail -n)."
                 }),
             ),
         ]),
@@ -537,11 +550,11 @@ fn write_item_schema() -> Value {
             ("path", string()),
             (
                 "content_path",
-                json!({"type": "string", "description": "Read UTF-8 content from this file. Preferred for large generated or pasted text."}),
+                json!({"type": "string", "description": "Read UTF-8 content from this file; preferred for large generated or pasted text."}),
             ),
             (
                 "content",
-                json!({"type": "string", "description": "Inline text accepted. For very large generated or pasted payloads, content_path or args_path can still reduce transport overhead."}),
+                json!({"type": "string", "description": "Inline text accepted. For very large generated or pasted payloads, content_path or args_path still cut transport overhead."}),
             ),
             ("content_offset", number_default(0)),
             ("content_length", number()),
@@ -669,7 +682,7 @@ fn search_regex_item_schema() -> Value {
                     "boolean",
                   "default": true,
                   "description":
-                    "Skip files ignored by repository .gitignore files. Set false to search ignored build output."
+                    "Skip files ignored by repository .gitignore files; false also searches ignored build output."
                 }),
             ),
             (
@@ -680,7 +693,7 @@ fn search_regex_item_schema() -> Value {
                   "minimum": 0,
                   "default": 500,
                   "description":
-                    "Clip longer lines to this many characters around the match; default 500, 0 disables clipping."
+                    "Clip longer lines to this many chars around the match; default 500, 0 disables."
                 }),
             ),
             (
@@ -709,7 +722,7 @@ fn search_regex_item_schema() -> Value {
                     "boolean",
                   "default": false,
                   "description":
-                    "Match only at word boundaries (rg -w). Boundaries are Unicode-aware, so Hangul words bound correctly."
+                    "Match only at word boundaries (rg -w); Unicode-aware, so Hangul words bound correctly."
                 }),
             ),
             (
@@ -779,7 +792,7 @@ fn proc_list_schema() -> Value {
         prop(vec![
             (
                 "name",
-                json!({"type": "string", "description": "Case-insensitive glob on the image name; * and ? only. Without a dot it also matches the name minus .exe."}),
+                json!({"type": "string", "description": "Case-insensitive glob on the image name; * and ? only; without a dot also matches the name minus .exe."}),
             ),
             (
                 "pids",
@@ -813,7 +826,7 @@ fn edit_lines_schema() -> Value {
                           "type":
                             "number",
                           "description":
-                            "Optional drift guard: expected total line count of the WHOLE file before the edit. A value equal to the replaced range length (end_line-start_line+1) is also accepted."
+                            "Optional drift guard: expected total line count of the WHOLE file before the edit; the replaced range length (end_line-start_line+1) is also accepted."
                         }),
                     ),
                     ("dryRun", dry_run()),
@@ -902,7 +915,7 @@ fn replace_schema() -> Value {
                     ),
                     (
                         "dryRun",
-                        json!({"type": "boolean", "default": false, "description": "Return the unified diffs and counts without writing. dryRun on any item previews the whole call, so nothing is written."}),
+                        json!({"type": "boolean", "default": false, "description": "Return the unified diffs and counts without writing; dryRun on any item previews the whole call, writing nothing."}),
                     ),
                 ]),
                 vec!["file_path"],
@@ -960,7 +973,7 @@ fn path_find_schema() -> Value {
                     ),
                     (
                         "pattern",
-                        json!({"type": "string", "description": "Regex matched against the entry name (or the root-relative path with fullPath). Omit to list everything that passes the filters."}),
+                        json!({"type": "string", "description": "Regex matched against the entry name (or the root-relative path with fullPath). Omit to list everything passing the filters."}),
                     ),
                     (
                         "glob",
@@ -1142,6 +1155,41 @@ fn git_status_schema() -> Value {
 }
 fn web_dump_values() -> [&'static str; 5] {
     ["html", "text", "markdown", "links", "readability"]
+}
+fn web_search_schema() -> Value {
+    let query = json!({"type": "string", "description": "Search query; Google operators allowed."});
+    let max_results = json!({"type": "integer", "minimum": 1, "maximum": 20, "default": 10});
+    let engine = enum_str(&["auto", "google", "duckduckgo"], Some("auto"));
+    let fetch_top = json!({"type": "integer", "minimum": 0, "maximum": 5, "default": 0, "description": "Also return readable text of the top N hits."});
+    let fetch_chars = json!({"type": "integer", "minimum": 1, "default": 3000, "description": "Characters kept per fetched page."});
+    let lang = json!({"type": "string", "description": "Interface language (en, ko); default ko for Hangul queries, else en."});
+    object_schema(
+        prop(vec![
+            ("query", query.clone()),
+            ("queries", array_of(string())),
+            (
+                "items",
+                array_of(item_object(
+                    prop(vec![
+                        ("query", query),
+                        ("maxResults", max_results.clone()),
+                        ("engine", engine.clone()),
+                        ("lang", lang.clone()),
+                        ("fetchTop", fetch_top.clone()),
+                        ("fetchChars", fetch_chars.clone()),
+                    ]),
+                    vec!["query"],
+                )),
+            ),
+            ("maxResults", max_results),
+            ("engine", engine),
+            ("lang", lang),
+            ("fetchTop", fetch_top),
+            ("fetchChars", fetch_chars),
+            ("timeoutMs", number_default(15000)),
+        ]),
+        vec![],
+    )
 }
 fn web_fetch_schema() -> Value {
     let offset = json!({"type": "integer", "minimum": 0, "description": "Character offset into the rendered text."});
@@ -1329,7 +1377,7 @@ mod tests {
                 .map(|tool| tool["name"].as_str().unwrap_or_default().to_string())
                 .collect::<Vec<_>>()
         };
-        let base = if cfg!(windows) { 26 } else { 25 };
+        let base = if cfg!(windows) { 27 } else { 26 };
         assert_eq!(names(false).len(), base);
         assert!(!names(false).contains(&"mysql-query".to_string()));
         assert_eq!(names(true).len(), base + 1);
@@ -1392,6 +1440,7 @@ mod tests {
             "path-remove",
             "path-stat",
             "fs-search",
+            "web-search",
             "web-fetch",
             "web-extract",
             "download-to-file",
@@ -1436,6 +1485,10 @@ mod tests {
             "git-diff",
             "git-show",
             "git-status",
+            "web-search",
+            "web-fetch",
+            "web-extract",
+            "download-to-file",
         ];
         if cfg!(windows) {
             expected.push("proc-list");
@@ -1514,7 +1567,7 @@ mod tests {
     #[test]
     fn declares_titles_and_explicit_hints() {
         let tools = tool_catalog();
-        let open_world = ["file-read", "web-fetch", "download-to-file"];
+        let open_world = ["file-read", "web-search", "web-fetch", "download-to-file"];
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();
             let annotations = &tool["annotations"];

@@ -11,7 +11,7 @@
     - Each one has its own routing guide under `docs/<agent>/FS.md`; other MCP clients may connect but are not supported.
 3. **Highlights**
     - One binary with no Node, Python, or `rg` runtime; `git` on PATH is needed only for the git tools, the optional `ast-grep` CLI only for `file-replace` `mode: "ast"`, and the optional `pdftotext` and `magick` programs only for PDF and non-web image reads.
-    - 25 tools across files, directories, paths, edits, content search, git, the web, and SQLite, plus the Windows-only read-only process list `proc-list` (26 on Windows).
+    - 26 tools across files, directories, paths, edits, content search, git, the web, and SQLite, plus the Windows-only read-only process list `proc-list` (27 on Windows).
     - An optional read-only `mysql-query` tool, one more on any OS, is listed only when config.toml has a `[mysql]` section; its MySQL wire client is built in, with no driver crate.
     - `sqlite-query` runs any SQL on a local SQLite file and is always listed; its SQLite engine is bundled (`rusqlite`, compiled from C), so no `sqlite3` program is needed.
     - An optional `redis-command` tool, one more on any OS, is listed only when config.toml has a `[redis]` or `[redis.<name>]` section; its RESP2 client is built in, with no Redis client crate.
@@ -95,7 +95,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 ### 5. Check
 
 1. **Restart**
-    - Restart the client; the 25 tools appear in `tools/list`, or 26 on Windows with `proc-list`, and one more each with `mysql-query` when config.toml has a `[mysql]` section with `host` and `user`, and with `redis-command` when it has a `[redis]` or `[redis.<name>]` section with `host`.
+    - Restart the client; the 26 tools appear in `tools/list`, or 27 on Windows with `proc-list`, and one more each with `mysql-query` when config.toml has a `[mysql]` section with `host` and `user`, and with `redis-command` when it has a `[redis]` or `[redis.<name>]` section with `host`.
 2. **Protocol version**
     - The server negotiates `2024-11-05`, `2025-03-26`, or `2025-06-18` automatically, so the client needs no version setting.
     - `ping` returns an empty result, and `logging/setLevel` accepts the standard MCP log levels.
@@ -124,7 +124,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 4. **Git**
     - `git-status`, `git-add`, `git-commit`, `git-amend`, `git-diff`, `git-show`
 5. **Web**
-    - `web-fetch`, `web-extract`, `download-to-file`
+    - `web-search`, `web-fetch`, `web-extract`, `download-to-file`
 6. **Database**
     - `mysql-query`, listed only when config.toml has a `[mysql]` section with `host` and `user`
     - `sqlite-query`, always listed
@@ -133,14 +133,14 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `proc-list`, listed only on Windows
 8. **Annotations**
     - Every tool carries a human-readable `title`, such as `Stage Git Files`, at the top level and in `annotations.title`.
-    - `readOnlyHint: true`: `file-read`, `file-read-line-range`, `dir-list`, `fs-search`, `path-find`, `path-stat`, `file-diff`, `proc-list`, `git-status`, `git-diff`, `git-show`, `web-fetch`, `web-extract`
+    - `readOnlyHint: true`: `file-read`, `file-read-line-range`, `dir-list`, `fs-search`, `path-find`, `path-stat`, `file-diff`, `proc-list`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`
     - `destructiveHint: true`: `file-write`, `file-edit`, `file-edit-lines`, `file-replace`, `path-move`, `path-remove`, `git-add`, `git-commit`, `git-amend`, `download-to-file`
     - `destructiveHint: false`: `dir-create`, `path-copy`
     - `git-add` counts as destructive because `all: true` stages deletions and a path add replaces partially staged hunks.
-    - `openWorldHint: true`: `file-read` (for `isUrl` reads), `web-fetch`, `download-to-file`; every other tool declares `false`.
+    - `openWorldHint: true`: `file-read` (for `isUrl` reads), `web-search`, `web-fetch`, `download-to-file`; every other tool declares `false`.
     - `mysql-query`, when listed, declares `readOnlyHint: true` and `openWorldHint: false`.
     - `sqlite-query` and `redis-command`, when listed, declare `readOnlyHint: false`, `destructiveHint: true`, and `openWorldHint: false`; neither carries `anthropic/alwaysLoad`.
-    - `_meta` `anthropic/alwaysLoad: true` marks the tools that a schema-deferring host such as Claude Code exposes from the start instead of behind `ToolSearch`: `file-read`, `file-read-line-range`, `file-write`, `dir-create`, `dir-list`, `path-copy`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, and `proc-list` on Windows (17 tools on Windows, 16 elsewhere).
+    - `_meta` `anthropic/alwaysLoad: true` marks the tools that a schema-deferring host such as Claude Code exposes from the start instead of behind `ToolSearch`: `file-read`, `file-read-line-range`, `file-write`, `dir-create`, `dir-list`, `path-copy`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, and `proc-list` on Windows (21 tools on Windows, 20 elsewhere).
     - `file-write`, `dir-create`, `path-copy`, `path-remove`, `file-diff`, and `proc-list` join the original eleven because a deferred tool needs a `ToolSearch` call first, so agents ran the built-in `Write` and Bash `mkdir`, `cp`, and `rm` instead.
 
 ### 2. Files And Directories
@@ -303,7 +303,14 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 ### 6. Web
 
-1. **web-fetch**
+1. **web-search**
+    - Runs one query, `queries[]`, or `items[]` (parallel) and returns numbered title, URL, and snippet hits; `maxResults` default 10, max 20.
+    - Engine `auto` (default): Google Programmable Search through the `cse.google.com` element endpoint first, so it works where only Google domains are reachable; DuckDuckGo HTML (form POST) when Google fails or finds nothing; a fallback result names the failed engine.
+    - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; the element endpoint is unofficial and can change, so the DuckDuckGo fallback stays.
+    - `fetchTop: N` (max 5) also returns the readability text of the top N hits, `fetchChars` (default 3000) each, fetched in parallel; a blocked page becomes a one-line `(fetch failed: ...)` note.
+    - `lang` sets the interface language; default `ko` for a Hangul query, else `en`; every request of one query shares one `timeoutMs` budget (default 15000).
+    - Measured through `claude -p` (Sonnet, 5 current-version questions, 2 runs each) against the built-in WebSearch: 9/10 vs 6/10 correct answers, 5.7 s vs 11.6 s wall time, 2.5 vs 3.3 turns, $0.014 vs $0.065 per question.
+2. **web-fetch**
     - Fetches one or many URLs over HTTP/HTTPS without a browser.
     - Output modes: `markdown` (default), `text`, `links`, `readability` (main content), or raw `html`.
     - Pages long rendered text with `offset`/`maxChars`.
@@ -315,21 +322,21 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - A host that resolves to loopback skips fallback.
     - The fallback drops the URL fragment and skips a URL with userinfo or a token-like query key (`token`, `signature`, `session`, `code`, `key`, `X-Amz-*`, and similar names), so signed links and tokens never reach archive.org; ordinary queries such as `?id=5` still go.
     - When the fallback fails, the error lists the reason, and `fallback: false` returns only the origin error.
-2. **web-extract**
+3. **web-extract**
     - Converts HTML you already hold (inline or a local file) into markdown, text, links, or readability, fully offline.
     - HTML nested deeper than 256 levels is flattened at that depth; the same parser serves `web-fetch`.
-3. **download-to-file**
+4. **download-to-file**
     - Downloads one or many URLs, streamed to a temp file and renamed into place.
     - `overwrite: true` replaces an existing file through that rename without deleting it first, so a failed download or rename leaves the original in place.
     - Items that share a destination in one batch run in order instead of in parallel; without `overwrite` the later item fails with `File already exists`.
-4. **SSRF guard**
-    - `web-fetch`, `download-to-file`, and `file-read` with `isUrl` resolve the host and reject non-public addresses: private, link-local, unique-local, CGNAT, multicast/reserved, and embedded-IPv4 IPv6 forms.
+5. **SSRF guard**
+    - `web-search`, `web-fetch`, `download-to-file`, and `file-read` with `isUrl` resolve the host and reject non-public addresses: private, link-local, unique-local, CGNAT, multicast/reserved, and embedded-IPv4 IPv6 forms.
     - The check repeats on every redirect hop.
     - Loopback (`localhost`, `127.0.0.0/8`, `::1`) is allowed for local development.
     - Validated addresses are pinned into the connection resolver, so a DNS answer that changes between check and connect cannot redirect the request.
-5. **Retry**
+6. **Retry**
     - `web-fetch`, `download-to-file`, and `file-read` with `isUrl` retry a connection reset that arrives before any response byte once, because these GET requests are idempotent; a second reset is reported as an error.
-6. **Body size**
+7. **Body size**
     - `web-fetch` defaults to 20,000,000 bytes.
     - `download-to-file` defaults to the 200,000,000-byte hard ceiling.
     - An explicit `maxBytes` can move either value up to that ceiling.
@@ -733,7 +740,7 @@ cargo test --locked
 
 1. **Test coverage**
     - Unit tests cover core behavior inside each module.
-    - `tests/tool_matrix.rs` calls all always-listed catalog tools through dispatch (25, plus `proc-list` on Windows), so the catalog and the dispatcher stay aligned, and checks that `mysql-query` and `redis-command` without their config.toml sections return enable-guidance errors.
+    - `tests/tool_matrix.rs` calls all always-listed catalog tools through dispatch (26, plus `proc-list` on Windows), so the catalog and the dispatcher stay aligned, and checks that `mysql-query` and `redis-command` without their config.toml sections return enable-guidance errors.
     - The MySQL client unit tests run against a test-only loopback server, so they need no database; the Redis client tests do the same with a test-only loopback Redis server.
     - With the `ast-grep` CLI on PATH it runs the `file-replace` `mode: "ast"` rewrite test; without it the rewrite test is skipped.
     - `tests/isolation.rs` drives the real stdio server: a runaway fancy-regex search or replace is killed on time while the same server keeps answering, a crashed worker fails only its item, worker results match the in-process engine, only fancy items spawn a worker, and a worker exits when its parent goes away or its budget passes.

@@ -48,6 +48,7 @@ rust-fs-mcp/
 │   │   │   └── inspect.rs : git-diff, git-show
 │   │   ├── web/
 │   │   │   ├── mod.rs : web 도메인 묶음, 공통 필드 읽기
+│   │   │   ├── search.rs : web-search
 │   │   │   ├── fetch.rs : web-fetch
 │   │   │   ├── extract.rs : web-extract
 │   │   │   └── download.rs : download-to-file
@@ -116,6 +117,7 @@ rust-fs-mcp/
 │           ├── challenge.rs : 응답 헤더·챌린지 본문 기반 봇 차단 판정
 │           ├── fallback.rs : 차단된 페이지의 Wayback Machine snapshot fallback
 │           ├── http.rs : HTTP 클라이언트, SSRF guard, RFC 3986 URL 해석
+│           ├── search.rs : Google Programmable Search element 클라이언트, DuckDuckGo HTML fallback
 │           └── html.rs : HTML 트리 빌더, text·markdown·links·readability 변환
 ├── tests/
 │   ├── tool_matrix.rs : catalog의 모든 도구를 dispatch로 호출

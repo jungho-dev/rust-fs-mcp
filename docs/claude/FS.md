@@ -71,15 +71,16 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `Bash` running `head`, `tail`, `sed -n`, `wc -l`, `file`, `sha256sum`, `mkdir -p`, `cp`, `mv`, `rm`, a heredoc write, or `tasklist`: `file-read-line-range`, `path-stat`, `dir-create`, `path-copy`, `path-move`, `path-remove`, `file-write`, or `proc-list`.
     - `Bash` running `fd`, `sd`, or `diff` for file work: `path-find`, `file-replace`, or `file-diff`.
     - `Bash` running `sqlite3` or `redis-cli`: `sqlite-query` or `redis-command`.
+    - `WebSearch`: `web-search`.
     - On macOS, Linux, and WSL, Claude Code leaves `Grep` and `Glob` out of the default tool set and searches with `find` and `grep` through `Bash`; route those searches to `fs-search`, `path-find`, and `dir-list` as well.
 2. **Native stays preferred**
     - `NotebookEdit` for Jupyter notebook cells.
-    - `WebSearch` for search-engine queries, because `rust-fs-mcp` does not query search engines.
     - `WebFetch` when a page-specific answer is enough.
     - `Bash` or `PowerShell` for build, test, runtime, package, network, or CLI behavior outside these routes.
 3. **Native as fallback**
     - `Read`, `Edit`, `Write`, and `Grep` only when the matching `rust-fs-mcp` call errors or lacks the capability.
     - `Glob` for name-pattern discovery only when `path-find` errors.
+    - `WebSearch` only when `web-search` errors on every engine.
 
 ---
 
@@ -91,6 +92,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Image or PDF: `file-read`; png, jpg, gif, and webp return as image blocks, avif, heic, heif, bmp, tif, tiff, ico, and jxl are converted to webp through `magick` (fit within 2000x2000), a png, jpg, gif, or webp over 5 MB is shrunk the same way, and a PDF returns its `pdftotext` text, with `items[].pages` (`"N"` or `"N-M"`) picking pages.
     - Line count, CRLF and LF counts, final newline, encoding, or SHA-256 of a file: `path-stat` with `lines: true` or `hash: "sha256"`, which also marks a binary file with `binary: true`; across a tree (`find | xargs wc -l`), `path-find` with `lines: true` or `sortBy: "lines"`.
     - Metadata or existence probe: `path-stat`, or `file-read` with `allowMissing: true`.
+    - Encoding: reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 files automatically, and edits write back in the original encoding.
 2. **Edit and write**
     - File creation, full rewrite, or generated or batched write: `file-write`, with no prior read.
     - Targeted or batched exact replacement: `file-edit`, with no prior read; `replace_all: true` replaces every match, and a not-found error ends with a hint (`new_string is already present at line N`, `lines A-B match except for whitespace`, `closest line N: <line>`, or `no similar line found`).
@@ -112,6 +114,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `git-status`, `git-diff`, `git-show`, `git-add`, `git-commit`, `git-amend`.
     - Two local files, or a file against inline text, without git: `file-diff`; `git-diff` stays the route for repository revisions.
 6. **Web**
+    - Search-engine query, single or batch (`queries[]`): `web-search`; Google first, DuckDuckGo fallback; `fetchTop: N` (max 5) adds readable text of the top N hits, replacing a follow-up `web-fetch` round.
+    - `web-search` options: `maxResults` (default 10, max 20), `engine` (`auto`, `google`, `duckduckgo`), `lang`, `fetchChars` (default 3000 per page), `timeoutMs` (default 15000); Google operators such as `site:` work inside `query`.
     - URL fetch, single or batch: `web-fetch`.
     - Held HTML to text, markdown, links, or readability: `web-extract`.
     - URL download to a file: `download-to-file`.
@@ -134,11 +138,13 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **Paths and batching**
     - Use absolute paths; relative paths resolve against the server working directory.
-    - Batch two or more same-kind operations into one `items[]` or `paths[]` call.
+    - Batch two or more same-kind operations into one `items[]` or `paths[]` call; run independent calls of different kinds in parallel.
     - Keep read batches near 3-8 files per call and split larger sets.
     - Prefer `rust-fs-mcp` even for a single operation for git status and diff, directory listing or probing, path discovery, and multi-file existence probes.
 2. **Read size**
     - Read a large file by the needed range only: locate the span with `fs-search`, then read it with `file-read-line-range`.
+    - Read a whole file only when the decision depends on its structure; probe an unknown size with `path-stat` first and read by range above about 40 KB unless the whole is needed.
+    - Do not reread a file already in context, or only to confirm an edit.
     - Oversized results are truncated per item, never rejected.
     - A truncated item ends with `next: offset=N` or `next: start_line=N`; continue from there instead of rereading.
     - Use `allowMissing: true` when probing possibly missing paths.
@@ -148,6 +154,27 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 4. **Sources and git**
     - Prefer source files over generated, cached, vendor, build, log, backup, or temp artifacts.
     - Commit only when the user asks.
+5. **Command output**
+    - Filter command output only when a derived answer suffices (a count, an exit status, one line); keep the full output of builds, tests, and logs under diagnosis, and rerun unfiltered when a filter could hide the decisive line.
+
+---
+
+## Git Bash
+
+1. **Scope**
+    - Claude Code on Windows runs `Bash` through Git Bash; these traps apply there, and the `rust-fs-mcp` routes above avoid most of them.
+2. **Exit codes**
+    - A trailing probe (`ls`, `grep`, `rg`, `which`) that finds nothing fails the call: probe with `path-stat` or `file-read` with `allowMissing: true`, or end the command with `[ -e "$f" ] && echo yes || echo no`.
+3. **Paths**
+    - MSYS converts `/c/...` only in arguments, not in code strings: inline `bun -e` or `python -c` code uses `C:/...` or takes the path as an argument.
+4. **Archives**
+    - GNU `tar` cannot read `.zip` (use `unzip -q <zip> -d <dir>`) and reads `C:/x.tar` as a remote host (use `/c/...` or `--force-local`).
+5. **Multibyte text**
+    - `cut -c`, `head -c`, and `tail -c` split multibyte characters such as Hangul into U+FFFD; read ranges with `file-read-line-range`.
+6. **Processes**
+    - Windows 11 has no `wmic.exe`: use `proc-list`.
+7. **Quoted backslashes**
+    - Backslash-sensitive text (`.reg`, escaped JSON) passed in single quotes can arrive altered: write it to a file with `file-write`.
 
 ---
 
@@ -169,7 +196,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Image results stay subject to `MAX_MCP_OUTPUT_TOKENS`.
 2. **Tool search**
     - Claude Code defers MCP tool definitions by default and loads them on demand through `ToolSearch`.
-    - The server marks `file-read`, `file-read-line-range`, `fs-search`, `path-find`, `file-edit`, `file-edit-lines`, `file-write`, `dir-list`, `dir-create`, `path-stat`, `path-copy`, `path-remove`, `file-diff`, `git-status`, `git-diff`, `git-show`, and `proc-list` (Windows only) with `_meta` `anthropic/alwaysLoad: true`, so those 17 tools (16 off Windows) load upfront.
+    - The server marks `file-read`, `file-read-line-range`, `fs-search`, `path-find`, `file-edit`, `file-edit-lines`, `file-write`, `dir-list`, `dir-create`, `path-stat`, `path-copy`, `path-remove`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, and `proc-list` (Windows only) with `_meta` `anthropic/alwaysLoad: true`, so those 21 tools (20 off Windows) load upfront.
     - `file-write`, `dir-create`, `path-copy`, `path-remove`, `file-diff`, and `proc-list` are in that set because a deferred tool needs a `ToolSearch` call first, and agents ran the built-in `Write` and Bash `mkdir`, `cp`, and `rm` instead.
 3. **Permissions**
     - An allow rule `mcp__rust-fs-mcp__*` (or `mcp__rust-fs-mcp`) in `permissions.allow` approves every tool from this server.
@@ -189,12 +216,14 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Use `git-diff` with `nameOnly` for changed-file lists.
 2. **Web**
     - `rust-fs-mcp` has no JavaScript-rendering tool, so client-rendered (SPA) pages cannot be fetched through it.
+    - `web-search` asks Google through an unofficial element endpoint that can change, so the DuckDuckGo fallback stays; a fallback result names the failed engine.
     - `web-fetch` names a bot challenge in its error; with `fallback` (default true) it retries a bot challenge or HTTP 403, 429, or 503 through a labeled Wayback Machine snapshot.
 3. **Structural rewrite**
     - `file-replace` `mode: "ast"` needs the `ast-grep` CLI; without it the mode returns an install-guidance error, and every other tool keeps working.
     - The server looks for `ast-grep` in `RUST_FS_MCP_AST_GREP` (absolute, or relative to the server working directory), then on Windows in the server executable folder, `System32`, and the Windows folder, then in absolute `PATH` entries, and last in the native executable of an npm `@ast-grep/cli` install beside its `ast-grep.cmd` shim.
     - A `.cmd`, `.bat`, or `.ps1` wrapper set in `RUST_FS_MCP_AST_GREP` resolves to the npm native executable or errors, and `sg` is never used as a fallback.
     - `ast-grep` parses UTF-8 only, so `mode: "ast"` accepts only UTF-8 files without BOM.
+    - Rust macro arguments such as `assert!` and `format!` are token trees, so `mode: "ast"` patterns do not match inside them.
     - A `mode: "ast"` timeout or an `ast-grep` output over the pipe cap refuses the whole rewrite, so nothing is applied.
 4. **fancy-regex**
     - `fs-search` and `file-replace` regex mode switch to fancy-regex for look-around and backreferences, and each such item runs in a kill-able worker process; with the warm standby worker that adds about 3 ms (measured 2026-11-11: 8.6 ms against 5.6 ms without look-around), and other calls never spawn it.

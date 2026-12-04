@@ -140,6 +140,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `#execute/runInTerminal` running `wc -l`, `file`, `sha256sum`, or `tasklist`: `path-stat` or `proc-list`.
     - `#execute/runInTerminal` running `sqlite3`: `sqlite-query`.
     - `#web/fetch` for a raw or batched URL body: `web-fetch`.
+    - Search-engine queries: `web-search`.
 2. **Native stays preferred**
     - `#edit/editFiles` for targeted manual edits and `#edit/createFile` for deliberate file creation.
     - `#edit/editNotebook` for notebooks.
@@ -148,6 +149,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 3. **Native as fallback**
     - `#read/readFile`, `#search/textSearch`, and `#search/listDirectory` only when the matching `rust-fs-mcp` call errors or lacks the capability.
     - `#search/fileSearch` for glob-pattern file discovery only when `path-find` errors.
+    - A host search tool only when `web-search` errors on every engine.
 4. **CLI replaced by rust-fs-mcp**
     - `view` on a file: `file-read` for whole files and batches, `file-read-line-range` for line ranges.
     - `view` on a directory: `dir-list`.
@@ -158,6 +160,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `bash` or `powershell` running `wc -l`, `file`, `sha256sum`, or `tasklist`: `path-stat` or `proc-list`.
     - `bash` or `powershell` running `sqlite3`: `sqlite-query`.
     - `web_fetch` for a raw or batched URL body: `web-fetch`.
+    - Search-engine queries: `web-search`.
 5. **CLI native stays preferred**
     - `edit` for targeted manual edits and `create` for deliberate file creation.
     - `apply_patch` on the models that use it instead of `edit` and `create`.
@@ -165,6 +168,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 6. **CLI native as fallback**
     - `view` and `grep` only when the matching `rust-fs-mcp` call errors or lacks the capability.
     - `glob` for pattern-based file discovery only when `path-find` errors.
+    - A host search tool only when `web-search` errors on every engine.
 
 ---
 
@@ -176,6 +180,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Image or PDF: `file-read`; png, jpg, gif, and webp return as image blocks, avif, heic, heif, bmp, tif, tiff, ico, and jxl are converted to webp through `magick` (fit within 2000x2000), a png, jpg, gif, or webp over 5 MB is shrunk the same way, and a PDF returns its `pdftotext` text, with `items[].pages` (`"N"` or `"N-M"`) picking pages.
     - Line count, CRLF and LF counts, final newline, encoding, or SHA-256 of a file: `path-stat` with `lines: true` or `hash: "sha256"`, which also marks a binary file with `binary: true`; across a tree (`find | xargs wc -l`), `path-find` with `lines: true` or `sortBy: "lines"`.
     - Metadata or existence probe: `path-stat`, or `file-read` with `allowMissing: true`.
+    - Encoding: reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 files automatically, and edits write back in the original encoding.
 2. **Edit and write**
     - Targeted manual edit: `#edit/editFiles`, or `edit` in Copilot CLI.
     - Deliberate file creation in Copilot CLI: `create`.
@@ -199,6 +204,8 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `git-status`, `git-diff`, `git-show`, `git-add`, `git-commit`, `git-amend`.
     - Two local files, or a file against inline text, without git: `file-diff`; `git-diff` stays the route for repository revisions.
 6. **Web**
+    - Search-engine query, single or batch (`queries[]`): `web-search`; Google first, DuckDuckGo fallback; `fetchTop: N` (max 5) adds readable text of the top N hits, replacing a follow-up `web-fetch` round.
+    - `web-search` options: `maxResults` (default 10, max 20), `engine` (`auto`, `google`, `duckduckgo`), `lang`, `fetchChars` (default 3000 per page), `timeoutMs` (default 15000); Google operators such as `site:` work inside `query`.
     - URL fetch, single or batch: `web-fetch`.
     - Held HTML to text, markdown, links, or readability: `web-extract`.
     - URL download to a file: `download-to-file`.
@@ -222,11 +229,13 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **Paths and batching**
     - Use absolute paths; relative paths resolve against the server working directory.
-    - Batch two or more same-kind operations into one `items[]` or `paths[]` call.
+    - Batch two or more same-kind operations into one `items[]` or `paths[]` call; run independent calls of different kinds in parallel.
     - Keep read batches near 3-8 files per call and split larger sets.
     - Prefer `rust-fs-mcp` even for a single operation for git status and diff, directory listing or probing, path discovery, and multi-file existence probes.
 2. **Read size**
     - Read a large file by the needed range only: locate the span with `fs-search`, then read it with `file-read-line-range`.
+    - Read a whole file only when the decision depends on its structure; probe an unknown size with `path-stat` first and read by range above about 40 KB unless the whole is needed.
+    - Do not reread a file already in context, or only to confirm an edit.
     - Oversized results are truncated per item, never rejected.
     - A truncated item ends with `next: offset=N` or `next: start_line=N`; continue from there instead of rereading.
     - Use `allowMissing: true` when probing possibly missing paths.
@@ -236,6 +245,8 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 4. **Sources and git**
     - Prefer source files over generated, cached, vendor, build, log, backup, or temp artifacts.
     - Commit only when the user asks.
+5. **Command output**
+    - Filter command output only when a derived answer suffices (a count, an exit status, one line); keep the full output of builds, tests, and logs under diagnosis, and rerun unfiltered when a filter could hide the decisive line.
 
 ---
 
@@ -251,7 +262,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 ## Host Limits
 
 1. **Tool count**
-    - A chat request can have at most 128 tools enabled; this server adds 26 tools (25 off Windows), and `mysql-query` and `redis-command` add one each when config.toml enables them.
+    - A chat request can have at most 128 tools enabled; this server adds 27 tools (26 off Windows), and `mysql-query` and `redis-command` add one each when config.toml enables them.
     - Deselect tools or whole MCP servers in the tools picker when a request passes that limit.
 2. **Approval**
     - `chat.tools.eligibleForAutoApproval` set to `false` for a tool always requires manual approval for it.
@@ -288,12 +299,14 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Use `git-diff` with `nameOnly` for changed-file lists.
 2. **Web**
     - `rust-fs-mcp` has no JavaScript-rendering tool, so client-rendered (SPA) pages cannot be fetched through it.
+    - `web-search` asks Google through an unofficial element endpoint that can change, so the DuckDuckGo fallback stays; a fallback result names the failed engine.
     - `web-fetch` names a bot challenge in its error; with `fallback` (default true) it retries a bot challenge or HTTP 403, 429, or 503 through a labeled Wayback Machine snapshot.
 3. **Structural rewrite**
     - `file-replace` `mode: "ast"` needs the `ast-grep` CLI; without it the mode returns an install-guidance error, and every other tool keeps working.
     - The server looks for `ast-grep` in `RUST_FS_MCP_AST_GREP` (absolute, or relative to the server working directory), then on Windows in the server executable folder, `System32`, and the Windows folder, then in absolute `PATH` entries, and last in the native executable of an npm `@ast-grep/cli` install beside its `ast-grep.cmd` shim.
     - A `.cmd`, `.bat`, or `.ps1` wrapper set in `RUST_FS_MCP_AST_GREP` resolves to the npm native executable or errors, and `sg` is never used as a fallback.
     - `ast-grep` parses UTF-8 only, so `mode: "ast"` accepts only UTF-8 files without BOM.
+    - Rust macro arguments such as `assert!` and `format!` are token trees, so `mode: "ast"` patterns do not match inside them.
     - A `mode: "ast"` timeout or an `ast-grep` output over the pipe cap refuses the whole rewrite, so nothing is applied.
 4. **fancy-regex**
     - `fs-search` and `file-replace` regex mode switch to fancy-regex for look-around and backreferences, and each such item runs in a kill-able worker process; with the warm standby worker that adds about 3 ms (measured 2026-11-11: 8.6 ms against 5.6 ms without look-around), and other calls never spawn it.

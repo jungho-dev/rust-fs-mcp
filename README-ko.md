@@ -11,7 +11,7 @@
     - 호스트마다 `docs/<agent>/FS.md` 라우팅 가이드가 있으며, 그 밖의 MCP 클라이언트는 연결될 수는 있어도 지원 대상이 아님
 3. **특징**
     - Node, Python, `rg` 런타임 불필요, PATH의 `git`은 git 도구에만, 선택 설치인 `ast-grep` CLI는 `file-replace` `mode: "ast"`에만, 선택 설치인 `pdftotext`, `magick`은 PDF와 웹 밖 이미지 읽기에만 필요
-    - 파일, 디렉터리, 경로, 편집, 내용 검색, git, 웹, SQLite에 걸친 25개 도구에 Windows 전용 읽기 전용 프로세스 목록 `proc-list`가 더해져 Windows에서는 26개
+    - 파일, 디렉터리, 경로, 편집, 내용 검색, git, 웹, SQLite에 걸친 26개 도구에 Windows 전용 읽기 전용 프로세스 목록 `proc-list`가 더해져 Windows에서는 27개
     - 읽기 전용 `mysql-query`는 config.toml에 `[mysql]` 절이 있을 때만 노출되어 어느 OS에서나 도구가 하나 더 늘며, MySQL wire 클라이언트를 내장해 드라이버 crate가 필요 없음
     - `sqlite-query`는 로컬 SQLite 파일에 어떤 SQL이든 실행하며 항상 노출되고, SQLite 엔진을 내장(`rusqlite`, C로 컴파일)하므로 `sqlite3` 프로그램이 필요 없음
     - 선택 도구 `redis-command`는 config.toml에 `[redis]` 또는 `[redis.<name>]` 절이 있을 때만 노출되어 어느 OS에서나 도구가 하나 더 늘며, RESP2 클라이언트를 내장해 Redis 클라이언트 crate가 필요 없음
@@ -95,7 +95,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 ### 5. 확인
 
 1. **재시작**
-    - 클라이언트를 재시작하면 25개 도구가 `tools/list`에 나타나고(Windows는 `proc-list`까지 26개), config.toml에 `host`와 `user`를 갖춘 `[mysql]` 절이 있으면 `mysql-query`가, `host`를 갖춘 `[redis]` 또는 `[redis.<name>]` 절이 있으면 `redis-command`가 각각 하나 더 나타남
+    - 클라이언트를 재시작하면 26개 도구가 `tools/list`에 나타나고(Windows는 `proc-list`까지 27개), config.toml에 `host`와 `user`를 갖춘 `[mysql]` 절이 있으면 `mysql-query`가, `host`를 갖춘 `[redis]` 또는 `[redis.<name>]` 절이 있으면 `redis-command`가 각각 하나 더 나타남
 2. **프로토콜 버전**
     - `2024-11-05`, `2025-03-26`, `2025-06-18` 중에서 자동 협상하므로 클라이언트에 버전 설정 불필요
     - `ping`은 빈 결과를 반환하고, `logging/setLevel`은 MCP 표준 로그 레벨을 받음
@@ -124,7 +124,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 4. **Git**
     - `git-status`, `git-add`, `git-commit`, `git-amend`, `git-diff`, `git-show`
 5. **웹**
-    - `web-fetch`, `web-extract`, `download-to-file`
+    - `web-search`, `web-fetch`, `web-extract`, `download-to-file`
 6. **데이터베이스**
     - `mysql-query`, config.toml에 `host`와 `user`를 갖춘 `[mysql]` 절이 있을 때만 노출
     - `sqlite-query`, 항상 노출
@@ -133,14 +133,14 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `proc-list`, Windows에서만 노출
 8. **Annotation**
     - 모든 도구는 사람이 읽는 `title`(예: `Stage Git Files`)을 최상위와 `annotations.title`에 함께 가짐
-    - `readOnlyHint: true`: `file-read`, `file-read-line-range`, `dir-list`, `fs-search`, `path-find`, `path-stat`, `file-diff`, `proc-list`, `git-status`, `git-diff`, `git-show`, `web-fetch`, `web-extract`
+    - `readOnlyHint: true`: `file-read`, `file-read-line-range`, `dir-list`, `fs-search`, `path-find`, `path-stat`, `file-diff`, `proc-list`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`
     - `destructiveHint: true`: `file-write`, `file-edit`, `file-edit-lines`, `file-replace`, `path-move`, `path-remove`, `git-add`, `git-commit`, `git-amend`, `download-to-file`
     - `destructiveHint: false`: `dir-create`, `path-copy`
     - `git-add`는 `all: true`가 삭제까지 stage하고 경로 지정 add가 일부만 stage한 hunk를 덮어쓰므로 파괴적 도구로 분류
-    - `openWorldHint: true`: `file-read`(`isUrl` 읽기), `web-fetch`, `download-to-file`, 나머지 도구는 모두 `false`
+    - `openWorldHint: true`: `file-read`(`isUrl` 읽기), `web-search`, `web-fetch`, `download-to-file`, 나머지 도구는 모두 `false`
     - `mysql-query`는 노출될 때 `readOnlyHint: true`, `openWorldHint: false`를 선언
     - `sqlite-query`와 `redis-command`는 노출될 때 `readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: false`를 선언하며, 둘 다 `anthropic/alwaysLoad`는 없음
-    - `_meta` `anthropic/alwaysLoad: true`는 Claude Code처럼 스키마를 미루는 호스트가 `ToolSearch` 뒤로 미루지 않고 처음부터 노출하는 도구를 표시: `file-read`, `file-read-line-range`, `file-write`, `dir-create`, `dir-list`, `path-copy`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, Windows에서는 `proc-list`까지(Windows 17개, 그 밖 OS 16개)
+    - `_meta` `anthropic/alwaysLoad: true`는 Claude Code처럼 스키마를 미루는 호스트가 `ToolSearch` 뒤로 미루지 않고 처음부터 노출하는 도구를 표시: `file-read`, `file-read-line-range`, `file-write`, `dir-create`, `dir-list`, `path-copy`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, Windows에서는 `proc-list`까지(Windows 21개, 그 밖 OS 20개)
     - `file-write`, `dir-create`, `path-copy`, `path-remove`, `file-diff`, `proc-list`는 기존 11개에 더해졌으며, 미뤄진 도구는 `ToolSearch` 호출을 먼저 거쳐야 해서 에이전트가 내장 `Write`와 Bash `mkdir`, `cp`, `rm`을 대신 썼기 때문
 
 ### 2. 파일과 디렉터리
@@ -303,7 +303,14 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 ### 6. 웹
 
-1. **web-fetch**
+1. **web-search**
+    - query 하나, `queries[]`, `items[]`(병렬)를 검색해 번호 붙은 제목, URL, snippet을 돌려줌; `maxResults` 기본 10, 최대 20
+    - 엔진 `auto`(기본): `cse.google.com` element endpoint를 쓰는 Google Programmable Search가 1순위라 Google 도메인만 열린 망에서도 동작; Google이 실패하거나 결과가 없으면 DuckDuckGo HTML(form POST)로 넘어가고, fallback 결과에 실패한 엔진을 밝힘
+    - Google은 공개 웹 전체 검색 엔진 id와 캐시한 `cse_token`(10분)을 쓰고, Google이 거부하면 1회 새로 받음; element endpoint는 비공식이라 바뀔 수 있어 DuckDuckGo fallback을 유지
+    - `fetchTop: N`(최대 5)은 상위 N개 결과의 readability 본문을 `fetchChars`(기본 3000)씩 병렬로 함께 돌려주며, 막힌 페이지는 한 줄 `(fetch failed: ...)` 메모로 대신함
+    - `lang`은 인터페이스 언어: 한글 query면 기본 `ko`, 아니면 `en`; query 하나의 요청 전체가 `timeoutMs`(기본 15000) 예산 하나를 나눠 씀
+    - `claude -p`(Sonnet, 최신 버전 질문 5개, 각 2회)로 내장 WebSearch와 비교한 측정값: 정답 9/10 대 6/10, 소요 5.7초 대 11.6초, turn 2.5 대 3.3, 질문당 $0.014 대 $0.065
+2. **web-fetch**
     - 브라우저 없이 URL 하나 또는 여러 개를 HTTP/HTTPS로 가져옴
     - 출력 모드: `markdown`(기본), `text`, `links`, `readability`(본문), 원본 `html`
     - 긴 렌더링 결과는 `offset`/`maxChars`로 나눠 읽음
@@ -315,21 +322,21 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - loopback으로 해석되는 호스트는 fallback을 건너뜀
     - fallback은 URL fragment를 떼고, userinfo나 토큰류 query 키(`token`, `signature`, `session`, `code`, `key`, `X-Amz-*` 등)가 있는 URL은 서명 링크·토큰이 archive.org로 가지 않도록 건너뛰며, `?id=5` 같은 일반 query는 그대로 보냄
     - fallback이 실패하면 에러에 사유를 싣고, `fallback: false`는 원 응답 에러만 돌려줌
-2. **web-extract**
+3. **web-extract**
     - 이미 가진 HTML(inline 또는 로컬 파일)을 네트워크 없이 markdown, text, links, readability로 변환
     - 256단계보다 깊게 중첩된 HTML은 그 깊이에서 평탄화하며, `web-fetch`도 같은 파서를 씀
-3. **download-to-file**
+4. **download-to-file**
     - URL 하나 또는 여러 개를 임시 파일로 스트리밍한 뒤 제자리로 rename
     - `overwrite: true`는 기존 파일을 먼저 지우지 않고 그 rename으로 교체하므로, 다운로드나 rename이 실패하면 원본이 그대로 남음
     - 한 batch에서 목적지가 같은 항목은 병렬이 아니라 순서대로 실행되며, `overwrite`가 없으면 뒤 항목이 `File already exists`로 실패
-4. **SSRF guard**
-    - `web-fetch`, `download-to-file`, `isUrl`을 쓴 `file-read`는 호스트를 resolve해서 공개 주소가 아니면 거부: private, link-local, unique-local, CGNAT, multicast/reserved, IPv4를 품은 IPv6 형태
+5. **SSRF guard**
+    - `web-search`, `web-fetch`, `download-to-file`, `isUrl`을 쓴 `file-read`는 호스트를 resolve해서 공개 주소가 아니면 거부: private, link-local, unique-local, CGNAT, multicast/reserved, IPv4를 품은 IPv6 형태
     - redirect hop마다 다시 검사
     - 로컬 개발용으로 loopback(`localhost`, `127.0.0.0/8`, `::1`)은 허용
     - 검증한 주소를 연결 resolver에 고정하므로, 검사와 연결 사이에 DNS 응답이 바뀌어도 요청 대상이 바뀌지 않음
-5. **재시도**
+6. **재시도**
     - `web-fetch`, `download-to-file`, `isUrl`을 쓴 `file-read`는 멱등 GET 요청이므로, 응답 byte가 오기 전에 연결이 reset되면 1회 재시도하고, 두 번째 reset은 오류로 보고함
-6. **본문 크기**
+7. **본문 크기**
     - `web-fetch` 기본값 20,000,000 byte
     - `download-to-file` 기본값은 hard ceiling인 200,000,000 byte
     - 명시적 `maxBytes`로 두 값 모두 그 ceiling까지 조정 가능
@@ -733,7 +740,7 @@ cargo test --locked
 
 1. **테스트 범위**
     - 각 모듈 안의 unit test가 핵심 동작을 검증
-    - `tests/tool_matrix.rs`가 항상 노출되는 catalog 도구 전부(25개, Windows는 `proc-list` 포함)를 dispatch로 호출해 catalog와 dispatcher의 일치를 확인하고, config.toml 절이 없는 `mysql-query`와 `redis-command`가 켜는 방법 안내 오류를 반환하는지 확인
+    - `tests/tool_matrix.rs`가 항상 노출되는 catalog 도구 전부(26개, Windows는 `proc-list` 포함)를 dispatch로 호출해 catalog와 dispatcher의 일치를 확인하고, config.toml 절이 없는 `mysql-query`와 `redis-command`가 켜는 방법 안내 오류를 반환하는지 확인
     - MySQL 클라이언트 unit test는 테스트 전용 loopback 서버를 상대로 실행되므로 데이터베이스가 필요 없으며, Redis 클라이언트 테스트도 테스트 전용 loopback Redis 서버로 같은 방식임
     - PATH에 `ast-grep` CLI가 있으면 `file-replace` `mode: "ast"` 치환 테스트를 실행하고, 없으면 치환 테스트를 건너뜀
     - `tests/isolation.rs`는 실제 stdio 서버로 확인: 폭주하는 fancy-regex 검색·치환이 제때 kill되고 같은 서버가 계속 응답하며, crash한 worker는 그 항목만 실패시키고, worker 결과가 프로세스 내 엔진과 같고, fancy 항목만 worker를 띄우며, worker는 부모가 사라지거나 예산이 지나면 종료됨

@@ -150,6 +150,11 @@ fn every_catalog_tool_has_a_live_dispatch_path() {
         json!({ "html": "<h1>Title</h1><p>Body</p>", "dump": "text" }),
         &mut tested,
     );
+    // web-search needs a live search engine; an empty call proves the dispatch path offline.
+    let search = tools::dispatch_tool_call("web-search", Some(json!({})));
+    assert_eq!(search["isError"], true, "{search}");
+    assert!(result_text(&search).contains("query"), "{search}");
+    tested.push("web-search".to_string());
     let download = serve_once("download body");
     run_ok(
         "download-to-file",

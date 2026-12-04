@@ -48,6 +48,7 @@ rust-fs-mcp/
 │   │   │   └── inspect.rs : git-diff, git-show
 │   │   ├── web/
 │   │   │   ├── mod.rs : web domain gateway, shared field readers
+│   │   │   ├── search.rs : web-search
 │   │   │   ├── fetch.rs : web-fetch
 │   │   │   ├── extract.rs : web-extract
 │   │   │   └── download.rs : download-to-file
@@ -116,6 +117,7 @@ rust-fs-mcp/
 │           ├── challenge.rs : bot-challenge detection from response headers and challenge bodies
 │           ├── fallback.rs : Wayback Machine snapshot fallback for challenged pages
 │           ├── http.rs : HTTP client, SSRF guard, RFC 3986 URL resolution
+│           ├── search.rs : Google Programmable Search element client, DuckDuckGo HTML fallback
 │           └── html.rs : HTML tree builder, text, markdown, links, and readability converters
 ├── tests/
 │   ├── tool_matrix.rs : calls every catalog tool through dispatch

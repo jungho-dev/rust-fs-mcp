@@ -1,18 +1,20 @@
 //! mod.rs
 //! tools::web::mod
 //!
-//! Web tier handlers: web-fetch (native HTTPS), web-extract (offline HTML ->
-//! text/markdown/links/readability), and download-to-file.
+//! Web tier handlers: web-search (Google, DuckDuckGo fallback), web-fetch (native HTTPS),
+//! web-extract (offline HTML -> text/markdown/links/readability), and download-to-file.
 //! All URL paths go through the core::web SSRF boundary, body-size cap, and sandboxed writes.
 //!
 
 mod download;
 mod extract;
 mod fetch;
+mod search;
 
 pub use download::handle_download_to_file;
 pub use extract::handle_web_extract;
 pub use fetch::handle_web_fetch;
+pub use search::handle_web_search;
 
 use crate::core::web::FetchOptions;
 use serde_json::Value;

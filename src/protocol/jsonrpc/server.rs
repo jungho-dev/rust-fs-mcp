@@ -60,6 +60,8 @@ const MAX_INFLIGHT_CALLS: usize = 64;
 // 상주 디스패치 워커 수: 요청당 thread::spawn(~130µs 실측)을 짧은 호출에서 제거한다.
 // 워커가 전부 장기 작업(web-fetch, git 등)에 점유되면 spawn으로 폴백해 동시성을 유지한다.
 const DISPATCH_WORKERS: usize = 4;
+// 응답 한 줄 상한: Claude Code 는 16 MiB 넘는 stdout 한 줄을 받으면 연결을 끊는다
+const WIRE_LINE_MAX_BYTES: usize = 15 * 1024 * 1024;
 
 struct InFlight {
     count: Mutex<usize>,
@@ -269,11 +271,7 @@ fn finish_in_flight(in_flight: &InFlight) {
 // 1-1. 응답 1건 직렬화·flush: 직렬화(100KB당 ~70µs 실측)는 락 밖 버퍼에서 끝내고,
 // 공유 라이터 잠금은 완성된 바이트의 write_all+flush 동안만 잡는다(병렬 응답 경합 제거).
 fn write_reply(writer: &SharedWriter, reply: LineReply) -> Result<(), String> {
-    let mut buffer = Vec::with_capacity(4 * 1024);
-    match reply {
-        LineReply::CachedToolsList(id) => encode_tools_list(&mut buffer, &id)?,
-        LineReply::Full(response) => encode_response(&mut buffer, &response)?,
-    }
+    let buffer = encode_reply(reply)?;
     let mut guard = writer
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -281,6 +279,38 @@ fn write_reply(writer: &SharedWriter, reply: LineReply) -> Result<(), String> {
         .write_all(&buffer)
         .map_err(|error| error.to_string())?;
     guard.flush().map_err(|error| error.to_string())
+}
+// 상한을 넘는 응답은 isError 도구 결과로 바꿔 연결을 유지한다
+fn encode_reply(reply: LineReply) -> Result<Vec<u8>, String> {
+    let mut buffer = Vec::with_capacity(4 * 1024);
+    let response = match reply {
+        LineReply::CachedToolsList(id) => {
+            encode_tools_list(&mut buffer, &id)?;
+            return Ok(buffer);
+        }
+        LineReply::Full(response) => response,
+    };
+    encode_response(&mut buffer, &response)?;
+    if buffer.len() <= WIRE_LINE_MAX_BYTES {
+        return Ok(buffer);
+    }
+
+    let size = buffer.len();
+    eprintln!("rust-fs-mcp: oversize response dropped bytes={size} limit={WIRE_LINE_MAX_BYTES}");
+    let message = format!(
+        "Response of {size} bytes exceeds the {WIRE_LINE_MAX_BYTES}-byte stdio line limit and was dropped to keep the connection open; request fewer or smaller items per call."
+    );
+    let replacement = json!({
+      "jsonrpc": "2.0",
+      "id": response["id"],
+      "result": {
+        "content": [{ "type": "text", "text": message }],
+        "isError": true
+      }
+    });
+    buffer.clear();
+    encode_response(&mut buffer, &replacement)?;
+    Ok(buffer)
 }
 fn encode_response(buffer: &mut Vec<u8>, response: &Value) -> Result<(), String> {
     serde_json::to_writer(&mut *buffer, response).map_err(|error| error.to_string())?;
@@ -552,5 +582,27 @@ mod tests {
             unknown["result"]["protocolVersion"],
             LATEST_PROTOCOL_VERSION
         );
+    }
+    #[test]
+    fn oversize_reply_becomes_tool_error_line() {
+        let small = encode_reply(LineReply::Full(success_response(
+            json!(3),
+            json!({ "ok": true }),
+        )))
+        .unwrap();
+        let small_reply: Value = serde_json::from_slice(&small).unwrap();
+        assert_eq!(small_reply["result"]["ok"], true);
+
+        let huge_text = "a".repeat(WIRE_LINE_MAX_BYTES + 1);
+        let huge = success_response(
+            json!(4),
+            json!({ "content": [{ "type": "text", "text": huge_text }] }),
+        );
+        let line = encode_reply(LineReply::Full(huge)).unwrap();
+        assert!(line.len() < 4096);
+        assert!(line.ends_with(b"\n"));
+        let reply: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(reply["id"], 4);
+        assert_eq!(reply["result"]["isError"], true);
     }
 }

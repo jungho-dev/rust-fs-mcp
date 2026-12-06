@@ -7,7 +7,7 @@
 use super::convert::{image_to_webp, parse_pages, pdf_text};
 use super::shared::{OpenFailure, open_regular_file, read_items, usize_field, window_line_count};
 use crate::core::args_ref::read_text_slice;
-use crate::core::batch::{READ_PLAN, create_batch_response, run_batch_parallel};
+use crate::core::batch::{BatchItem, READ_PLAN, create_batch_response, run_batch_parallel};
 use crate::core::config::ensure_path_allowed;
 use crate::core::encoding::{decode_bytes, looks_utf16};
 use crate::core::response::RawResult;
@@ -21,6 +21,8 @@ use std::path::Path;
 
 // 이 크기를 넘는 png/jpg/gif/webp 원본은 magick 으로 2000px WebP 축소 (API 이미지 5 MB 한도)
 const NATIVE_IMAGE_MAX_BYTES: usize = 5_000_000;
+// 호출 1건의 이미지 원본 합계 상한: base64 약 12 MB 로 클라이언트 stdio 한 줄 한도(16 MiB) 아래를 유지
+const IMAGE_CALL_MAX_BYTES: usize = 9_000_000;
 
 enum SliceRead {
     Text {
@@ -41,10 +43,78 @@ pub fn handle_file_read(args: &Value) -> RawResult {
             "paths or items is required (e.g. {\"paths\":[\"C:/absolute/file\"]})",
         );
     }
-    let results = run_batch_parallel(&items, READ_PLAN, move |item| {
+    let mut results = run_batch_parallel(&items, READ_PLAN, move |item| {
         read_item(item, allow_missing)
     });
+    fit_image_budget(&mut results);
     create_batch_response("file-read", results, true)
+}
+// 이미지 합계가 상한을 넘으면 큰 이미지부터 2000px WebP 로 줄인다 (한 줄 초과 시 클라이언트가 연결을 끊음)
+fn fit_image_budget(results: &mut [BatchItem]) {
+    // 1. 이미지 원본 바이트 합계
+    let image_bytes = |item: &BatchItem| {
+        let is_image = item
+            .result
+            .content
+            .first()
+            .is_some_and(|block| block["type"] == "image");
+        let bytes = item
+            .result
+            .structured
+            .as_ref()
+            .and_then(|structured| structured["bytes"].as_u64());
+        if is_image {
+            bytes.unwrap_or(0) as usize
+        } else {
+            0
+        }
+    };
+    let mut total: usize = results.iter().map(image_bytes).sum();
+    if total <= IMAGE_CALL_MAX_BYTES {
+        return;
+    }
+
+    // 2. 큰 순서로 축소, 이미 축소·변환된 이미지는 건너뜀
+    let mut order: Vec<usize> = (0..results.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(image_bytes(&results[index])));
+    for index in order {
+        let before = image_bytes(&results[index]);
+        if total <= IMAGE_CALL_MAX_BYTES || before == 0 {
+            break;
+        }
+        let result = &mut results[index].result;
+        let Some(structured) = result.structured.as_mut() else {
+            continue;
+        };
+        let shrunk_already =
+            structured.get("downscaledFrom").is_some() || structured.get("convertedFrom").is_some();
+        let (Some(path), Some(mime_type)) =
+            (structured["path"].as_str(), structured["mimeType"].as_str())
+        else {
+            continue;
+        };
+        if shrunk_already {
+            continue;
+        }
+        let webp = match image_to_webp(Path::new(path), mime_type.trim_start_matches("image/")) {
+            Ok(webp) if webp.len() < before => webp,
+            Ok(_) => continue,
+            Err(error) => {
+                // 축소 실패는 원본 유지: 전송 한도는 jsonrpc 서버의 응답 크기 가드가 지킨다
+                eprintln!("rust-fs-mcp: image budget shrink failed path={path}: {error}");
+                continue;
+            }
+        };
+        total = total - before + webp.len();
+        result.content[0] = json!({
+            "type": "image",
+            "data": general_purpose::STANDARD.encode(&webp),
+            "mimeType": "image/webp"
+        });
+        structured["downscaledFrom"] = json!(before);
+        structured["bytes"] = json!(webp.len());
+        structured["mimeType"] = json!("image/webp");
+    }
 }
 // Per-item whole-file cap. 0 is the disabled sentinel (every call site below only caps when
 // this is > 0): whole-file reads return the full body regardless of size.

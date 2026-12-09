@@ -11,10 +11,10 @@ rust-fs-mcp/
 │   │   ├── mod.rs : protocol 모듈 묶음, protocol::server 재노출
 │   │   ├── jsonrpc/
 │   │   │   ├── mod.rs : JSON-RPC 전송 묶음
-│   │   │   └── server.rs : JSON-RPC 줄 단위 루프, 버전 협상, 호스트별 instructions, ping, tools/call 동시 처리, notifications/cancelled
+│   │   │   └── server.rs : JSON-RPC 줄 단위 루프, 버전 협상, ping, tools/call 동시 처리, notifications/cancelled
 │   │   └── catalog/
 │   │       ├── mod.rs : 도구 catalog 묶음
-│   │       └── tools.rs : 도구 이름, title, 설명, 입력 스키마, annotation, 항상 로드 집합, proc-list는 Windows에서만, sqlite-query는 항상, mysql-query와 redis-command는 설정 시에만 노출
+│   │       └── tools.rs : 도구 이름, title, 입력 스키마, annotation, 항상 로드 집합, proc-list는 Windows에서만, sqlite-query는 항상, mysql-query와 redis-command는 설정 시에만 노출
 │   ├── tools/
 │   │   ├── mod.rs : 도구 이름 분기, 기존 모듈 경로 alias
 │   │   ├── args/

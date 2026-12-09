@@ -540,9 +540,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
         4) `gemini-cli-mcp-client`: Gemini CLI, lossless, 30,000 bytes;
         5) `opencode`: OpenCode, lossless, 30,000 bytes;
         6) `claude-code` or any other name: default envelope, 30,000 bytes.
-    - The second line of the server `instructions` names that host's built-in tools to replace or keep, such as `exec_command` and `apply_patch` for Codex.
-    - For Claude Code that line prefers `file-read`, `file-write`, and `file-edit` over the built-in `Read`, `Write`, and `Edit` (no prior read is needed; images and PDF also read through `file-read`), and `rust-fs-mcp` over `Bash` for file reads, listing, search, line counts, hashes, process lists, and copy/move/remove.
-    - The `instructions` always end with one line that routes SQLite work to `sqlite-query`; with `[mysql]` configured one more line routes database reads to `mysql-query`, and with `[redis]` configured one more line routes Redis work to `redis-command`.
+    - The server sends no `instructions`; usage lives in `docs/<host>/FS.md`.
 3. **Reason**
     - Claude Code passes the serialized `structuredContent` to the model, so the default envelope keeps the body there.
     - Gemini CLI reads only `content`, OpenCode uses `content` whenever it is non-empty, VS Code shows serialized `structuredContent` in place of the text, and Codex prefers `structuredContent` and drops images, so those hosts get the body in `content`.

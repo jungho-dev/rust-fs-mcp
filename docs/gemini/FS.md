@@ -185,7 +185,7 @@ gemini mcp add -s user rust-fs-mcp /absolute/path/to/rust-fs-mcp
 4. **Result shape**
     - Gemini CLI passes only `content` to the model, so the server matches the `initialize` client name `gemini-cli-mcp-client` (recorded from Gemini CLI 0.67.0) and returns one plain `content` text block with the full body and no `structuredContent`.
     - `gemini mcp list` checks servers with a separate test client, `mcp-test-client`, which gets the default envelope; only the status check sees that.
-    - The server's `instructions` name `read_file`, `read_many_files`, `grep_search`, `list_directory`, `replace`, `write_file`, `google_web_search`, and `web_fetch` as the native routes to replace or keep.
+    - The server sends no `instructions`; usage lives in `docs/gemini/FS.md`.
     - A `file-read` image arrives as an image block after the text block.
     - An explicit `compress` in the server's config.toml overrides this default.
 

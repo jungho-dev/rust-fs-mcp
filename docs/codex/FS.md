@@ -172,7 +172,7 @@ command = "/absolute/path/to/rust-fs-mcp"
     - The server matches the `initialize` client name `codex-mcp-client` (recorded from Codex 0.166.0) and returns each result as one plain `content` text block with no `structuredContent`, so the body and images reach the model.
     - Codex results keep the default 30,000-byte budget; in a Codex 0.166.0 check, 47 KB and 58 KB MCP results reached the model intact, so the server budget, not Codex, cuts large results.
     - Continue a truncated item from its `next:` marker instead of widening the call.
-    - The server's `instructions` name `exec_command`, `apply_patch`, and `web_search` as the native routes to replace or keep.
+    - The server sends no `instructions`; usage lives in `docs/codex/FS.md`.
     - A `file-read` image arrives as an image block after the text block.
     - An explicit `compress` or `max_bytes` in the server's config.toml overrides these defaults.
 

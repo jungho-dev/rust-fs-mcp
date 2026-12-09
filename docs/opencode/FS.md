@@ -197,14 +197,14 @@ opencode mcp add rust-fs-mcp --global -- /absolute/path/to/rust-fs-mcp
 2. **Result shape**
     - OpenCode passes `content` to the model whenever it is non-empty, so the server matches the `initialize` client name `opencode` (recorded from OpenCode 2.2.5) and returns one plain `content` text block with the full body and no `structuredContent`.
     - Some OpenCode models send a path with its JSON quotes still inside, such as `"\"C:/work/a.txt\""`; the server unwraps a quoted absolute path.
-    - The server's `instructions` name `read`, `grep`, `edit`, `write`, `websearch`, and `webfetch` as the native routes to replace or keep.
+    - The server sends no `instructions`; usage lives in `docs/opencode/FS.md`.
     - A `file-read` image arrives as an image block after the text block.
     - An explicit `compress` in the server's config.toml overrides this default.
 3. **Timeouts**
     - `startup` and `catalog` default to 30 seconds and `execution` to 12 hours.
     - `mcp.timeout` sets the defaults, and the server's own `timeout` object overrides them, in milliseconds.
 4. **Server instructions**
-    - OpenCode adds the instructions a server returns at initialization to the system prompt.
+    - OpenCode adds the instructions a server returns at initialization to the system prompt; this server returns none.
     - It omits them when the agent's permissions deny every tool of the server, or deny `execute` for a server that uses Code Mode.
 5. **Permissions**
     - A permission rule for an MCP tool uses the action `<server>_<tool>` with resource `*`, so `rust-fs-mcp_*` matches every tool from this server.

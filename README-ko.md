@@ -540,9 +540,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
         4) `gemini-cli-mcp-client`: Gemini CLI, lossless, 30,000 byte
         5) `opencode`: OpenCode, lossless, 30,000 byte
         6) `claude-code`와 그 밖의 이름: 기본 envelope, 30,000 byte
-    - 서버 `instructions`의 둘째 줄은 그 호스트의 내장 도구 중 대체할 것과 유지할 것을 안내함(예: Codex는 `exec_command`, `apply_patch`)
-    - Claude Code용 그 줄은 내장 `Read`, `Write`, `Edit`보다 `file-read`, `file-write`, `file-edit`를 쓰고(선행 읽기 불필요, 이미지와 PDF도 `file-read`로 읽음), 파일 읽기·목록·검색·줄 수·해시·프로세스 목록·복사/이동/삭제는 `Bash` 대신 `rust-fs-mcp`를 쓰도록 안내
-    - `instructions` 끝에는 SQLite 작업을 `sqlite-query`로 안내하는 한 줄이 항상 붙고, `[mysql]`이 설정되어 있으면 데이터베이스 읽기를 `mysql-query`로 안내하는 한 줄이, `[redis]`가 설정되어 있으면 Redis 작업을 `redis-command`로 안내하는 한 줄이 더 붙음
+    - 서버는 `instructions`를 보내지 않음, 사용법은 `docs/<host>/FS.md`에 있음
 3. **이유**
     - Claude Code는 직렬화한 `structuredContent`를 모델에 넘기므로 기본 envelope에서도 본문이 그대로 전달됨
     - Gemini CLI는 `content`만 읽고, OpenCode는 비어 있지 않은 `content`를 쓰고, VS Code는 텍스트 대신 직렬화한 `structuredContent`를 보여 주고, Codex는 `structuredContent`를 우선해 이미지를 버리므로, 이 호스트들에는 본문을 `content`로 보냄

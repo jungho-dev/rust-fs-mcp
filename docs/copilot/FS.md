@@ -282,12 +282,12 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 6. **Result shape**
     - The server matches the VS Code client names `Code - OSS`, `Visual Studio Code`, and `Visual Studio Code - Insiders` and returns one plain `content` text block with no `structuredContent`, because VS Code otherwise shows the serialized `structuredContent` JSON in place of the text.
     - VS Code was not launched for this guide: `Code - OSS` comes from the VS Code source, and the two official names are the documented product names.
-    - The server's `instructions` name `#read/readFile`, `#search/textSearch`, `#search/listDirectory`, `#web/fetch`, `#edit/editFiles`, and `#search/codebase` as the native routes to replace or keep.
+    - The server sends no `instructions`; usage lives in `docs/copilot/FS.md`.
     - A `file-read` image arrives as an image block after the text block.
 7. **CLI result shape**
     - The server matches the client name `copilot-cli` (recorded from Copilot CLI 1.0.107) and returns one plain `content` text block with no `structuredContent`.
     - CLI results are capped at 19,000 bytes, below the 20 KiB point where the CLI saves output to a file; continue a truncated item from its `next:` marker.
-    - The server's `instructions` name `view`, `grep`, `bash`/`powershell`, `web_fetch`, `edit`, `create`, and `apply_patch` as the native routes to replace or keep.
+    - The server sends no `instructions`; usage lives in `docs/copilot/FS.md`.
     - A `file-read` image arrives as an image block after the text block.
 
 ---

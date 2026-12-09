@@ -11,10 +11,10 @@ rust-fs-mcp/
 │   │   ├── mod.rs : protocol module gateway, protocol::server re-export
 │   │   ├── jsonrpc/
 │   │   │   ├── mod.rs : JSON-RPC transport gateway
-│   │   │   └── server.rs : JSON-RPC line loop, version negotiation, per-host instructions, ping, concurrent tools/call dispatch, notifications/cancelled
+│   │   │   └── server.rs : JSON-RPC line loop, version negotiation, ping, concurrent tools/call dispatch, notifications/cancelled
 │   │   └── catalog/
 │   │       ├── mod.rs : tool catalog gateway
-│   │       └── tools.rs : tool names, titles, descriptions, input schemas, annotations, always-load set, proc-list on Windows only, sqlite-query always listed, mysql-query and redis-command listed only when configured
+│   │       └── tools.rs : tool names, titles, input schemas, annotations, always-load set, proc-list on Windows only, sqlite-query always listed, mysql-query and redis-command listed only when configured
 │   ├── tools/
 │   │   ├── mod.rs : tool-name dispatcher, legacy module aliases
 │   │   ├── args/

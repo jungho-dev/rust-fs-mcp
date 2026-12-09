@@ -3,14 +3,13 @@
 //!
 //! JSON-RPC processing loop over stdin / stdout one line at a time.
 //! Routes the initialize, ping, logging/setLevel, tools/list, tools/call, resources/list, and resources/templates/list methods.
-//! initialize records the client host (core::client), tailors the routing line of the instructions, and logs one stderr line.
+//! initialize records the client host (core::client), sends no instructions, and logs one stderr line.
 //! tools/list responses splice the pre-serialized catalog bytes straight into the envelope.
 //!
 
 use crate::core::cancel::{CancelRegistration, cancel_request};
 use crate::core::cancel::{enter_cancel_scope, register_request};
-use crate::core::client::{ClientHost, record_client};
-use crate::core::settings::settings;
+use crate::core::client::record_client;
 use crate::protocol::catalog::wire_tools_json;
 use crate::tools::dispatch_tool_call;
 use crate::tools::redis::close_idle_redis_session;
@@ -22,14 +21,6 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-const INSTRUCTIONS_HEAD: &str = "Use rust-fs-mcp for local filesystem, search, git, and web work (web search, URL fetch, HTML extraction, file download).";
-const INSTRUCTIONS_TAIL: &str = "Find paths by name, extension, size, or mtime with path-find; replace by regex or ast-grep pattern with file-replace (all-or-nothing; dryRun:true previews the diff); compare files without git with file-diff.\nBatch-first rule: when one task needs several same-kind file, directory, search, git, or URL operations, put every item in one rust-fs-mcp tool call instead of repeating the tool.\nKeep read batches near 3-8 files per call, splitting larger sets; oversized results truncate per item, never hard-reject.\nUse absolute paths; relative paths resolve against the server working directory.\nFor large arguments, pass a UTF-8 JSON file as {\"args_path\":\"ABSOLUTE_PATH\"} on any tool.";
-// sqlite-query 안내 (항상)
-const INSTRUCTIONS_SQLITE: &str = "Run SQL on a local SQLite file with sqlite-query instead of the sqlite3 shell: reads, writes, and multi-statement scripts; readOnly:true for databases another process writes, transaction:true for all-or-nothing writes.";
-// [mysql] 설정 시 추가 안내
-const INSTRUCTIONS_MYSQL: &str = "Query the configured MySQL server with mysql-query: one read-only statement per call, schema reads (SHOW, DESCRIBE) before any SELECT, and a small LIMIT on every SELECT.";
-// [redis] 설정 시 추가 안내
-const INSTRUCTIONS_REDIS: &str = "Run Redis commands on a config.toml target with redis-command: argv arrays, SCAN with scanAll:true instead of KEYS on large keyspaces, and the db argument instead of SELECT; writes and deletes apply at once, so read before changing.";
 // RFC 5424 로그 레벨
 const LOG_LEVELS: &[&str] = &[
     "debug",
@@ -357,7 +348,7 @@ fn handle_request_reply(request: Value) -> LineReply {
                 request["params"]["protocolVersion"].as_str().unwrap_or(""),
                 host.as_str()
             );
-            LineReply::Full(success_response(id, initialize_result(&request, host)))
+            LineReply::Full(success_response(id, initialize_result(&request)))
         }
         "ping" => LineReply::Full(success_response(id, json!({}))),
         // 알림 미발신, 레벨 검증만
@@ -396,7 +387,7 @@ pub fn handle_line(line: &str) -> Option<Value> {
     }
 }
 // 3. Initialize result --------------------------------------------------------
-fn initialize_result(request: &Value, host: ClientHost) -> Value {
+fn initialize_result(request: &Value) -> Value {
     let protocol_version = match request["params"]["protocolVersion"].as_str() {
         Some(version) if SUPPORTED_PROTOCOL_VERSIONS.contains(&version) => version,
         _ => LATEST_PROTOCOL_VERSION,
@@ -407,7 +398,6 @@ fn initialize_result(request: &Value, host: ClientHost) -> Value {
         "resources": {},
         "tools": {}
       },
-      "instructions": server_instructions(host),
       "protocolVersion": protocol_version,
       "serverInfo": {
         "name":
@@ -415,44 +405,6 @@ fn initialize_result(request: &Value, host: ClientHost) -> Value {
         "version": env!("CARGO_PKG_VERSION")
       }
     })
-}
-// 3-1. Host instructions ------------------------------------------------------
-// 호스트별 네이티브 도구 경로 한 줄
-fn server_instructions(host: ClientHost) -> String {
-    let routing = match host {
-        ClientHost::Codex => {
-            "Prefer rust-fs-mcp over shell reads, listing, search, git, and curl/wget through exec_command; web-search over web_search for search-engine queries; apply_patch stays the route for edits."
-        }
-        ClientHost::VsCode => {
-            "Prefer rust-fs-mcp over #read/readFile, #search/textSearch, #search/listDirectory, and #web/fetch for raw URL bodies, and web-search for search-engine queries; #edit/editFiles stays the route for edits and #search/codebase for semantic search."
-        }
-        ClientHost::CopilotCli => {
-            "Prefer rust-fs-mcp over view, grep, and file or git commands through bash/powershell, and over web_fetch for raw URL bodies; edit and create (or apply_patch) stay the route for edits."
-        }
-        ClientHost::GeminiCli => {
-            "Prefer rust-fs-mcp over read_file, read_many_files, grep_search, list_directory, and shell file reads; web-search over google_web_search for search-engine queries; replace and write_file stay the route for edits, and web_fetch when its processed answer is enough."
-        }
-        ClientHost::OpenCode => {
-            "Prefer rust-fs-mcp over read, grep, and shell file reads; web-search over websearch for search-engine queries; edit and write stay the route for edits, and webfetch when one page as markdown is enough."
-        }
-        ClientHost::ClaudeCode => {
-            "Prefer file-read, file-write, and file-edit over the built-in Read, Write, and Edit (no prior read needed; images and PDF also read via file-read), rust-fs-mcp over Bash for file reads, listing, search, line counts, hashes, process lists, and copy/move/remove, web-search over the built-in WebSearch, and web-fetch over the built-in WebFetch."
-        }
-        ClientHost::Unknown => {
-            "Prefer web-search over the built-in WebSearch for search-engine queries and web-fetch over the built-in WebFetch for URL retrieval."
-        }
-    };
-    let mut instructions =
-        format!("{INSTRUCTIONS_HEAD}\n{routing}\n{INSTRUCTIONS_TAIL}\n{INSTRUCTIONS_SQLITE}");
-    if settings().mysql.is_some() {
-        instructions.push('\n');
-        instructions.push_str(INSTRUCTIONS_MYSQL);
-    }
-    if !settings().redis.is_empty() {
-        instructions.push('\n');
-        instructions.push_str(INSTRUCTIONS_REDIS);
-    }
-    instructions
 }
 // 4. Call tool result ---------------------------------------------------------
 fn call_tool_result(mut request: Value) -> Value {
@@ -509,31 +461,11 @@ mod tests {
     }
     // 비기본 호스트 미기록 (병렬 테스트 격리)
     #[test]
-    fn tailors_instructions_per_client() {
-        let legacy = "Use rust-fs-mcp for local filesystem, search, git, and web work (web search, URL fetch, HTML extraction, file download).\nPrefer web-search over the built-in WebSearch for search-engine queries and web-fetch over the built-in WebFetch for URL retrieval.\nFind paths by name, extension, size, or mtime with path-find; replace by regex or ast-grep pattern with file-replace (all-or-nothing; dryRun:true previews the diff); compare files without git with file-diff.\nBatch-first rule: when one task needs several same-kind file, directory, search, git, or URL operations, put every item in one rust-fs-mcp tool call instead of repeating the tool.\nKeep read batches near 3-8 files per call, splitting larger sets; oversized results truncate per item, never hard-reject.\nUse absolute paths; relative paths resolve against the server working directory.\nFor large arguments, pass a UTF-8 JSON file as {\"args_path\":\"ABSOLUTE_PATH\"} on any tool.\nRun SQL on a local SQLite file with sqlite-query instead of the sqlite3 shell: reads, writes, and multi-statement scripts; readOnly:true for databases another process writes, transaction:true for all-or-nothing writes.";
-        let unknown = handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"unknown-x","version":"0.1.0"}}}"#).unwrap();
-        assert_eq!(unknown["result"]["instructions"].as_str().unwrap(), legacy);
+    fn initialize_sends_no_instructions() {
+        let named = handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"unknown-x","version":"0.1.0"}}}"#).unwrap();
+        assert!(named["result"].get("instructions").is_none());
         let bare = handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"initialize"}"#).unwrap();
-        assert_eq!(bare["result"]["instructions"].as_str().unwrap(), legacy);
-        let claude = server_instructions(ClientHost::ClaudeCode);
-        assert!(claude.contains("over the built-in Read, Write, and Edit"));
-        assert!(claude.starts_with(INSTRUCTIONS_HEAD) && claude.ends_with(INSTRUCTIONS_SQLITE));
-        assert!(claude.chars().count() < 4_096);
-        let variants = [
-            (ClientHost::Codex, "exec_command"),
-            (ClientHost::VsCode, "#read/readFile"),
-            (ClientHost::GeminiCli, "read_many_files"),
-            (ClientHost::OpenCode, "webfetch"),
-            (ClientHost::CopilotCli, "bash/powershell"),
-        ];
-        for (host, marker) in variants {
-            let result = initialize_result(&json!({}), host);
-            let text = result["instructions"].as_str().unwrap();
-            assert!(text.contains(marker), "{host:?}");
-            assert!(!text.contains("WebFetch"), "{host:?}");
-            assert!(text.starts_with(INSTRUCTIONS_HEAD) && text.ends_with(INSTRUCTIONS_SQLITE));
-            assert!(text.chars().count() < 4_096, "{host:?}");
-        }
+        assert!(bare["result"].get("instructions").is_none());
     }
     #[test]
     fn answers_ping_and_set_level() {

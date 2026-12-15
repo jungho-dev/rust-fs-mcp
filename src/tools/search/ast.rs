@@ -408,11 +408,11 @@ mod tests {
 
     // 2. 한글 바이트 오프셋 ---------------------------------------------------
     #[test]
-    fn hangul_edit_offsets_slice_the_original() {
+    fn korean_edit_offsets_slice_the_original() {
         if !ast_grep_ready() {
             return;
         }
-        let dir = temp_dir("rfm-ast-hangul");
+        let dir = temp_dir("rfm-ast-korean");
         let file = dir.join("ko.rs");
         let source = "fn 한글() {\n    let 값 = 이름.unwrap();\n}\n";
         std::fs::write(&file, source).unwrap();

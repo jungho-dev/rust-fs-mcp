@@ -102,15 +102,15 @@ pub fn decode_line(bytes: &[u8]) -> (Cow<'_, str>, bool) {
 // CP1252 등 오탐 방지: 비ASCII 문자의 절반 이상이 한글일 때만 EUC-KR 채택
 fn looks_korean(text: &str) -> bool {
     let mut non_ascii = 0usize;
-    let mut hangul = 0usize;
+    let mut korean = 0usize;
     for ch in text.chars().filter(|ch| !ch.is_ascii()) {
         non_ascii += 1;
         if matches!(ch, '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}')
         {
-            hangul += 1;
+            korean += 1;
         }
     }
-    hangul > 0 && hangul * 2 >= non_ascii
+    korean > 0 && korean * 2 >= non_ascii
 }
 // 0x00 위치 다수결(75%) 후 전체 디코드, NUL·제어 문자 없을 때만 채택
 // (U+xx00 한글 음절은 반대쪽 자리에 0x00 을 두므로 90% 는 실제 UTF-16 을 놓침)
@@ -217,7 +217,7 @@ mod tests {
         assert_eq!(encoded.as_ref(), bytes.as_slice());
     }
     #[test]
-    fn sniffs_bomless_utf16_with_hangul_u_xx00() {
+    fn sniffs_bomless_utf16_with_korean_u_xx00() {
         for big_endian in [false, true] {
             let bytes: Vec<u8> = "가a\r\nb\r\n"
                 .encode_utf16()

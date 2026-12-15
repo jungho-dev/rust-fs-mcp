@@ -1233,7 +1233,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
-    fn word_match_respects_hangul_boundaries() {
+    fn word_match_respects_korean_boundaries() {
         let dir = make_temp_dir("rust-fs-mcp-replace-word");
         let file = write_fixture(&dir, "a.txt", "한글 한글자 (한글)\n".as_bytes());
         let results = run_items(

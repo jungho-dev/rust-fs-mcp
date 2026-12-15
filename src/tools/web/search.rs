@@ -89,10 +89,10 @@ fn search_one(item: &Value, defaults: &SearchDefaults) -> RawResult {
     let lang = opt_str(item, "lang")
         .or(defaults.lang.as_deref())
         .unwrap_or_else(|| {
-            let hangul = query
+            let korean = query
                 .chars()
                 .any(|ch| ('\u{ac00}'..='\u{d7a3}').contains(&ch));
-            if hangul { "ko" } else { "en" }
+            if korean { "ko" } else { "en" }
         });
     let fetch_top = opt_u64(item, "fetchTop")
         .unwrap_or(defaults.fetch_top)

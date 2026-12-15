@@ -246,7 +246,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - A timeout returns the matches found so far with `timedOut: true`.
     - A missing search path is an error, not zero matches.
 5. **Pattern flavor**
-    - Rust regex: a linear-time engine with Unicode-aware `\d \w \b`, so Hangul word boundaries work.
+    - Rust regex: a linear-time engine with Unicode-aware `\d \w \b`, so Korean word boundaries work.
     - Look-around and backreferences switch to fancy-regex, bounded by a backtrack limit and run in a kill-able worker process stopped at `timeout_ms` + 1 s; a kill or worker crash fails only that item, and the server keeps running.
     - An invalid regex, including a fancy-regex syntax error, falls back to a literal search once, and the backend label names the error at its position in your pattern.
     - Engine limits, such as an unsupported Unicode-mode change, the recursion depth, or the compiled size, stay errors.
@@ -308,7 +308,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Engine `auto` (default): Google Programmable Search through the `cse.google.com` element endpoint first, so it works where only Google domains are reachable; DuckDuckGo HTML (form POST) when Google fails or finds nothing; a fallback result names the failed engine.
     - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; the element endpoint is unofficial and can change, so the DuckDuckGo fallback stays.
     - `fetchTop: N` (max 5) also returns the readability text of the top N hits, `fetchChars` (default 3000) each, fetched in parallel; a blocked page becomes a one-line `(fetch failed: ...)` note.
-    - `lang` sets the interface language; default `ko` for a Hangul query, else `en`; every request of one query shares one `timeoutMs` budget (default 15000).
+    - `lang` sets the interface language; default `ko` for a Korean query, else `en`; every request of one query shares one `timeoutMs` budget (default 15000).
     - Measured through `claude -p` (Sonnet, 5 current-version questions, 2 runs each) against the built-in WebSearch: 9/10 vs 6/10 correct answers, 5.7 s vs 11.6 s wall time, 2.5 vs 3.3 turns, $0.014 vs $0.065 per question.
 2. **web-fetch**
     - Fetches one or many URLs over HTTP/HTTPS without a browser.

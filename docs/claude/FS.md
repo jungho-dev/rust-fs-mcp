@@ -32,6 +32,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 1. **Project file**
     - A project-scoped server sits under `mcpServers` in `.mcp.json` at the project root, and Claude Code waits for your approval before it starts a server from that file.
     - On Windows, point `command` to `rust-fs-mcp.exe` and use forward slashes or escaped backslashes.
+    - Config invariant: `rust-fs-mcp` MUST run its `.exe` directly from config `command` with empty `args` and NO proxy (Claude Code loses a server whose direct child exits).
 
 ```json
 {
@@ -108,6 +109,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 4. **Search**
     - Text or regex search, single or batched, including code identifiers: `fs-search`.
     - `fs-search` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and a line-by-line search hides each line's terminating CR, so match `\r` only with `multiline: true`.
+    - `fs-search` skips junction directories; search the real path instead, and pass `followLinks: true` to `path-find` when the tree sits behind a junction or symlink.
     - When a code graph or `LSP` is available, structural questions (symbols, callers, dependencies) go there first, and `fs-search` serves text checks.
     - Structural rewrite by syntax pattern (`$VAR`, `$$$ARGS`): `file-replace` `mode: "ast"`, previewed with `dryRun: true`.
 5. **Git**
@@ -122,6 +124,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 7. **Database**
     - Read-only MySQL query, one statement per call: `mysql-query`; the tool appears only when the server's config.toml has a `[mysql]` section with `host` and `user`.
     - Read the schema first (`SHOW`, `DESCRIBE`, `information_schema` filtered by `TABLE_SCHEMA` and `TABLE_NAME`) before any `SELECT`, and put a small `LIMIT` on every `SELECT`.
+    - On a shared database, add no load or trace: run plain `EXPLAIN` (never `EXPLAIN ANALYZE`) before an unfamiliar query, keep data reads to one small `SELECT` with an explicit small `LIMIT` whose plan is `const`, `eq_ref`, `ref`, or a narrow `range`, and never run `ALL` or `index` scans, unindexed `COUNT` / `GROUP BY` / `ORDER BY` / `DISTINCT`, large joins, derived tables, or locking reads; when the cost is unclear, do not run the query - answer from the schema and source, or show the SQL and ask.
     - Local SQLite file or `:memory:`, any SQL (read, write, delete, DDL, `PRAGMA`, multi-statement scripts): `sqlite-query` with `path` and `sql` or `sql_path`; it is always listed, and writes apply at once with no statement gate.
     - `readOnly: true` for read-only work and for a database another process writes, `transaction: true` for all-or-nothing writes, `create: true` for a new file, `params` or `namedParams` instead of quoting; each call opens its own connection, so `BEGIN` and `COMMIT` sit in one call; read the schema through `sqlite_schema` and `PRAGMA` (no extensions or dot-commands).
     - Redis commands on a config.toml target: `redis-command` with `commands` as 1 to 100 argv arrays and `target` when several are set; it appears only when config.toml has a `[redis]` or `[redis.<name>]` section with `host`, and no call reaches another host or port.
@@ -138,6 +141,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **Paths and batching**
     - Use absolute paths; relative paths resolve against the server working directory.
+    - If a path was not listed or read this session, locate it with `path-find` first; never guess the repository layout.
     - Batch two or more same-kind operations into one `items[]` or `paths[]` call; run independent calls of different kinds in parallel.
     - Keep read batches near 3-8 files per call and split larger sets.
     - Prefer `rust-fs-mcp` even for a single operation for git status and diff, directory listing or probing, path discovery, and multi-file existence probes.
@@ -166,13 +170,22 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 2. **Exit codes**
     - A trailing probe (`ls`, `grep`, `rg`, `which`) that finds nothing fails the call: probe with `path-stat` or `file-read` with `allowMissing: true`, or end the command with `[ -e "$f" ] && echo yes || echo no`.
 3. **Paths**
-    - MSYS converts `/c/...` only in arguments, not in code strings: inline `bun -e` or `python -c` code uses `C:/...` or takes the path as an argument.
+    - MSYS converts `/c/...` and `/` flag values only in arguments, not in code strings: inline `bun -e` or `python -c` code uses `C:/...` or takes the path as an argument, `/tmp` in native code becomes `C:\tmp`, and `/` flag values (such as `--path-separator=/`) go in a config file or `MSYS2_ARG_CONV_EXCL`.
+    - Backslash (`\`) paths: `cygpath -w` breaks word splitting; keep `\` paths double-quoted and never pass them through `xargs`, `read` without `-r`, or unquoted `pwsh -File`.
+    - Process substitution `<(...)` passes `/proc/<pid>/fd/63`, which native `rg`, `git`, and `bun` cannot open; use a pipe or a temp file instead.
+    - `fd` skips hidden and gitignored files; pass `-H -I` when they matter and guard captured paths with `[ -n "$f" ]`.
+    - Copying a junction with `cp -r` copies the link, not the target contents, so editing the copy mutates the live file; copy from the real path or use `path-copy`.
 4. **Archives**
     - GNU `tar` cannot read `.zip` (use `unzip -q <zip> -d <dir>`) and reads `C:/x.tar` as a remote host (use `/c/...` or `--force-local`).
-5. **Multibyte text**
-    - `cut -c`, `head -c`, and `tail -c` split multibyte characters such as Hangul into U+FFFD; read ranges with `file-read-line-range`.
+5. **Text and encoding**
+    - `cut -c`, `head -c`, and `tail -c` split multibyte characters such as Korean into U+FFFD; read ranges with `file-read-line-range`, or use `awk '{print substr($0,1,N)}'` when shell text handling is unavoidable.
+    - `$'\r'` inside `$(...)` in double quotes fails to parse; assign `cr=$'\r'` first and count CRLF lines with `rg -c $'\r$'`.
+    - Absolute-path native calls can garble CP949 Korean text; prefix them with `chcp.com 65001 >/dev/null;`.
 6. **Processes**
-    - Windows 11 has no `wmic.exe`: use `proc-list`.
+    - Windows 11 has no `wmic.exe`: use `proc-list` or `tasklist`; call PATH tools by name, never a guessed install path.
+    - Native Windows interpreters treat `/dev/null` stdin as a tty and wait; pass code via heredoc or `-c`, never bare `-`.
+    - `< <(tail -f /dev/null)`, `tail -f /dev/null &`, and `sleep infinity &` leak processes; wait with a `timeout N tail -f /dev/null` loop.
+    - With `ssl-revoke-best-effort` in `~/.curlrc`, a leading `-q` to `curl` skips it and fails with `CRYPT_E_REVOCATION_OFFLINE`; do not pass `-q` first to `curl`.
 7. **Quoted backslashes**
     - Backslash-sensitive text (`.reg`, escaped JSON) passed in single quotes can arrive altered: write it to a file with `file-write`.
 

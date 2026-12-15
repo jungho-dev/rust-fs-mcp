@@ -34,6 +34,7 @@ codex mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Codex reads MCP servers from `[mcp_servers.<server-name>]` tables in `~/.codex/config.toml`, or in `.codex/config.toml` for a trusted project.
     - The ChatGPT desktop app, Codex CLI, and IDE extension share this configuration.
     - On Windows, point `command` to `rust-fs-mcp.exe` and use forward slashes.
+    - Config invariant: `rust-fs-mcp` MUST run its `.exe` directly from config `command` with empty `args` and NO proxy (Codex loses a server whose direct child exits).
 
 ```toml
 [mcp_servers.rust-fs-mcp]
@@ -97,6 +98,7 @@ command = "/absolute/path/to/rust-fs-mcp"
 4. **Search**
     - Text or regex search, single or batched, including code identifiers: `fs-search`.
     - `fs-search` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and a line-by-line search hides each line's terminating CR, so match `\r` only with `multiline: true`.
+    - `fs-search` skips junction directories; search the real path instead, and pass `followLinks: true` to `path-find` when the tree sits behind a junction or symlink.
     - When a code graph is available, structural questions (symbols, callers, dependencies) go to the graph first, and `fs-search` serves text checks.
     - Structural rewrite by syntax pattern (`$VAR`, `$$$ARGS`): `file-replace` `mode: "ast"`, previewed with `dryRun: true`.
 5. **Git**
@@ -111,6 +113,7 @@ command = "/absolute/path/to/rust-fs-mcp"
 7. **Database**
     - Read-only MySQL query, one statement per call: `mysql-query`; the tool appears only when the server's config.toml has a `[mysql]` section with `host` and `user`.
     - Read the schema first (`SHOW`, `DESCRIBE`, `information_schema` filtered by `TABLE_SCHEMA` and `TABLE_NAME`) before any `SELECT`, and put a small `LIMIT` on every `SELECT`.
+    - On a shared database, add no load or trace: run plain `EXPLAIN` (never `EXPLAIN ANALYZE`) before an unfamiliar query, keep data reads to one small `SELECT` with an explicit small `LIMIT` whose plan is `const`, `eq_ref`, `ref`, or a narrow `range`, and never run `ALL` or `index` scans, unindexed `COUNT` / `GROUP BY` / `ORDER BY` / `DISTINCT`, large joins, derived tables, or locking reads; when the cost is unclear, do not run the query - answer from the schema and source, or show the SQL and ask.
     - Local SQLite file or `:memory:`, any SQL (read, write, delete, DDL, `PRAGMA`, multi-statement scripts): `sqlite-query` with `path` and `sql` or `sql_path`; it is always listed, and writes apply at once with no statement gate.
     - `readOnly: true` for read-only work and for a database another process writes, `transaction: true` for all-or-nothing writes, `create: true` for a new file, `params` or `namedParams` instead of quoting; each call opens its own connection, so `BEGIN` and `COMMIT` sit in one call; read the schema through `sqlite_schema` and `PRAGMA` (no extensions or dot-commands).
     - Redis commands on a config.toml target: `redis-command` with `commands` as 1 to 100 argv arrays and `target` when several are set; it appears only when config.toml has a `[redis]` or `[redis.<name>]` section with `host`, and no call reaches another host or port.
@@ -127,6 +130,7 @@ command = "/absolute/path/to/rust-fs-mcp"
 
 1. **Paths and batching**
     - Use absolute paths; relative paths resolve against the server working directory.
+    - If a path was not listed or read this session, locate it with `path-find` first; never guess the repository layout.
     - Batch two or more same-kind operations into one `items[]` or `paths[]` call; run independent calls of different kinds in parallel.
     - Keep read batches near 3-8 files per call and split larger sets.
     - Prefer `rust-fs-mcp` even for a single operation for git status and diff, directory listing or probing, path discovery, and multi-file existence probes.
@@ -137,6 +141,7 @@ command = "/absolute/path/to/rust-fs-mcp"
     - Oversized results are truncated per item, never rejected.
     - A truncated item ends with `next: offset=N` or `next: start_line=N`; continue from there instead of rereading.
     - Use `allowMissing: true` when probing possibly missing paths.
+    - Probe existence with `path-stat` or `allowMissing: true`, not a trailing shell `ls` or `rg` probe: a no-match probe exits non-zero and reads as a failed command.
 3. **Write targets**
     - Keep every write or edit target inline, including each `file-replace` item's `file_path`.
     - Reserve top-level `args_path` for read-only calls, because a write target hidden in a file cannot be checked by host-side guards.

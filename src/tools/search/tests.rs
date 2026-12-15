@@ -226,7 +226,7 @@ fn explicit_literal_matches_fixed_string_only() {
 }
 
 #[test]
-fn word_match_bounds_ascii_and_hangul_words() {
+fn word_match_bounds_ascii_and_korean_words() {
     let dir = temp_dir("rust-fs-mcp-word");
     std::fs::write(
         dir.join("a.txt"),
@@ -243,11 +243,11 @@ fn word_match_bounds_ascii_and_hangul_words() {
     assert!(!text.contains("concatenate"), "{text}");
 
     // Rust regex의 \b는 Unicode-aware: 완성형 음절 경계도 단어 경계로 성립한다.
-    let hangul = handle_fs_search(&json!({
+    let korean = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "가나", "wordMatch": true, "contextLines": 0 }]
     }));
-    assert!(!hangul.is_error, "{hangul:?}");
-    let text = hangul.content[0]["text"].as_str().unwrap_or_default();
+    assert!(!korean.is_error, "{korean:?}");
+    let text = korean.content[0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("3:가나 이후"), "{text}");
     assert!(!text.contains("가나다"), "{text}");
 
@@ -442,11 +442,11 @@ fn euc_kr_files_are_searchable_and_readable() {
     let text = ascii.content[0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("1:한글 needle"), "{text}");
 
-    let hangul = handle_fs_search(&json!({
+    let korean = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "한글", "contextLines": 0, "encoding": "euc-kr" }]
     }));
-    assert!(!hangul.is_error, "{hangul:?}");
-    let text = hangul.content[0]["text"].as_str().unwrap_or_default();
+    assert!(!korean.is_error, "{korean:?}");
+    let text = korean.content[0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("1:한글 needle"), "{text}");
 
     std::fs::remove_dir_all(&dir).unwrap();

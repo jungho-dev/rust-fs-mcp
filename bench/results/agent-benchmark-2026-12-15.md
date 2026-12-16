@@ -8,7 +8,7 @@
     - 실제 경과 시간 합계는 rust 99.4초 대 내장 94.8초로 동률 범위임. 과제별로는 rust가 2승 2패임. n=1 이고 호출 자체가 수십 ms 인데 LLM 턴 지연이 초 단위라 실제 경과 시간은 판정 근거가 되지 못함.
     - 핵심 이득은 호출당 고정 오버헤드를 배치와 범위 지정으로 상각하는 데 있음. 단일 작은 읽기에서는 이득이 없고 반환 글자가 오히려 10.6% 많음.
     - 정확성 결함 1건이 확정되고 1건은 재분류됨. [meta] totalCount는 실제 매치 수가 아니라 반환 행 수(문맥 행 포함)에 매치 파일 수를 더한 값임. fs-search 약 16.3KB 절단은 설정 max_bytes=20000의 80%(16,000 bytes) 출력 예산에 따른 의도된 상한이며 limitReached로 표시됨.
-    - 최적화 후보 빌드(perf 워크트리, 미배포)는 512KB 이상 파일 정규식 교체 미리보기를 58~79%, 세션 첫 git 호출을 46% 줄였고 나머지는 동률임. 출력 본문은 기준과 같고 totalCount도 수정함 (8절).
+    - 최적화 빌드(perf 워크트리 산출물, 0.4.16에 반영)는 512KB 이상 파일 정규식 교체 미리보기를 58~79%, 세션 첫 git 호출을 46% 줄였고 나머지는 동률임. 출력 본문은 기준과 같고 totalCount도 수정함 (8절).
 
 ## 2. **측정 환경**
 
@@ -147,7 +147,7 @@ L3 agent tasks with current model: filesystem tool calls and seconds
 
 1. **대상과 방법**
     - 기준: 라이브 exe와 같은 바이너리 (sha256 `9d0a1acf…`, 6,647,088 bytes).
-    - 후보: perf-opt 워크트리(HEAD `4eb76a8` + 미커밋 변경) release 빌드, sha256 `20f86f9f06d4986fbe321b583bbc19d96fd833554e1d20dc48d031a38b9107f6`, 6,661,632 bytes. 라이브 서버에는 반영하지 않음.
+    - 후보: perf-opt 워크트리(HEAD `4eb76a8` + 미커밋 변경) release 빌드, sha256 `20f86f9f06d4986fbe321b583bbc19d96fd833554e1d20dc48d031a38b9107f6`, 6,661,632 bytes. 측정 당시 라이브 서버(0.4.14)에는 반영하지 않았고 이후 0.4.16에 반영함.
     - 하네스: 직접 line-delimited JSON-RPC (`ab_bench.py`), clientInfo `opencode` (lossless, max_bytes 20000). 케이스마다 exe별 상주 프로세스 1개, warmup 1회 후 AB/BA 교대 21회, 중앙값 보고함. git cold는 표본마다 새 프로세스를 띄워 첫 git-status 호출만 잼.
     - 출력 동일성: 케이스별 첫 응답 본문을 바이트 비교함. meta 표시 행은 [meta] totalCount만 다르고 나머지는 같음 (행 8은 아래 잔여 결함 참고).
 
@@ -230,7 +230,7 @@ fs-search totalCount functional checks
     - file-diff의 patience·histogram 알고리즘은 별도 측정하지 않음. myers만 실측함.
 1. **사용 리스크**
     - fs-search 절단: 넓은 검색에서 뒤쪽 매치 누락. limitReached를 확인하지 않으면 조용히 틀림.
-    - totalCount 신뢰: 개수 보고가 파일 수만큼 부풀려짐. 실측 카운트로 검증할 것. 라이브 0.4.14 기준이며 후보 빌드에서 수정했으나 미배포임.
+    - totalCount 신뢰: 0.4.14에서는 개수 보고가 파일 수만큼 부풀려짐. 0.4.16에서 매치 줄만 세도록 수정됨.
     - AST 확장자 의존: .txt 등 비소스 확장자에서 실패함. tmp 파일에 복사해 편집하면 실패함.
     - 대량 정규식 교체: 대형 파일에서 diff 계산이 지연을 지배함 (5.6MB 약 98ms, 후보 빌드 약 22ms). 반환은 출력 예산에서 잘림.
 
@@ -241,7 +241,7 @@ fs-search totalCount functional checks
     - 1회성 소형 단건 읽기와 쓰기는 내장 도구가 동률 이상임. 글자 예산이 빡빡하면 내장 read를 쓸 것.
 1. **fs-search 운용**
     - 경로를 좁히거나 파일 패턴으로 쪼개 검색하고, limitReached=true 면 경로를 분할해 재검색할 것.
-    - 총개수는 totalCount가 아니라 반환 행을 직접 세거나 경로를 나눠 합산할 것. 후보 빌드 배포 후에는 limitReached=false 일 때 totalCount를 그대로 써도 됨.
+    - 0.4.16부터는 limitReached=false 일 때 totalCount를 그대로 써도 됨. 0.4.14 이하에서는 totalCount가 아니라 반환 행을 직접 세거나 경로를 나눠 합산할 것.
 1. **편집 운용**
     - AST 교체는 실제 소스 확장자 파일에서만 쓸 것.
     - 대량 교체 지연은 수 ms에서 약 100ms라 regex와 리터럴 중 정확한 쪽을 고를 것. 리터럴 우선 권고의 근거였던 2,550ms는 철회됨.

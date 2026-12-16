@@ -38,6 +38,7 @@ pub(super) struct SearchSpec {
 }
 pub(super) struct NativeOutcome {
     pub(super) lines: Vec<String>,
+    pub(super) match_lines: usize,
     pub(super) timed_out: bool,
     pub(super) partial: bool,
     pub(super) limit_reached: bool,
@@ -58,6 +59,7 @@ pub(super) enum WalkWorkload {
 struct Collected {
     groups: Vec<(PathBuf, Vec<String>)>,
     bytes: usize,
+    match_lines: usize,
 }
 
 // 2. Parallel walk + per-file sink --------------------------------------------
@@ -186,6 +188,7 @@ pub(super) fn run_native_search(
         collected: Mutex::new(Collected {
             groups: Vec::new(),
             bytes: 0,
+            match_lines: 0,
         }),
         hits: AtomicUsize::new(0),
         emitted_bytes: AtomicUsize::new(0),
@@ -265,6 +268,7 @@ pub(super) fn run_native_search(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let hit_cap = tally.done.into_inner();
     collected.groups.sort_by(|left, right| left.0.cmp(&right.0));
+    let match_lines = collected.match_lines;
     let mut lines =
         Vec::with_capacity(collected.groups.iter().map(|group| group.1.len() + 1).sum());
     for (path, group) in collected.groups {
@@ -274,6 +278,7 @@ pub(super) fn run_native_search(
     }
     Ok(NativeOutcome {
         lines,
+        match_lines,
         timed_out: tally.timed_out.into_inner() && !hit_cap,
         partial: tally.partial.into_inner(),
         limit_reached: hit_cap,
@@ -306,6 +311,7 @@ fn search_file(
     let mut sink = FileSink {
         lines: Vec::new(),
         hits: 0,
+        match_lines: 0,
         budget,
         bytes: 0,
         byte_room,
@@ -363,10 +369,26 @@ fn search_file(
         .unwrap_or(lines.len());
     lines.truncate(fit);
     let kept = lines.len();
+    // 절단된 매치 줄 제외
+    let kept_match_lines = if kept < available {
+        lines
+            .iter()
+            .filter(|entry| {
+                let digits = entry
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                entry.as_bytes().get(digits) == Some(&b':')
+            })
+            .count()
+    } else {
+        sink.match_lines
+    };
     if kept > 0 {
         let used = heading_bytes + lines.iter().map(|line| line.len() + 1).sum::<usize>();
         collected.groups.push((path.to_path_buf(), lines));
         collected.bytes += used;
+        collected.match_lines += kept_match_lines;
         tally
             .emitted_bytes
             .store(collected.bytes, Ordering::Relaxed);
@@ -430,6 +452,7 @@ impl<R: Read> Read for SearchReader<'_, R> {
 struct FileSink<'a> {
     lines: Vec<String>,
     hits: usize,
+    match_lines: usize,
     budget: usize,
     bytes: usize,
     byte_room: usize,
@@ -463,6 +486,9 @@ impl FileSink<'_> {
             self.bytes += entry.len() + 1;
             self.lines.push(entry);
             self.hits += 1;
+            if sep == ':' {
+                self.match_lines += 1;
+            }
             if self.hits >= self.budget || self.bytes >= self.byte_room {
                 return Ok(false);
             }
@@ -637,6 +663,7 @@ mod tests {
         let mut sink = FileSink {
             lines: Vec::new(),
             hits: 0,
+            match_lines: 0,
             budget: 10,
             bytes: 0,
             byte_room: usize::MAX,
@@ -676,6 +703,7 @@ mod tests {
         let mut sink = FileSink {
             lines: Vec::new(),
             hits: 0,
+            match_lines: 0,
             budget: 10,
             bytes: 0,
             byte_room: usize::MAX,

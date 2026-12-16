@@ -207,6 +207,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `mode: "literal"`은 치환 문자열을 그대로 넣고, `mode: "ast"`는 ast-grep 패턴과 template으로 다시 쓰며 중첩 일치는 `ast-grep -U`처럼 가장 바깥 것만 남김
     - `maxReplacements`는 파일 순서로 치환 수를 제한하고(`0`이면 전부, `sd -n`과 같음), `expectedReplacements`가 맞지 않으면 아무것도 쓰지 않음
     - 모든 항목을 쓰기 전에 메모리에서 먼저 계획하므로 항목 하나가 실패하면 아무것도 쓰지 않으며, 같은 파일 항목은 순서대로 적용
+    - 512 KiB 이상 파일은 전체 Myers diff 대신 치환 편집 스팬으로 항목별 unified diff 미리보기를 만들고, 스팬이 250,000건을 초과하거나 지원하지 않는 형상이면 전체 diff로 폴백
     - 어느 항목이든 `dryRun: true`면 호출 전체를 미리보기로 처리하고, 실제 적용한 편집도 항목별 unified diff를 반환
     - UTF-8(BOM 유지), UTF-16 LE/BE BOM, EUC-KR/CP949 파일은 원래 인코딩으로 다시 씀
     - `sd`와 다른 점:
@@ -245,6 +246,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 응답 예산에 닿으면 수집을 멈추고 `limitReached: true` 표시
     - 시간 초과 시 그때까지 찾은 결과를 `timedOut: true`와 함께 반환
     - 없는 검색 경로는 0건이 아니라 오류
+    - `totalCount`는 매치 줄만 세고 파일 헤딩과 문맥 줄은 제외하며, `limitReached: true`면 반환된 매치 줄 수라 전체 수의 하한
 5. **정규식 문법**
     - Rust regex: 선형 시간 엔진이며 `\d \w \b`가 Unicode 기준이라 한글 단어 경계도 동작
     - look-around와 backreference는 fancy-regex로 자동 전환되며, backtrack 한도로 제한하고 `timeout_ms` + 1초에 멈추는 kill 가능한 worker 프로세스에서 실행, kill이나 worker crash는 그 항목만 실패시키고 서버는 계속 동작
@@ -279,6 +281,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **실행 방식**
     - 모든 git 도구는 `path`가 필수이며, 그 worktree 안에서 git CLI를 실행
+    - toplevel은 조상의 `.git` 마커(표준 gitdir 또는 `gitdir:` 파일)를 훑어 찾고 요청 경로별로 캐시해 `git rev-parse` 스폰을 생략하며, `GIT_DIR`·`GIT_WORK_TREE`·`GIT_CEILING_DIRECTORIES` 환경 변수, bare 저장소, UNC 경로, 애매한 형상은 `git rev-parse`로 폴백
     - `git`은 PATH의 절대 경로 항목에서만 찾음
     - git 자식 프로세스는 `GIT_TERMINAL_PROMPT=0`으로 실행되므로 console에서 자격 증명을 묻지 않음
     - Windows에서 git 자식은 서버에 console이 붙어 있으면 그것을 물려받고, 없으면 `CREATE_NO_WINDOW`로 실행됨
@@ -687,6 +690,7 @@ cargo build --release --target aarch64-apple-darwin
 1. **Git**
     - git 도구는 PATH의 `git`이 필요하며 프로세스 내장 git object store는 없음
     - 동작은 설치된 git 버전을 따르며 submodule, rename 감지 기본값도 포함
+    - 조상 탐색은 `safe.directory` 소유권 검사와 `core.worktree` 설정을 보지 않으므로 이런 저장소는 toplevel 해석이 아니라 이어지는 git 명령에서 오류를 보고
 2. **웹**
     - 브라우저 tier가 없어 JavaScript로 렌더링하는 클라이언트 측 페이지는 가져올 수 없음
 3. **ast-grep**

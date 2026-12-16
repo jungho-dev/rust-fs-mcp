@@ -29,20 +29,20 @@ rust-fs-mcp/
 │   │   │   ├── dir.rs : dir-create, dir-list, 제외 패턴
 │   │   │   ├── path_ops.rs : path-copy, path-move, path-remove, path-stat
 │   │   │   ├── edit.rs : file-edit, file-edit-lines, dryRun 미리보기
-│   │   │   ├── replace.rs : file-replace, sd 방식 regex·literal·ast 치환, 전체 성공 시에만 쓰기
+│   │   │   ├── replace.rs : file-replace, sd 방식 regex·literal·ast 치환, 전체 성공 시에만 쓰기, 대형 파일 diff용 편집 스팬
 │   │   │   ├── compare.rs : file-diff, git 없는 unified diff
 │   │   │   ├── convert.rs : pdftotext로 PDF 텍스트, magick으로 웹 밖 이미지를 WebP로 변환, 셸 없이 실행
 │   │   │   └── shared.rs : 항목 읽기, 변경 경로 추출, 경로별 쓰기 잠금
 │   │   ├── search/
-│   │   │   ├── mod.rs : fs-search 핸들러, 엔진 선택
+│   │   │   ├── mod.rs : fs-search 핸들러, 엔진 선택, 매치 줄 totalCount
 │   │   │   ├── matcher.rs : regex, fancy-regex 매처, smart-case
-│   │   │   ├── walk.rs : 병렬 탐색, grep sink, 예산
+│   │   │   ├── walk.rs : 병렬 탐색, grep sink, 예산, 매치 줄 세기
 │   │   │   ├── find.rs : path-find, fd 방식 이름·타입·크기·시간 필터
 │   │   │   ├── ast.rs : ast-grep CLI 기반 file-replace mode "ast" 용 재작성 편집
 │   │   │   └── tests.rs : fs-search 종단 테스트
 │   │   ├── git/
 │   │   │   ├── mod.rs : git 도메인 묶음
-│   │   │   ├── repo.rs : git CLI 실행, toplevel 캐시
+│   │   │   ├── repo.rs : git CLI 실행, 조상 탐색 toplevel 해석과 캐시
 │   │   │   ├── worktree.rs : git-status, git-add
 │   │   │   ├── commit.rs : git-commit, git-amend, 메시지 검사
 │   │   │   └── inspect.rs : git-diff, git-show
@@ -110,7 +110,7 @@ rust-fs-mcp/
 │       │   └── fake_server.rs : 테스트 전용 loopback MySQL 서버
 │       ├── text/
 │       │   ├── mod.rs : 텍스트 계층 묶음
-│       │   ├── diff.rs : 공용 unified diff 엔진(similar), CRLF 정규화
+│       │   ├── diff.rs : 공용 unified diff 엔진(similar), CRLF 정규화, 대형 replace 미리보기용 스팬 diff
 │       │   └── encoding.rs : UTF-16, EUC-KR/CP949 디코딩과 재인코딩
 │       └── web/
 │           ├── mod.rs : 웹 계층 묶음

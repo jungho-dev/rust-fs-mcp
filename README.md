@@ -207,6 +207,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `mode: "literal"` inserts the replacement verbatim; `mode: "ast"` rewrites by ast-grep pattern and template, keeping the outermost of nested matches like `ast-grep -U`.
     - `maxReplacements` caps the matches in file order (`0` replaces all, like `sd -n`); `expectedReplacements` writes nothing on a count mismatch.
     - Every item is planned in memory before any write, so one failing item writes nothing; same-file items apply in order.
+    - Files of 512 KiB or more build each item's unified diff preview from the replacement edit spans instead of a full Myers diff, and fall back to the full diff when spans exceed 250,000 or a shape is unsupported.
     - `dryRun: true` on any item previews the whole call; applied edits return each item's unified diff too.
     - UTF-8 (BOM kept), UTF-16 LE/BE BOM, and EUC-KR/CP949 files are written back in their original encoding.
     - Differences from `sd`:
@@ -245,6 +246,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Collection stops at the response budget with `limitReached: true`.
     - A timeout returns the matches found so far with `timedOut: true`.
     - A missing search path is an error, not zero matches.
+    - `totalCount` counts matched lines only, excluding file headings and context lines; with `limitReached: true` it counts the returned match lines, a lower bound.
 5. **Pattern flavor**
     - Rust regex: a linear-time engine with Unicode-aware `\d \w \b`, so Korean word boundaries work.
     - Look-around and backreferences switch to fancy-regex, bounded by a backtrack limit and run in a kill-able worker process stopped at `timeout_ms` + 1 s; a kill or worker crash fails only that item, and the server keeps running.
@@ -279,6 +281,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **Execution**
     - Every git tool requires a `path` and runs the git CLI inside that worktree.
+    - The toplevel is found by walking ancestor `.git` markers (standard gitdir or `gitdir:` file) and cached per requested path, skipping the `git rev-parse` spawn; `GIT_DIR`/`GIT_WORK_TREE`/`GIT_CEILING_DIRECTORIES`, bare repos, UNC paths, and ambiguous shapes fall back to `git rev-parse`.
     - `git` is resolved from absolute PATH entries only.
     - Git children run with `GIT_TERMINAL_PROMPT=0`, so git never prompts for credentials on the console.
     - On Windows a git child inherits the server console when one is attached and gets `CREATE_NO_WINDOW` otherwise.
@@ -687,6 +690,7 @@ cargo build --release --target aarch64-apple-darwin
 1. **Git**
     - The git tools need `git` on PATH; there is no in-process git object store.
     - Behavior follows the installed git version, including its submodule and rename-detection defaults.
+    - The ancestor walk ignores `safe.directory` ownership checks and `core.worktree`; such repositories fail on the following git command, not at toplevel resolution.
 2. **Web**
     - There is no browser tier, so JavaScript-rendered (client-side) pages cannot be fetched.
 3. **ast-grep**

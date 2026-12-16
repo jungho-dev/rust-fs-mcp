@@ -12,7 +12,9 @@ use super::shared::{OpenFailure, lock_paths, open_regular_file};
 use super::write::write_atomic;
 use crate::core::batch::{create_batch_response, run_batch};
 use crate::core::config::{canonical_key, ensure_path_allowed};
-use crate::core::diff::{DiffSpec, DiffSummary, render_unified_diff};
+use crate::core::diff::{
+    DiffEditSpan, DiffSpec, DiffSummary, render_unified_diff, render_unified_diff_with_edits,
+};
 use crate::core::encoding::{decode_bytes, encode_text};
 use crate::core::isolate::{
     FancyPattern, SpanMatch, WorkerError, build_fancy_regex, stream_fancy_spans,
@@ -38,6 +40,10 @@ const DEFAULT_TIMEOUT_MS: u64 = 25_000;
 // Instant 오버플로 방지 상한 (24시간)
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 const MIN_DIFF_BUDGET: usize = 2_048;
+// Span-record cap; overflow falls back to the similar diff path.
+const MAX_SPAN_EDITS: usize = 250_000;
+// Only large files take the span-driven diff fast path.
+const SPAN_DIFF_MIN_BYTES: usize = 512 * 1024;
 const UTF8_BOM: char = '\u{FEFF}';
 
 // 1. Plan types ---------------------------------------------------------------
@@ -95,6 +101,8 @@ struct Replaced {
     text: String,
     count: usize,
     lines: Vec<usize>,
+    // Large-file diff fast path input (None when the span cap is exceeded)
+    edits: Option<Vec<DiffEditSpan>>,
     // 격리 워커 스팬 사용
     isolated: bool,
 }
@@ -399,13 +407,40 @@ fn plan_item(
     let diff = if replaced.count == 0 {
         None
     } else {
-        Some(render_unified_diff(
-            &state.current,
-            &replaced.text,
-            &state.display,
-            &state.display,
-            &DiffSpec::default(),
-        ))
+        let spec = DiffSpec::default();
+        let summary = if state.current.len() >= SPAN_DIFF_MIN_BYTES {
+            replaced
+                .edits
+                .as_deref()
+                .and_then(|edits| {
+                    render_unified_diff_with_edits(
+                        &state.current,
+                        &replaced.text,
+                        edits,
+                        &state.display,
+                        &state.display,
+                        &spec,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    render_unified_diff(
+                        &state.current,
+                        &replaced.text,
+                        &state.display,
+                        &state.display,
+                        &spec,
+                    )
+                })
+        } else {
+            render_unified_diff(
+                &state.current,
+                &replaced.text,
+                &state.display,
+                &state.display,
+                &spec,
+            )
+        };
+        Some(summary)
     };
     if replaced.count > 0 && replaced.text != state.current {
         state.current = replaced.text;
@@ -659,6 +694,7 @@ struct Splice<'t> {
     line: usize,
     line_pos: usize,
     max_out: usize,
+    edits: Option<Vec<DiffEditSpan>>,
 }
 impl<'t> Splice<'t> {
     fn new(text: &'t str, limit: usize) -> Self {
@@ -672,6 +708,7 @@ impl<'t> Splice<'t> {
             line: 1,
             line_pos: 0,
             max_out: MAX_RESULT_BYTES,
+            edits: Some(Vec::new()),
         }
     }
     // 한도 도달 시 Ok(false), 겹침·역행 스팬 거부
@@ -700,12 +737,25 @@ impl<'t> Splice<'t> {
             }
         }
         self.out.push_str(gap);
+        let new_start = self.out.len();
         insert(&mut self.out);
         if self.out.len() > self.max_out {
             return Err(format!(
                 "the replaced text would pass the {}-byte file-replace limit; nothing was written",
                 self.max_out
             ));
+        }
+        if let Some(edits) = &mut self.edits {
+            if edits.len() < MAX_SPAN_EDITS {
+                edits.push(DiffEditSpan {
+                    old_start: start,
+                    old_end: end,
+                    new_start,
+                    new_end: self.out.len(),
+                });
+            } else {
+                self.edits = None;
+            }
         }
         self.last = end;
         self.count += 1;
@@ -724,6 +774,7 @@ impl<'t> Splice<'t> {
             text: self.out,
             count: self.count,
             lines: self.lines,
+            edits: self.edits,
             isolated: false,
         })
     }

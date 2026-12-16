@@ -46,6 +46,7 @@ const WORKER_GRACE_MS: u64 = 1_000;
 #[derive(Clone, Debug)]
 struct SearchSession {
     lines: Vec<String>,
+    match_lines: usize,
     backend: String,
     partial: bool,
     timed_out: bool,
@@ -79,6 +80,7 @@ fn search_item(item: &Value, byte_budget: usize, isolate_fancy: bool) -> RawResu
         Ok(None) => {
             return render_session(SearchSession {
                 lines: Vec::new(),
+                match_lines: 0,
                 backend: SEARCH_BACKEND.to_string(),
                 partial: false,
                 timed_out: false,
@@ -113,7 +115,8 @@ fn render_session(search: SearchSession) -> RawResult {
     notes.extend(search.lines.iter().map(String::as_str));
     let text = notes.join("\n");
     let backend = search.backend;
-    let total = search.lines.len();
+    // totalCount counts match lines only
+    let total = search.match_lines;
     let mut structured = json!({
         "backend": &backend,
         "totalCount": total
@@ -286,6 +289,7 @@ fn finish_search(
     };
     Ok(SearchSession {
         lines: outcome.lines,
+        match_lines: outcome.match_lines,
         backend,
         partial: outcome.partial,
         timed_out: outcome.timed_out,

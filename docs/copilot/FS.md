@@ -201,6 +201,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Text or regex search, single or batched, including code identifiers: `fs-search`.
     - `fs-search` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and a line-by-line search hides each line's terminating CR, so match `\r` only with `multiline: true`.
     - `fs-search` skips junction directories; search the real path instead, and pass `followLinks: true` to `path-find` when the tree sits behind a junction or symlink.
+    - `fs-search` `totalCount` counts matched lines only, excluding file headings and context lines; with `limitReached: true` it counts the returned match lines, a lower bound.
     - Structural questions (symbols, callers, references) go to `#search/usages` or a code graph first, and `fs-search` serves text checks.
     - Structural rewrite by syntax pattern (`$VAR`, `$$$ARGS`): `file-replace` `mode: "ast"`, previewed with `dryRun: true`.
 5. **Git**

@@ -75,6 +75,12 @@ fn groups_lines_under_file_headings_with_context() {
     assert!(text.contains("1-ctx before"), "{text}");
     assert!(text.contains("2:needle hit"), "{text}");
     assert!(text.contains("3-ctx after"), "{text}");
+    // totalCount: 매치 줄만 (헤딩·컨텍스트 제외)
+    let structured = result.structured.clone().unwrap();
+    assert_eq!(
+        structured["results"][0]["data"]["totalCount"], 1,
+        "{structured}"
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -125,9 +131,9 @@ fn max_results_caps_match_and_context_lines() {
     }));
     assert!(!result.is_error, "{result:?}");
     let structured = result.structured.clone().unwrap();
-    // totalCount = 헤딩 1 + 콘텐츠 줄 5.
+    // totalCount: 매치 줄만 (헤딩 제외)
     assert_eq!(
-        structured["results"][0]["data"]["totalCount"], 6,
+        structured["results"][0]["data"]["totalCount"], 5,
         "{structured}"
     );
 

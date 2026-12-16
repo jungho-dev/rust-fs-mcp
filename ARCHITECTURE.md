@@ -29,20 +29,20 @@ rust-fs-mcp/
 │   │   │   ├── dir.rs : dir-create, dir-list, exclude patterns
 │   │   │   ├── path_ops.rs : path-copy, path-move, path-remove, path-stat
 │   │   │   ├── edit.rs : file-edit, file-edit-lines, dryRun previews
-│   │   │   ├── replace.rs : file-replace, sd-style regex, literal, and ast rewrites, all-or-nothing writes
+│   │   │   ├── replace.rs : file-replace, sd-style regex, literal, and ast rewrites, all-or-nothing writes, edit spans for large-file diffs
 │   │   │   ├── compare.rs : file-diff, git-free unified diff
 │   │   │   ├── convert.rs : PDF text through pdftotext and non-web images to WebP through magick, no shell
 │   │   │   └── shared.rs : item readers, touched-path extractors, per-path write locks
 │   │   ├── search/
-│   │   │   ├── mod.rs : fs-search handler, engine choice
+│   │   │   ├── mod.rs : fs-search handler, engine choice, match-line totalCount
 │   │   │   ├── matcher.rs : regex and fancy-regex matchers, smart-case
-│   │   │   ├── walk.rs : parallel walk, grep sink, budgets
+│   │   │   ├── walk.rs : parallel walk, grep sink, budgets, match-line count
 │   │   │   ├── find.rs : path-find, fd-style name, type, size, and time filters
 │   │   │   ├── ast.rs : ast-grep CLI rewrite edits for file-replace mode "ast"
 │   │   │   └── tests.rs : fs-search end-to-end tests
 │   │   ├── git/
 │   │   │   ├── mod.rs : git domain gateway
-│   │   │   ├── repo.rs : git CLI runner, toplevel cache
+│   │   │   ├── repo.rs : git CLI runner, ancestor-walk toplevel resolution, cache
 │   │   │   ├── worktree.rs : git-status, git-add
 │   │   │   ├── commit.rs : git-commit, git-amend, message checks
 │   │   │   └── inspect.rs : git-diff, git-show
@@ -110,7 +110,7 @@ rust-fs-mcp/
 │       │   └── fake_server.rs : test-only loopback MySQL server
 │       ├── text/
 │       │   ├── mod.rs : text layer gateway
-│       │   ├── diff.rs : shared unified-diff engine (similar), CRLF folding
+│       │   ├── diff.rs : shared unified-diff engine (similar), CRLF folding, edit-span diff for large replace previews
 │       │   └── encoding.rs : UTF-16 and EUC-KR/CP949 decode and re-encode
 │       └── web/
 │           ├── mod.rs : web layer gateway

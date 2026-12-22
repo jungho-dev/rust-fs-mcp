@@ -59,6 +59,59 @@ jobs:
           targets: ${{ matrix.target }}
           components: clippy, rustfmt
 
+      - name: Install BoringSSL prerequisites (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build perl clang libclang-dev nasm
+          libclang=$(find /usr/lib -maxdepth 3 -name 'libclang.so' -print -quit)
+          test -n "$libclang"
+          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
+
+      - name: Install BoringSSL prerequisites (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install cmake ninja nasm llvm
+          if ! command -v perl >/dev/null 2>&1; then
+            brew install perl
+            echo "$(brew --prefix perl)/bin" >> "$GITHUB_PATH"
+          fi
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+
+      - name: Install BoringSSL prerequisites (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($tool in @('cmake', 'ninja', 'perl', 'nasm')) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+              $pkg = switch ($tool) {
+                'perl' { 'strawberryperl' }
+                default { $tool }
+              }
+              choco install $pkg --no-progress -y
+              $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+            }
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is required for BoringSSL" }
+          }
+          $llvmBins = @(
+            (Join-Path $env:ProgramFiles 'LLVM\bin'),
+            (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin')
+          )
+          $llvmBin = $llvmBins | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          if (-not $llvmBin) {
+            choco install llvm --no-progress -y
+            $llvmBin = $llvmBins | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          }
+          if (-not $llvmBin) { throw 'libclang.dll not found; install LLVM with bindgen support' }
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       # path-find parity tests compare against fd, and the file-replace
       # mode "ast" tests call the ast-grep CLI; every one of them skips
       # when its CLI is absent, so a failed install only narrows coverage,
@@ -149,6 +202,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
 
+      - name: Check without default features
+        run: cargo check --locked --target ${{ matrix.target }} --no-default-features
+
       - name: Build
         run: cargo build --locked --target ${{ matrix.target }}
 
@@ -157,10 +213,10 @@ jobs:
 
   # Cargo.toml rust-version gate
   msrv:
-    name: MSRV 1.88
+    name: MSRV 1.98
     runs-on: ubuntu-latest
     env:
-      RUSTUP_TOOLCHAIN: '1.88.0'
+      RUSTUP_TOOLCHAIN: '1.98.0'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -174,7 +230,17 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: '1.88.0'
+          toolchain: '1.98.0'
+
+      - name: Install BoringSSL prerequisites (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build perl clang libclang-dev nasm
+          libclang=$(find /usr/lib -maxdepth 3 -name 'libclang.so' -print -quit)
+          test -n "$libclang"
+          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
 
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

@@ -83,7 +83,7 @@ rust-fs-mcp/
 │       ├── config/
 │       │   ├── mod.rs : 설정 묶음
 │       │   ├── paths.rs : 홈 경로 확장, 경로 정규화
-│       │   ├── settings.rs : config.toml 로더([output], [mysql], [redis])
+│       │   ├── settings.rs : config.toml 로더([output], [web], [mysql], [redis])
 │       │   ├── redis.rs : [redis], [redis.<name>] 대상, 키 기본값, 이름 규칙
 │       │   └── client.rs : MCP 호스트 판별, 호스트별 결과 정책
 │       ├── process/
@@ -117,7 +117,11 @@ rust-fs-mcp/
 │           ├── challenge.rs : 응답 헤더·챌린지 본문 기반 봇 차단 판정
 │           ├── fallback.rs : 차단된 페이지의 Wayback Machine snapshot fallback
 │           ├── http.rs : HTTP 클라이언트, SSRF guard, RFC 3986 URL 해석
-│           ├── search.rs : Google Programmable Search element 클라이언트, DuckDuckGo HTML fallback
+│           ├── profile.rs : Chrome 148/149 프로파일(에뮬레이션, Windows 헤더 집합, 사용자 지정 User-Agent 매칭, CR/LF/NUL 거부)
+│           ├── wreq_transport.rs : 기본 wreq 전송(브라우저 에뮬레이션, 정합 헤더, cookie jar, 응답 압축 해제, 스트리밍 본문 상한, proxy, identity retry, 정리된 오류)
+│           ├── search.rs : web-search 백엔드(Bing HTML 우선, DuckDuckGo HTML fallback, 요청 시 Google CSE), 공유 데드라인 예산
+│           ├── search/
+│           │   └── bing.rs : 페이지 offset을 쓰는 Bing HTML SERP 클라이언트, 의존성 없는 `li.b_algo` 파서와 `ck/a` redirect 해석
 │           └── html.rs : HTML 트리 빌더, text·markdown·links·readability 변환
 ├── tests/
 │   ├── tool_matrix.rs : catalog의 모든 도구를 dispatch로 호출
@@ -132,16 +136,16 @@ rust-fs-mcp/
 │   ├── gemini/FS.md : Gemini CLI 라우팅 가이드
 │   └── opencode/FS.md : OpenCode 라우팅 가이드
 ├── .github/workflows/
-│   ├── ci.yml : 타깃별 fmt, clippy, build, test, MSRV 검사
+│   ├── ci.yml : 타깃별 fmt, clippy, build, test, no-default-features 검사, MSRV 1.98 검사
 │   └── release.yml : 타깃별 릴리스 아카이브와 체크섬
-├── .cargo/config.toml : 로컬 링커, 테스트 환경 격리
+├── .cargo/config.toml : vendor 소스 치환, 로컬 링커, 빌드 환경(libclang, CMake/Ninja, C++ 런타임), 테스트 환경 격리
 ├── .cmd/
 │   ├── build.cmd : Windows 릴리스 배포, Authenticode 서명
 │   ├── publish.cmd : crates.io 배포
 │   └── sign.ps1 : 릴리스 exe 서명 (사내 또는 로컬 인증서)
 ├── assets/icon/ : 앱 아이콘 (rust-fs-mcp.webp·-small.webp 원본, build_icon.py, 생성된 rust-fs-mcp.ico)
 ├── build.rs : Windows 아이콘·VERSIONINFO·manifest 삽입, gnullvm 타깃용 libunwind.dll 복사
-├── Cargo.toml : 패키지 메타데이터, 의존성
+├── Cargo.toml : 패키지 메타데이터, 의존성, 기능(기본 web-wreq: stream 기능을 켠 wreq, wreq-util, tokio, futures-util)
 ├── README-ko.md : 사용 안내
 └── LICENSE.md : Apache-2.0
 ```

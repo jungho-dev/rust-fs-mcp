@@ -83,7 +83,7 @@ rust-fs-mcp/
 │       ├── config/
 │       │   ├── mod.rs : config gateway
 │       │   ├── paths.rs : home expansion, path normalization
-│       │   ├── settings.rs : config.toml loader ([output], [mysql], [redis])
+│       │   ├── settings.rs : config.toml loader ([output], [web], [mysql], [redis])
 │       │   ├── redis.rs : [redis] and [redis.<name>] targets, key defaults, name rules
 │       │   └── client.rs : MCP host detection, per-host result policy
 │       ├── process/
@@ -117,7 +117,11 @@ rust-fs-mcp/
 │           ├── challenge.rs : bot-challenge detection from response headers and challenge bodies
 │           ├── fallback.rs : Wayback Machine snapshot fallback for challenged pages
 │           ├── http.rs : HTTP client, SSRF guard, RFC 3986 URL resolution
-│           ├── search.rs : Google Programmable Search element client, DuckDuckGo HTML fallback
+│           ├── profile.rs : Chrome 148/149 profiles (emulation, Windows header set, custom User-Agent matching, CR/LF/NUL rejection)
+│           ├── wreq_transport.rs : default wreq transport (browser emulation, coherent headers, cookie jar, decompression, streaming body cap, proxy, identity retry, sanitized errors)
+│           ├── search.rs : web-search backends (Bing HTML first, DuckDuckGo HTML fallback, Google CSE on request), shared deadline budget
+│           ├── search/
+│           │   └── bing.rs : Bing HTML SERP client with page offsets, dependency-free `li.b_algo` parser and `ck/a` redirect decode
 │           └── html.rs : HTML tree builder, text, markdown, links, and readability converters
 ├── tests/
 │   ├── tool_matrix.rs : calls every catalog tool through dispatch
@@ -132,16 +136,16 @@ rust-fs-mcp/
 │   ├── gemini/FS.md : Gemini CLI routing guide
 │   └── opencode/FS.md : OpenCode routing guide
 ├── .github/workflows/
-│   ├── ci.yml : fmt, clippy, build, test per target, MSRV check
+│   ├── ci.yml : fmt, clippy, build, test per target, no-default-features check, MSRV 1.98 check
 │   └── release.yml : per-target release archives and checksums
-├── .cargo/config.toml : local linker, test environment isolation
+├── .cargo/config.toml : vendor source replacement, local linker, build environment (libclang, CMake/Ninja, C++ runtime), test environment isolation
 ├── .cmd/
 │   ├── build.cmd : Windows release deploy, Authenticode signing
 │   ├── publish.cmd : crates.io publish
 │   └── sign.ps1 : release exe signing (company or local cert)
 ├── assets/icon/ : app icon (rust-fs-mcp.webp and -small.webp masters, build_icon.py, generated rust-fs-mcp.ico)
 ├── build.rs : Windows icon, VERSIONINFO and manifest, libunwind.dll copy for gnullvm
-├── Cargo.toml : package metadata, dependencies
+├── Cargo.toml : package metadata, dependencies, features (default web-wreq: wreq with stream, wreq-util, tokio, futures-util)
 ├── README.md : usage guide
 └── LICENSE.md : Apache-2.0
 ```

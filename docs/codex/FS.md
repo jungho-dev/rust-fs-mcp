@@ -106,8 +106,8 @@ command = "/absolute/path/to/rust-fs-mcp"
     - `git-status`, `git-diff`, `git-show`, `git-add`, `git-commit`, `git-amend`.
     - Two local files, or a file against inline text, without git: `file-diff`; `git-diff` stays the route for repository revisions.
 6. **Web**
-    - Search-engine query, single or batch (`queries[]`): `web-search`; Google first, DuckDuckGo fallback; `fetchTop: N` (max 5) adds readable text of the top N hits, replacing a follow-up `web-fetch` round.
-    - `web-search` options: `maxResults` (default 10, max 20), `engine` (`auto`, `google`, `duckduckgo`), `lang`, `fetchChars` (default 3000 per page), `timeoutMs` (default 15000); Google operators such as `site:` work inside `query`.
+    - Search-engine query, single or batch (`queries[]`): `web-search`; Bing HTML first, DuckDuckGo HTML fallback; `fetchTop: N` (max 5) adds readable text of the top N hits, replacing a follow-up `web-fetch` round.
+    - `web-search` options: `maxResults` (default 10, max 20), `engine` (`auto`, `bing`, `duckduckgo`, `google`; `ddg` aliases `duckduckgo`), `page` (1-10, default 1, Bing pagination only), `lang`, `fetchChars` (default 3000 per page), `timeoutMs` (default 15000); operators such as `site:` work inside `query`.
     - URL fetch, single or batch: `web-fetch`.
     - Held HTML to text, markdown, links, or readability: `web-extract`.
     - URL download to a file: `download-to-file`.
@@ -190,8 +190,9 @@ command = "/absolute/path/to/rust-fs-mcp"
     - Multi-revision `git-show` is efficient with `objects[]` and `stat: true`.
     - Use `git-diff` with `nameOnly` for changed-file lists.
 2. **Web**
-    - `rust-fs-mcp` has no JavaScript-rendering tool, so client-rendered (SPA) pages cannot be fetched through it.
-    - `web-search` asks Google through an unofficial element endpoint that can change, so the DuckDuckGo fallback stays; a fallback result names the failed engine.
+    - `rust-fs-mcp` has no JavaScript-rendering tool (no browser/CDP tier yet; deferred), so client-rendered (SPA) pages cannot be fetched through it.
+    - Web tools use the default `wreq` transport with Chrome TLS/HTTP2 emulation (`chrome149` default or `chrome148`; other `chrome<digits>` names run as `chrome149`), coherent User-Agent and `Sec-Ch-Ua*` client hints (a custom UA with Chrome major 148/149 uses the matching profile's headers and hints, other custom UAs drop `sec-ch-ua`, `sec-ch-ua-mobile`, and `sec-ch-ua-platform`, and CR/LF/NUL UAs are rejected), an in-memory cookie jar, gzip/br/deflate/zstd decompression, a decompressed-bytes body cap enforced on streamed chunks, one `timeoutMs` budget across redirect hops and any identity retry, an optional `[web] proxy` (`localhost`, `127.0.0.1`, and `::1` bypass it; with a proxy, DNS pinning applies only to direct connections while non-public targets are still rejected locally, and a malformed proxy URL fails with a sanitized error), and a one-shot identity retry when `identity_retry` is true (default) on a bare 403 without a bot challenge for buffered GET with profile headers (challenge 403, custom UA, form POST, and streaming `download-to-file` skip it, and a retry error returns the original response); `transport = "ureq"` in `[web]` or a `--no-default-features` build keeps the legacy `ureq` path.
+    - `web-search` `auto` asks Bing HTML first and falls back to DuckDuckGo HTML when Bing fails or finds nothing, and a fallback result names the failed engine; Google Programmable Search through its unofficial element endpoint runs only when `engine: "google"` is chosen; `page` 1-10 paginates Bing only.
     - `web-fetch` names a bot challenge in its error; with `fallback` (default true) it retries a bot challenge or HTTP 403, 429, or 503 through a labeled Wayback Machine snapshot.
 3. **Structural rewrite**
     - `file-replace` `mode: "ast"` needs the `ast-grep` CLI; without it the mode returns an install-guidance error, and every other tool keeps working.

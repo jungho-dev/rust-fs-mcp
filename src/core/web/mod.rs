@@ -10,7 +10,11 @@ mod challenge;
 mod fallback;
 pub mod html;
 mod http;
+#[cfg(feature = "web-wreq")]
+mod profile;
 mod search;
+#[cfg(feature = "web-wreq")]
+mod wreq_transport;
 
 pub use challenge::*;
 pub use fallback::*;

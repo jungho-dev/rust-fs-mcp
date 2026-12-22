@@ -8,6 +8,7 @@
 //! An unset output.compress leaves the choice to the detected MCP host (core::client).
 //! `[mysql]` with host and user turns on the mysql-query tool; the password comes from password_env, password_dpapi, or password.
 //! `[redis]` and `[redis.<name>]` sections with a host turn on the redis-command tool (core::config::redis).
+//! `[web]` sets web transport (`wreq` default or `ureq`), chrome profile, proxy, and identity retry.
 //!
 
 use super::redis::RedisSections;
@@ -70,6 +71,23 @@ pub struct MysqlSettings {
     pub query_timeout_ms: u64,
     pub max_rows: usize,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebSettings {
+    pub transport: String,
+    pub profile: String,
+    pub proxy: Option<String>,
+    pub identity_retry: bool,
+}
+impl Default for WebSettings {
+    fn default() -> Self {
+        Self {
+            transport: DEFAULT_WEB_TRANSPORT.to_string(),
+            profile: DEFAULT_WEB_PROFILE.to_string(),
+            proxy: None,
+            identity_retry: true,
+        }
+    }
+}
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Settings {
     // None = 호스트 기본값
@@ -79,10 +97,13 @@ pub struct Settings {
     pub mysql: Option<MysqlSettings>,
     // 비어 있으면 redis-command 끔
     pub redis: Vec<RedisTarget>,
+    pub web: WebSettings,
 }
 const DEFAULT_MYSQL_PORT: u64 = 3306;
 const DEFAULT_MYSQL_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_MYSQL_MAX_ROWS: u64 = 1_000;
+const DEFAULT_WEB_TRANSPORT: &str = "wreq";
+const DEFAULT_WEB_PROFILE: &str = "chrome149";
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 
 // 1. Settings access ----------------------------------------------------------
@@ -193,6 +214,39 @@ pub fn parse_settings(text: &str) -> (Settings, Vec<String>) {
                     )),
                 }
             }
+            ("web", "transport") => match parse_string(raw_value) {
+                Some("wreq") => settings.web.transport = "wreq".to_string(),
+                Some("ureq") => settings.web.transport = "ureq".to_string(),
+                _ => warnings.push(format!(
+                    "line {line_no}: web.transport must be \"wreq\" or \"ureq\""
+                )),
+            },
+            ("web", "profile") => match parse_string(raw_value) {
+                Some(text)
+                    if text.strip_prefix("chrome").is_some_and(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    }) =>
+                {
+                    settings.web.profile = text.to_string();
+                }
+                _ => warnings.push(format!(
+                    "line {line_no}: web.profile must be chrome<digits> such as chrome148 or chrome149"
+                )),
+            },
+            ("web", "proxy") => match parse_string(raw_value) {
+                Some(text) if !text.trim().is_empty() => {
+                    settings.web.proxy = Some(text.trim().to_string());
+                }
+                Some(_) => settings.web.proxy = None,
+                None => warnings.push(format!("line {line_no}: web.proxy must be a string")),
+            },
+            ("web", "identity_retry") => match raw_value {
+                "true" => settings.web.identity_retry = true,
+                "false" => settings.web.identity_retry = false,
+                _ => warnings.push(format!(
+                    "line {line_no}: web.identity_retry must be true or false"
+                )),
+            },
             (name, _) if RedisSections::claims(name) => {
                 redis_sections.accept(name, key, raw_value, line_no, &mut warnings);
             }
@@ -345,5 +399,72 @@ mod tests {
             PasswordSource::Plain(" sentinel-secret ".to_string())
         );
         assert!(!format!("{settings:?}").contains("sentinel-secret"));
+    }
+    #[test]
+    fn web_defaults_without_section() {
+        let (settings, warnings) = parse_settings("");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            settings.web,
+            WebSettings {
+                transport: "wreq".to_string(),
+                profile: "chrome149".to_string(),
+                proxy: None,
+                identity_retry: true,
+            }
+        );
+    }
+    #[test]
+    fn parses_web_section() {
+        let text = "[web]\ntransport = \"ureq\"\nprofile = \"chrome148\"\nproxy = \"http://127.0.0.1:8080\"\nidentity_retry = false\n";
+        let (settings, warnings) = parse_settings(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            settings.web,
+            WebSettings {
+                transport: "ureq".to_string(),
+                profile: "chrome148".to_string(),
+                proxy: Some("http://127.0.0.1:8080".to_string()),
+                identity_retry: false,
+            }
+        );
+    }
+    #[test]
+    fn web_proxy_empty_is_none() {
+        let (settings, warnings) = parse_settings("[web]\nproxy = \"\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.web.proxy, None);
+
+        let (settings, warnings) = parse_settings("[web]\nproxy = \"   \"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.web.proxy, None);
+
+        let (settings, warnings) = parse_settings("[web]\nproxy = ' socks5://127.0.0.1:1080 '\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            settings.web.proxy,
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
+    }
+    #[test]
+    fn web_invalid_values_keep_defaults_and_warn() {
+        let text = "[web]\ntransport = \"curl\"\nprofile = \"safari\"\nproxy = 8080\nidentity_retry = \"yes\"\n";
+        let (settings, warnings) = parse_settings(text);
+        assert_eq!(settings.web, WebSettings::default());
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings[0].contains("web.transport"), "{warnings:?}");
+        assert!(warnings[1].contains("web.profile"), "{warnings:?}");
+        assert!(warnings[2].contains("web.proxy"), "{warnings:?}");
+        assert!(warnings[3].contains("web.identity_retry"), "{warnings:?}");
+    }
+    #[test]
+    fn web_profile_accepts_chrome_digits() {
+        let (settings, warnings) = parse_settings("[web]\nprofile = \"chrome159\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.web.profile, "chrome159");
+
+        let (settings, warnings) = parse_settings("[web]\nprofile = \"chrome\"\n");
+        assert_eq!(settings.web.profile, "chrome149");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 }

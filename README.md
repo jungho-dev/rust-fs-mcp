@@ -18,7 +18,8 @@
     - In-process path finding with `fd` semantics, pattern replacement with `sd` semantics, and unified diffs on the `similar` library.
     - Batch-first input: same-kind operations take an `items[]` or `paths[]` array and run on a pooled parallel executor.
     - In-process content search on ripgrep's own libraries (`grep-searcher`, `ignore`).
-    - A tokio-free HTTPS client behind a per-hop SSRF guard.
+    - Bing-first web search with a dependency-free Bing HTML parser, and Google Programmable Search only when requested.
+    - A browser-emulating HTTPS transport (`wreq` with Chrome TLS/HTTP2 profiles, coherent `Sec-Ch-Ua*` client hints, cookie jar, decompression, optional proxy) behind a per-hop SSRF guard, with a tokio-free `ureq` fallback.
     - One compact response envelope, size-bounded to stay under an MCP client's output-token cap.
 4. **Documents**
     - Korean version: [README-ko.md](README-ko.md)
@@ -45,7 +46,7 @@
     - `x86_64-unknown-linux-gnu`
     - `aarch64-unknown-linux-gnu`
 5. **crates.io**
-    - Build from source instead with `cargo install rust-fs-mcp` (Rust 1.88 or newer): [crates.io/crates/rust-fs-mcp](https://crates.io/crates/rust-fs-mcp).
+    - Build from source instead with `cargo install rust-fs-mcp` (Rust 1.98 or newer; the default `web-wreq` feature needs the BoringSSL build prerequisites in Build From Source): [crates.io/crates/rust-fs-mcp](https://crates.io/crates/rust-fs-mcp).
 
 ### 2. Verify
 
@@ -308,8 +309,10 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **web-search**
     - Runs one query, `queries[]`, or `items[]` (parallel) and returns numbered title, URL, and snippet hits; `maxResults` default 10, max 20.
-    - Engine `auto` (default): Google Programmable Search through the `cse.google.com` element endpoint first, so it works where only Google domains are reachable; DuckDuckGo HTML (form POST) when Google fails or finds nothing; a fallback result names the failed engine.
-    - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; the element endpoint is unofficial and can change, so the DuckDuckGo fallback stays.
+    - Engine `auto` (default): Bing HTML (`www.bing.com/search`) first; DuckDuckGo HTML (form POST) when Bing fails or finds nothing; Google Programmable Search through the `cse.google.com` element endpoint only when `engine: "google"` is chosen; a fallback result names the failed engine.
+    - Bing parses `li.b_algo` results with a dependency-free parser, decodes `bing.com/ck/a` redirect links, and drops ads and non-http links; `page` (1-10, default 1) paginates Bing only (`first = (page - 1) * 10 + 1`), and a `page` above 1 with any other engine returns an error.
+    - Engine names are `auto`, `bing`, `duckduckgo`, and `google`; `ddg` is accepted as an alias for `duckduckgo`.
+    - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; the element endpoint is unofficial and can change, so Google runs only on request.
     - `fetchTop: N` (max 5) also returns the readability text of the top N hits, `fetchChars` (default 3000) each, fetched in parallel; a blocked page becomes a one-line `(fetch failed: ...)` note.
     - `lang` sets the interface language; default `ko` for a Korean query, else `en`; every request of one query shares one `timeoutMs` budget (default 15000).
     - Measured through `claude -p` (Sonnet, 5 current-version questions, 2 runs each) against the built-in WebSearch: 9/10 vs 6/10 correct answers, 5.7 s vs 11.6 s wall time, 2.5 vs 3.3 turns, $0.014 vs $0.065 per question.
@@ -332,14 +335,26 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Downloads one or many URLs, streamed to a temp file and renamed into place.
     - `overwrite: true` replaces an existing file through that rename without deleting it first, so a failed download or rename leaves the original in place.
     - Items that share a destination in one batch run in order instead of in parallel; without `overwrite` the later item fails with `File already exists`.
-5. **SSRF guard**
+5. **Transport and identity**
+    - The default transport is `wreq` (feature `web-wreq`, on by default; it pulls in `wreq` with its `stream` feature, `wreq-util`, `tokio`, and `futures-util`), with TLS/HTTP2 browser emulation through `wreq` and `wreq-util`; `transport = "ureq"` in `[web]`, or a build with `--no-default-features`, keeps the legacy `ureq` path and its fixed older header set.
+    - On the `wreq` transport, `[web] profile` selects the emulated Chrome profile: `chrome149` (default) or `chrome148`; config accepts any lowercase `chrome<digits>` name, but at run time only `chrome148` (compared after trimming and ignoring case) selects that profile and every other name runs as `chrome149`.
+    - Requests send the profile's Windows User-Agent (Chrome/149.0.0.0 or Chrome/148.0.0.0) with matching `Sec-Ch-Ua*` client hints plus Accept, Accept-Language, Accept-Encoding, Sec-Fetch, Upgrade-Insecure-Requests, and Priority defaults; an unset or blank `userAgent`, the built-in default UA, or the profile's own UA uses the profile headers, a custom UA whose Chrome major is 148 or 149 (with `Edg/`, `EdgA/`, `EdgIOS/`, `Edge/`, or `OPR/` excluded case-insensitively) uses the matching profile's headers, hints, and transport emulation, and any other custom UA keeps the profile headers but drops `sec-ch-ua`, `sec-ch-ua-mobile`, and `sec-ch-ua-platform`; a custom UA with CR, LF, or NUL fails with `Invalid User-Agent header value`.
+    - On the `wreq` transport, response cookies are kept in an in-memory jar for later requests, and responses are decompressed for `gzip`, `br`, `deflate`, and `zstd`.
+    - One `timeoutMs` deadline covers the whole redirect chain and any identity retry; the SSRF check and pinned DNS repeat on every redirect hop.
+    - On the `wreq` transport, response bodies stream as chunks arrive and the body cap applies to decompressed bytes: `web-fetch` aborts as soon as a chunk would cross `maxBytes`, and `download-to-file` writes only complete chunks that stay within the cap before aborting on the crossing chunk.
+    - On the `wreq` transport, `[web] proxy` routes requests through an optional proxy; `localhost`, `127.0.0.1`, and `::1` bypass it. When a proxy is configured, the proxy resolves the target, so DNS pinning applies only to direct connections; private targets are still rejected locally, and a malformed proxy URL fails the request with a sanitized error.
+    - On the `wreq` transport, `identity_retry` (default `true`): a buffered GET fetch that gets a bare HTTP 403 with no bot challenge while profile headers were used (not a custom `userAgent`) retries once with the alternate profile inside the same deadline; a challenge 403, custom `userAgent`, form POST, and streaming `download-to-file` skip the retry; the first response's cookies stay in the shared jar for the retry; if the retry request errors, the original response is returned, and a second 403 is kept.
+    - Challenge detection and the Wayback fallback are unchanged.
+6. **SSRF guard**
+    - URLs must be RFC 3986 percent-encoded: raw spaces and control characters are rejected with `Invalid URL` (use `%20` for a space).
     - `web-search`, `web-fetch`, `download-to-file`, and `file-read` with `isUrl` resolve the host and reject non-public addresses: private, link-local, unique-local, CGNAT, multicast/reserved, and embedded-IPv4 IPv6 forms.
     - The check repeats on every redirect hop.
     - Loopback (`localhost`, `127.0.0.0/8`, `::1`) is allowed for local development.
     - Validated addresses are pinned into the connection resolver, so a DNS answer that changes between check and connect cannot redirect the request.
-6. **Retry**
+    - With a `[web] proxy`, the proxy resolves the target, so DNS pinning applies only to direct connections; private targets are still rejected locally.
+7. **Retry**
     - `web-fetch`, `download-to-file`, and `file-read` with `isUrl` retry a connection reset that arrives before any response byte once, because these GET requests are idempotent; a second reset is reported as an error.
-7. **Body size**
+8. **Body size**
     - `web-fetch` defaults to 20,000,000 bytes.
     - `download-to-file` defaults to the 200,000,000-byte hard ceiling.
     - An explicit `maxBytes` can move either value up to that ceiling.
@@ -650,6 +665,21 @@ $sealed = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'Current
 [IO.File]::WriteAllBytes("$HOME\.config\rust-fs-mcp\mysql-password.dpapi", $sealed)
 ```
 
+6. **Web transport**
+    - `[web]` sets the web tools' transport, browser profile, optional proxy, and identity retry; every key is optional, and an invalid value keeps its default with a warning to stderr.
+    - `transport` is `"wreq"` (default, browser TLS/HTTP2 emulation through the `web-wreq` feature) or `"ureq"` (legacy client); a build with `--no-default-features` has only the `ureq` path.
+    - For the `wreq` transport, `profile` is `"chrome149"` (default) or `"chrome148"`; config accepts any lowercase `chrome<digits>` name, and at run time only `chrome148` (compared after trimming and ignoring case) selects that profile while every other name runs as `chrome149`.
+    - `proxy` is an optional proxy URL such as `"http://127.0.0.1:8080"` for the `wreq` transport; an empty value means none, `localhost`, `127.0.0.1`, and `::1` bypass it, and a malformed proxy URL fails the request with a sanitized error.
+    - On the `wreq` transport, `identity_retry` (default `true`) retries a bare HTTP 403 once with the alternate profile on a buffered GET that used profile headers and hit no bot challenge; challenge 403, custom `userAgent`, form POST, and streaming `download-to-file` skip the retry, and a retry error returns the original response.
+
+```toml
+[web]
+transport = "wreq" # "wreq" | "ureq"
+profile = "chrome149" # default; or "chrome148"
+# proxy = "http://127.0.0.1:8080" # optional; empty or omitted = none
+identity_retry = true # bare-403 one-shot alternate-profile retry (buffered GET)
+```
+
 ---
 
 ## Build From Source
@@ -657,8 +687,15 @@ $sealed = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'Current
 ### 1. Requirements
 
 1. **Toolchain**
-    - Rust 1.88 or newer (edition 2024).
-2. **Runtime**
+    - Rust 1.98 or newer (edition 2024).
+2. **Build prerequisites**
+    - The default `web-wreq` feature compiles BoringSSL through `btls-sys`, which needs CMake with Ninja (`CMAKE_GENERATOR=Ninja`), Perl, NASM, and an LLVM libclang for bindgen.
+    - Git on PATH: `btls-sys` applies its BoringSSL patches with `git init` and `git apply` during the default `web-wreq` build (skipped when a precompiled or pre-patched native BoringSSL is configured).
+    - Point `LIBCLANG_PATH` at the directory that holds libclang (Windows `libclang.dll`, Linux `libclang.so`, macOS `libclang.dylib`), for example in the `[env]` section of a local `.cargo/config.toml` or as an environment variable.
+    - The tracked `.cargo/config.toml` `[env]` section applies host-wide, not only on the Windows gnullvm host target: it sets `CC`, `CXX`, `CMAKE_GENERATOR=Ninja`, `BORING_BSSL_RUST_CPPLIB=c++`, `LIBCLANG_PATH`, the target-suffixed `CC_x86_64_pc_windows_gnullvm`, `CXX_x86_64_pc_windows_gnullvm`, and `AR_x86_64_pc_windows_gnullvm` clang paths, and `BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm=--target=x86_64-pc-windows-gnu` because libclang 22 does not know gnullvm; a non-Windows or non-local checkout that keeps the tracked file must override these values in its environment (external variables win because they are not forced) or remove them from the file, and CI deletes `.cargo/config.toml` before building.
+    - A build with `--no-default-features` skips `wreq` and BoringSSL and keeps the `ureq` transport; CI checks it with `cargo check --locked --no-default-features`.
+    - `.cargo/config.toml` can replace crates-io with the project `vendor/` directory; CI removes that file and builds from crates.io.
+3. **Runtime**
     - `git` on PATH, only for the git tools.
     - The optional `ast-grep` CLI on PATH, only for `file-replace` `mode: "ast"`.
     - The optional `pdftotext` and `magick` programs, only for PDF text and non-web image reads in `file-read`; set `RUST_FS_MCP_PDFTOTEXT` or `RUST_FS_MCP_MAGICK` to an absolute path, or leave them on PATH.
@@ -692,7 +729,8 @@ cargo build --release --target aarch64-apple-darwin
     - Behavior follows the installed git version, including its submodule and rename-detection defaults.
     - The ancestor walk ignores `safe.directory` ownership checks and `core.worktree`; such repositories fail on the following git command, not at toplevel resolution.
 2. **Web**
-    - There is no browser tier, so JavaScript-rendered (client-side) pages cannot be fetched.
+    - There is no browser or CDP tier yet (deferred), so JavaScript-rendered (client-side) pages cannot be fetched.
+    - Browser emulation reduces bot detection but does not guarantee access to every site or bypass CAPTCHAs.
 3. **ast-grep**
     - `file-replace` `mode: "ast"` needs the `ast-grep` CLI (validated with 0.51.1), found as ast-grep lookup describes; without it the mode returns an install-guidance error, and every other tool is unaffected.
     - The server never falls back to `sg`, which is an unrelated command on Linux.
@@ -735,8 +773,9 @@ cargo test --locked
 
 2. **Targets**
     - CI runs clippy, build, and tests on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `aarch64-apple-darwin`, each on its native runner.
-    - A separate MSRV job runs `cargo check --locked --all-targets` on Rust 1.88.0.
-    - The MSRV check and `cargo clippy --all-targets -- -D warnings` for x86_64 and aarch64 on Linux, macOS, and Windows MSVC were verified; the non-host targets were checked without linking.
+    - Each target job uses the runner's `git` and installs the other BoringSSL prerequisites (`cmake`, `ninja`, `perl`, `clang` with libclang and `LIBCLANG_PATH`, `nasm`), then runs `cargo check --locked --no-default-features` before the build, so the `ureq`-only build is checked too.
+    - A separate MSRV job runs `cargo check --locked --all-targets` on Rust 1.98.0.
+    - The MSRV check and `cargo clippy --all-targets -- -D warnings` for x86_64 and aarch64 on Linux, macOS, and Windows MSVC were verified before the Rust 1.98 and wreq change and are not yet re-verified for the new dependency set; the non-host targets were checked without linking.
 
 ### 2. Tests
 

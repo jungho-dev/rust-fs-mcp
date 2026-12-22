@@ -18,7 +18,8 @@
     - `fd` 방식 경로 찾기, `sd` 방식 패턴 치환, `similar` 라이브러리 기반 unified diff를 프로세스 안에서 실행
     - Batch-first 입력: 같은 종류의 작업을 `items[]` 또는 `paths[]` 배열로 받아 병렬 실행
     - ripgrep 자체 라이브러리(`grep-searcher`, `ignore`)로 프로세스 안에서 내용 검색
-    - tokio 없는 HTTPS 클라이언트와 hop마다 검사하는 SSRF guard
+    - 의존성 없는 Bing HTML 파서를 쓰는 Bing 우선 검색과, 요청할 때만 쓰는 Google Programmable Search
+    - Chrome TLS/HTTP2 프로파일, 정합성 있는 `Sec-Ch-Ua*` client hint, cookie jar, 응답 압축 해제, 선택 proxy를 갖춘 브라우저 에뮬레이션 HTTPS 전송(`wreq`)과 hop마다 검사하는 SSRF guard, tokio 없는 `ureq` fallback
     - 클라이언트 출력 토큰 한도 아래로 크기를 제한한 단일 compact 응답 envelope
 4. **문서**
     - 영어 원문: [README.md](README.md)
@@ -45,7 +46,7 @@
     - `x86_64-unknown-linux-gnu`
     - `aarch64-unknown-linux-gnu`
 5. **crates.io**
-    - 소스에서 빌드하려면 `cargo install rust-fs-mcp`를 실행함(Rust 1.88 이상): [crates.io/crates/rust-fs-mcp](https://crates.io/crates/rust-fs-mcp)
+    - 소스에서 빌드하려면 `cargo install rust-fs-mcp`를 실행함(Rust 1.98 이상, 기본 `web-wreq` 기능은 소스에서 빌드의 BoringSSL 빌드 사전 요구 사항 필요): [crates.io/crates/rust-fs-mcp](https://crates.io/crates/rust-fs-mcp)
 
 ### 2. 검증
 
@@ -308,8 +309,10 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **web-search**
     - query 하나, `queries[]`, `items[]`(병렬)를 검색해 번호 붙은 제목, URL, snippet을 돌려줌; `maxResults` 기본 10, 최대 20
-    - 엔진 `auto`(기본): `cse.google.com` element endpoint를 쓰는 Google Programmable Search가 1순위라 Google 도메인만 열린 망에서도 동작; Google이 실패하거나 결과가 없으면 DuckDuckGo HTML(form POST)로 넘어가고, fallback 결과에 실패한 엔진을 밝힘
-    - Google은 공개 웹 전체 검색 엔진 id와 캐시한 `cse_token`(10분)을 쓰고, Google이 거부하면 1회 새로 받음; element endpoint는 비공식이라 바뀔 수 있어 DuckDuckGo fallback을 유지
+    - 엔진 `auto`(기본): Bing HTML(`www.bing.com/search`)이 우선이고, Bing이 실패하거나 결과가 없으면 DuckDuckGo HTML(form POST)로 넘어가며, Google Programmable Search(`cse.google.com` element endpoint)는 `engine: "google"`을 고른 경우에만 씀; fallback 결과에 실패한 엔진을 밝힘
+    - Bing은 의존성 없는 파서로 `li.b_algo` 결과를 읽고 `bing.com/ck/a` redirect 링크를 해석하며 광고와 http가 아닌 링크를 버림; `page`(1-10, 기본 1)는 Bing만 페이지를 넘기고(`first = (page - 1) * 10 + 1`), 다른 엔진에 1보다 큰 `page`를 주면 오류
+    - 엔진 이름은 `auto`, `bing`, `duckduckgo`, `google`이고 `ddg`는 `duckduckgo` 별칭으로 받음
+    - Google은 공개 웹 전체 검색 엔진 id와 캐시한 `cse_token`(10분)을 쓰고, Google이 거부하면 1회 새로 받음; element endpoint는 비공식이라 바뀔 수 있어 Google은 요청 시에만 씀
     - `fetchTop: N`(최대 5)은 상위 N개 결과의 readability 본문을 `fetchChars`(기본 3000)씩 병렬로 함께 돌려주며, 막힌 페이지는 한 줄 `(fetch failed: ...)` 메모로 대신함
     - `lang`은 인터페이스 언어: 한글 query면 기본 `ko`, 아니면 `en`; query 하나의 요청 전체가 `timeoutMs`(기본 15000) 예산 하나를 나눠 씀
     - `claude -p`(Sonnet, 최신 버전 질문 5개, 각 2회)로 내장 WebSearch와 비교한 측정값: 정답 9/10 대 6/10, 소요 5.7초 대 11.6초, turn 2.5 대 3.3, 질문당 $0.014 대 $0.065
@@ -332,14 +335,26 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - URL 하나 또는 여러 개를 임시 파일로 스트리밍한 뒤 제자리로 rename
     - `overwrite: true`는 기존 파일을 먼저 지우지 않고 그 rename으로 교체하므로, 다운로드나 rename이 실패하면 원본이 그대로 남음
     - 한 batch에서 목적지가 같은 항목은 병렬이 아니라 순서대로 실행되며, `overwrite`가 없으면 뒤 항목이 `File already exists`로 실패
-5. **SSRF guard**
+5. **전송과 identity**
+    - 기본 전송은 `wreq`(기능 `web-wreq`, 기본 활성; `stream` 기능을 켠 `wreq`, `wreq-util`, `tokio`, `futures-util`을 포함)이고 `wreq`, `wreq-util`로 TLS/HTTP2 브라우저 에뮬레이션을 함; `[web]`의 `transport = "ureq"` 또는 `--no-default-features` 빌드는 기존 `ureq` 경로와 그 고정된 예전 헤더 집합을 유지함
+    - `wreq` 전송에서 `[web] profile`은 에뮬레이션할 Chrome 프로파일을 고름: `chrome149`(기본) 또는 `chrome148`; 설정은 소문자 `chrome<digits>` 이름이면 통과시키지만 실행 시에는 앞뒤 공백 제거와 대소문자 무시 비교로 `chrome148`만 그 프로파일을 고르고 나머지 이름은 `chrome149`로 실행됨
+    - 요청은 프로파일의 Windows User-Agent(Chrome/149.0.0.0 또는 Chrome/148.0.0.0)와 정합성 있는 `Sec-Ch-Ua*` client hint, Accept, Accept-Language, Accept-Encoding, Sec-Fetch, Upgrade-Insecure-Requests, Priority 기본값을 보냄; `userAgent` 미지정·공백, 내장 기본 UA, 프로파일 자체 UA는 프로파일 헤더를 쓰고, Chrome 주 버전이 148 또는 149인 사용자 지정 UA(`Edg/`, `EdgA/`, `EdgIOS/`, `Edge/`, `OPR/`는 대소문자 무시로 제외)는 맞는 프로파일의 헤더·hint·전송 에뮬레이션을 쓰며, 그 밖의 사용자 지정 UA는 프로파일 헤더를 유지하되 `sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform` 세 헤더를 지움; CR, LF, NUL이 든 사용자 지정 UA는 `Invalid User-Agent header value`로 실패함
+    - `wreq` 전송에서는 응답 cookie를 메모리 안 jar에 남겨 다음 요청에 쓰고, 응답을 `gzip`, `br`, `deflate`, `zstd`로 압축 해제함
+    - `timeoutMs` 데드라인 하나가 redirect 체인 전체와 identity 재시도를 함께 덮으며, SSRF 검사와 고정 DNS는 redirect hop마다 반복함
+    - `wreq` 전송에서는 응답 본문이 chunk가 도착하는 대로 스트리밍되고 본문 상한은 압축 해제한 byte에 적용됨: `web-fetch`는 chunk가 `maxBytes`를 넘으면 그 즉시 본문을 중단하고, `download-to-file`은 상한 안의 완전한 chunk만 쓴 뒤 상한을 넘기는 chunk에서 중단함
+    - `wreq` 전송에서는 `[web] proxy`가 선택 proxy로 요청을 보내며 `localhost`, `127.0.0.1`, `::1`만 proxy를 건너뜀; proxy를 설정하면 proxy가 대상 호스트를 resolve하므로 DNS 고정은 직접 연결에만 적용되고, private 대상은 로컬에서 여전히 거부함; 잘못된 proxy URL은 자격 증명을 가린 오류와 함께 요청을 실패시킴
+    - `wreq` 전송에서 `identity_retry`(기본 `true`): 프로파일 헤더를 쓴 buffered GET 요청(사용자 지정 `userAgent` 제외)이 bot challenge가 없는 순수 HTTP 403을 받으면 같은 데드라인 안에서 대체 프로파일로 1회 재시도함; challenge 403, 사용자 지정 `userAgent`, form POST, 스트리밍 `download-to-file`은 재시도를 건너뛰고, 첫 응답의 cookie는 재시도용 공유 jar에 남으며, 재시도 요청이 오류로 끝나면 원래 응답을 돌려주고 두 번째 403은 그대로 반환함
+    - challenge 판정과 Wayback fallback은 그대로임
+6. **SSRF guard**
+    - URL은 RFC 3986 퍼센트 인코딩이어야 함: 공백과 제어 문자를 그대로 보내면 `Invalid URL`로 거부됨(공백은 `%20` 사용)
     - `web-search`, `web-fetch`, `download-to-file`, `isUrl`을 쓴 `file-read`는 호스트를 resolve해서 공개 주소가 아니면 거부: private, link-local, unique-local, CGNAT, multicast/reserved, IPv4를 품은 IPv6 형태
     - redirect hop마다 다시 검사
     - 로컬 개발용으로 loopback(`localhost`, `127.0.0.0/8`, `::1`)은 허용
     - 검증한 주소를 연결 resolver에 고정하므로, 검사와 연결 사이에 DNS 응답이 바뀌어도 요청 대상이 바뀌지 않음
-6. **재시도**
+    - `[web] proxy`를 설정하면 proxy가 대상을 resolve하므로 DNS 고정은 직접 연결에만 적용되고, private 대상은 로컬에서 여전히 거부함
+7. **재시도**
     - `web-fetch`, `download-to-file`, `isUrl`을 쓴 `file-read`는 멱등 GET 요청이므로, 응답 byte가 오기 전에 연결이 reset되면 1회 재시도하고, 두 번째 reset은 오류로 보고함
-7. **본문 크기**
+8. **본문 크기**
     - `web-fetch` 기본값 20,000,000 byte
     - `download-to-file` 기본값은 hard ceiling인 200,000,000 byte
     - 명시적 `maxBytes`로 두 값 모두 그 ceiling까지 조정 가능
@@ -650,6 +665,21 @@ $sealed = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'Current
 [IO.File]::WriteAllBytes("$HOME\.config\rust-fs-mcp\mysql-password.dpapi", $sealed)
 ```
 
+6. **웹 전송**
+    - `[web]`은 웹 도구의 전송, 브라우저 프로파일, 선택 proxy, identity retry를 설정하며, 모든 키는 선택이고 잘못된 값은 stderr 경고와 함께 기본값을 유지함
+    - `transport`는 `"wreq"`(기본, `web-wreq` 기능을 통한 브라우저 TLS/HTTP2 에뮬레이션) 또는 `"ureq"`(기존 클라이언트)이고, `--no-default-features` 빌드에는 `ureq` 경로만 있음
+    - `wreq` 전송에서 `profile`은 `"chrome149"`(기본) 또는 `"chrome148"`이고, 설정은 소문자 `chrome<digits>` 이름이면 통과시키지만 실행 시에는 앞뒤 공백 제거와 대소문자 무시 비교로 `chrome148`만 그 프로파일을 고르고 나머지 이름은 `chrome149`로 실행됨
+    - `proxy`는 `wreq` 전송이 쓰는 `"http://127.0.0.1:8080"` 같은 선택 proxy URL이고, 빈 값은 없음을 뜻하며 `localhost`, `127.0.0.1`, `::1`만 proxy를 건너뛰고, 잘못된 proxy URL은 자격 증명을 가린 오류와 함께 요청을 실패시킴
+    - `wreq` 전송에서 `identity_retry`(기본 `true`)는 프로파일 헤더를 쓴 buffered GET 요청이 bot challenge가 없는 순수 HTTP 403을 받으면 대체 프로파일로 1회 재시도함; challenge 403, 사용자 지정 `userAgent`, form POST, 스트리밍 `download-to-file`은 재시도를 건너뛰며, 재시도 요청이 오류로 끝나면 원래 응답을 돌려줌
+
+```toml
+[web]
+transport = "wreq" # "wreq" | "ureq"
+profile = "chrome149" # 기본값, 또는 "chrome148"
+# proxy = "http://127.0.0.1:8080" # 선택, 빈 값이나 생략 = 없음
+identity_retry = true # 순수 403이면 buffered GET에서 대체 프로파일로 1회 재시도
+```
+
 ---
 
 ## 소스에서 빌드
@@ -657,8 +687,15 @@ $sealed = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'Current
 ### 1. 요구 사항
 
 1. **툴체인**
-    - Rust 1.88 이상(edition 2024)
-2. **런타임**
+    - Rust 1.98 이상(edition 2024)
+2. **빌드 사전 요구 사항**
+    - 기본 `web-wreq` 기능은 `btls-sys`로 BoringSSL을 컴파일하므로 Ninja를 쓴 CMake(`CMAKE_GENERATOR=Ninja`), Perl, NASM, bindgen용 LLVM libclang이 필요함
+    - PATH의 Git: 기본 `web-wreq` 빌드에서 `btls-sys`가 `git init`과 `git apply`로 BoringSSL 패치를 적용함(미리 컴파일하거나 미리 패치한 native BoringSSL을 설정하면 건너뜀)
+    - `LIBCLANG_PATH`를 libclang이 있는 디렉터리(Windows `libclang.dll`, Linux `libclang.so`, macOS `libclang.dylib`)로 지정하며, 예를 들어 로컬 `.cargo/config.toml`의 `[env]` 절 또는 환경 변수로 설정함
+    - 추적 중인 `.cargo/config.toml`의 `[env]` 절은 Windows gnullvm 호스트 타깃만이 아니라 모든 호스트에 적용됨(host-wide): `CC`, `CXX`, `CMAKE_GENERATOR=Ninja`, `BORING_BSSL_RUST_CPPLIB=c++`, `LIBCLANG_PATH`, 타깃 접미사가 붙은 `CC_x86_64_pc_windows_gnullvm`, `CXX_x86_64_pc_windows_gnullvm`, `AR_x86_64_pc_windows_gnullvm` clang 경로, libclang 22가 gnullvm을 모르므로 `BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm=--target=x86_64-pc-windows-gnu`를 설정함; 추적 중인 파일을 유지하는 비 Windows 또는 비로컬 체크아웃은 이 값들을 환경 변수로 덮어쓰거나(강제가 아니므로 외부 값이 우선) 파일에서 지워야 하며, CI는 빌드 전에 `.cargo/config.toml`을 지움
+    - `--no-default-features`로 빌드하면 `wreq`와 BoringSSL을 건너뛰고 `ureq` 전송만 남으며, CI가 `cargo check --locked --no-default-features`로 검사함
+    - `.cargo/config.toml`은 crates-io를 프로젝트 `vendor/` 디렉터리로 치환할 수 있으며, CI는 이 파일을 지우고 crates.io에서 빌드함
+3. **런타임**
     - git 도구를 쓸 때만 PATH의 `git` 필요
     - `file-replace` `mode: "ast"`를 쓸 때만 선택 설치인 `ast-grep` CLI가 PATH에 필요
     - `file-read`의 PDF 텍스트와 웹 밖 이미지 읽기에만 선택 설치인 `pdftotext`, `magick`이 필요하며, `RUST_FS_MCP_PDFTOTEXT`, `RUST_FS_MCP_MAGICK`에 절대 경로를 주거나 PATH에 둠
@@ -692,7 +729,8 @@ cargo build --release --target aarch64-apple-darwin
     - 동작은 설치된 git 버전을 따르며 submodule, rename 감지 기본값도 포함
     - 조상 탐색은 `safe.directory` 소유권 검사와 `core.worktree` 설정을 보지 않으므로 이런 저장소는 toplevel 해석이 아니라 이어지는 git 명령에서 오류를 보고
 2. **웹**
-    - 브라우저 tier가 없어 JavaScript로 렌더링하는 클라이언트 측 페이지는 가져올 수 없음
+    - 브라우저·CDP tier는 아직 없음(보류)이라 JavaScript로 렌더링하는 클라이언트 측 페이지는 가져올 수 없음
+    - 브라우저 에뮬레이션은 봇 탐지를 줄이지만 모든 사이트 접근을 보장하거나 CAPTCHA를 통과하지는 못함
 3. **ast-grep**
     - `file-replace` `mode: "ast"`는 ast-grep 탐색 순서로 찾은 `ast-grep` CLI가 필요하며(0.51.1로 검증), 없으면 이 mode는 설치 안내 오류를 반환하고 다른 도구는 영향 없음
     - Linux의 `sg`는 무관한 명령이므로 `sg`로 fallback하지 않음
@@ -735,8 +773,9 @@ cargo test --locked
 
 2. **타깃**
     - CI는 `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`마다 해당 OS runner에서 clippy, 빌드, 테스트를 실행
-    - 별도 MSRV job이 Rust 1.88.0으로 `cargo check --locked --all-targets` 실행
-    - MSRV 검사와 Linux, macOS, Windows MSVC의 x86_64, aarch64 대상 `cargo clippy --all-targets -- -D warnings`를 검증했으며, 호스트가 아닌 타깃은 링크 없이 검사만 함
+    - 각 타깃 job은 runner의 `git`을 쓰고 나머지 BoringSSL 사전 요구 사항(`cmake`, `ninja`, `perl`, libclang과 `LIBCLANG_PATH`를 갖춘 `clang`, `nasm`)을 설치한 뒤 빌드 전에 `cargo check --locked --no-default-features`를 실행해 `ureq` 전용 빌드도 검사함
+    - 별도 MSRV job이 Rust 1.98.0으로 `cargo check --locked --all-targets` 실행
+    - MSRV 검사와 Linux, macOS, Windows MSVC의 x86_64, aarch64 대상 `cargo clippy --all-targets -- -D warnings`는 이번 Rust 1.98·wreq 변경 전 기준으로 검증했으며 새 의존성 구성에서는 아직 재검증하지 않음; 호스트가 아닌 타깃은 링크 없이 검사만 함
 
 ### 2. 테스트
 

@@ -6,6 +6,7 @@
 //! HTML converters live in core::html (dependency-free) and are re-exported here.
 //!
 
+use ::http::Uri;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
@@ -46,7 +47,7 @@ pub const DEFAULT_MAX_REDIRECTS: u32 = 5;
 // request can buffer an unbounded body (release panic=abort would turn an alloc failure fatal).
 pub const MAX_ALLOWED_BYTES: u64 = 200_000_000;
 // 응답 전 연결 리셋 재시도 1회 (부작용 GET 보호)
-const MAX_RESET_RETRIES: u32 = 1;
+pub(super) const MAX_RESET_RETRIES: u32 = 1;
 
 // 1. Fetch options / result ---------------------------------------------------
 #[derive(Clone, Debug)]
@@ -84,6 +85,15 @@ impl FetchedPage {
     }
 }
 // 2. HTTP fetch with per-hop SSRF guard ---------------------------------------
+// wreq transport selection: feature on and [web].transport == "wreq" (default).
+#[cfg(feature = "web-wreq")]
+fn use_wreq_transport() -> bool {
+    crate::core::config::settings::settings()
+        .web
+        .transport
+        .trim()
+        .eq_ignore_ascii_case("wreq")
+}
 // max_redirects is set to 0 on the agent so every 3xx is returned to us; we re-check each hop
 // against the SSRF boundary before following, which closes the redirect-to-internal-host vector.
 pub fn http_fetch(
@@ -91,6 +101,10 @@ pub fn http_fetch(
     opts: &FetchOptions,
     allow_private: bool,
 ) -> Result<FetchedPage, String> {
+    #[cfg(feature = "web-wreq")]
+    if use_wreq_transport() {
+        return super::wreq_transport::http_fetch(url, opts, allow_private);
+    }
     let (response, final_url) = fetch_final(url, opts, allow_private)?;
     read_page(response, final_url, opts)
 }
@@ -103,10 +117,14 @@ pub fn http_post_form(
     opts: &FetchOptions,
     allow_private: bool,
 ) -> Result<FetchedPage, String> {
+    #[cfg(feature = "web-wreq")]
+    if use_wreq_transport() {
+        return super::wreq_transport::http_post_form(url, form, referer, opts, allow_private);
+    }
     let (parts, addrs) = resolve_and_check(url, allow_private)?;
     let agent = cached_agent(&agent_cache_key(&parts, &addrs), &addrs);
     let response = agent
-        .post(url)
+        .post(&parts.uri)
         .config()
         .timeout_global(Some(Duration::from_millis(opts.timeout_ms)))
         .build()
@@ -166,6 +184,10 @@ pub fn http_fetch_to_writer(
     allow_private: bool,
     writer: &mut dyn io::Write,
 ) -> Result<FetchMeta, String> {
+    #[cfg(feature = "web-wreq")]
+    if use_wreq_transport() {
+        return super::wreq_transport::http_fetch_to_writer(url, opts, allow_private, writer);
+    }
     let (mut response, final_url) = fetch_final(url, opts, allow_private)?;
     let status = response.status().as_u16();
     let content_type = response
@@ -261,7 +283,7 @@ fn fetch_hop(
         // Sec-Fetch-* / client-hint presence (a common 403 bot filter) accept the request;
         // ureq still adds Host, Connection, and gzip Accept-Encoding on its own.
         let outcome = agent
-            .get(current)
+            .get(&parts.uri)
             .config()
             .timeout_global(remaining)
             .build()
@@ -285,7 +307,9 @@ fn fetch_hop(
                     continue;
                 }
                 return Err(format!(
-                    "HTTP request to {current} failed: {error} (connection reset before any response on both attempts; the GET was retried once)"
+                    "HTTP request to {} failed: {} (connection reset before any response on both attempts; the GET was retried once)",
+                    sanitize_detail(current),
+                    sanitize_detail(&error.to_string())
                 ));
             }
             other => return other.map_err(|error| classify_hop_error(current, &error)),
@@ -295,9 +319,37 @@ fn fetch_hop(
 // Separate a connection-level failure (firewall, offline host, DNS) from a response-level one so
 // the caller can tell "the request never reached the server" from "the server answered".
 fn classify_hop_error(url: &str, error: &ureq::Error) -> String {
-    let detail = error.to_string();
+    classify_detail(url, &error.to_string(), false)
+}
+// 응답 문자열에 URI 자격 증명(userinfo@)이 섞여도 ***로 가린다.
+pub(super) fn sanitize_detail(detail: &str) -> String {
+    let mut out = String::with_capacity(detail.len());
+    let mut rest = detail;
+    while let Some(index) = rest.find("://") {
+        let after = index + 3;
+        let tail = &rest[after..];
+        let authority_end = tail
+            .find(['/', ' ', '?', '#', ')', '"', '\''])
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        if let Some(credential) = authority.rfind('@') {
+            out.push_str(&rest[..after]);
+            out.push_str("***@");
+            rest = &tail[credential + 1..];
+        } else {
+            out.push_str(&rest[..after]);
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+pub(super) fn classify_detail(url: &str, detail: &str, unreachable_hint: bool) -> String {
+    let detail = sanitize_detail(detail);
+    let url = sanitize_detail(url);
     let lowered = detail.to_ascii_lowercase();
-    let unreachable = lowered.contains("timeout")
+    let unreachable = unreachable_hint
+        || lowered.contains("timeout")
         || lowered.contains("connect")
         || lowered.contains("dns")
         || lowered.contains("resolve")
@@ -318,7 +370,7 @@ struct AgentCache {
     agents: HashMap<String, ureq::Agent>,
     order: VecDeque<String>,
 }
-fn agent_cache_key(parts: &UrlParts, addrs: &[SocketAddr]) -> String {
+pub(super) fn agent_cache_key(parts: &UrlParts, addrs: &[SocketAddr]) -> String {
     let mut ips: Vec<String> = addrs.iter().map(|addr| addr.ip().to_string()).collect();
     ips.sort();
     format!(
@@ -491,7 +543,7 @@ pub fn ensure_url_allowed(url: &str, allow_private: bool) -> Result<(), String> 
     resolve_and_check(url, allow_private).map(|_| ())
 }
 // SSRF 검사와 함께 검증된 주소 집합을 돌려줘 Agent 캐시 키와 고정 resolver 재료로 쓴다.
-fn resolve_and_check(
+pub(super) fn resolve_and_check(
     url: &str,
     allow_private: bool,
 ) -> Result<(UrlParts, Vec<SocketAddr>), String> {
@@ -586,52 +638,84 @@ fn embedded_ipv4(v6: &Ipv6Addr) -> Option<Ipv4Addr> {
     None
 }
 // 4. URL parsing / resolution -------------------------------------------------
-struct UrlParts {
-    scheme: String,
-    host: String,
-    port: u16,
+pub(super) struct UrlParts {
+    pub(super) scheme: String,
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) uri: Uri,
 }
-fn parse_url(url: &str) -> Result<UrlParts, String> {
-    let (scheme, rest) = url
+pub(super) fn parse_url(url: &str) -> Result<UrlParts, String> {
+    let (scheme, _) = url
         .split_once("://")
         .ok_or_else(|| "URL must include an http:// or https:// scheme".to_string())?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return Err("Only http:// and https:// URL schemes are accepted".to_string());
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    // Drop any userinfo before the host.
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    let parsed = Uri::try_from(url).map_err(|error| format!("Invalid URL: {error}"))?;
+    let authority = parsed
+        .authority()
+        .ok_or_else(|| "URL host is required".to_string())?;
+    let (userinfo, host_port) = match authority.as_str().rsplit_once('@') {
+        Some((userinfo, host_port)) => (userinfo, host_port),
+        None => ("", authority.as_str()),
+    };
     let default_port = if scheme == "https" { 443 } else { 80 };
-    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
-        let (addr, tail) = stripped
+    let (host, explicit_port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (addr, tail) = rest
             .split_once(']')
             .ok_or_else(|| "Invalid IPv6 authority: missing ']'".to_string())?;
         let port = match tail.strip_prefix(':') {
-            Some(text) if !text.is_empty() => text
-                .parse::<u16>()
-                .map_err(|error| format!("Invalid port: {error}"))?,
-            _ => default_port,
+            Some(text) if !text.is_empty() => Some(
+                text.parse::<u16>()
+                    .map_err(|error| format!("Invalid port: {error}"))?,
+            ),
+            Some(_) => None,
+            None if tail.is_empty() => None,
+            None => return Err(format!("Invalid URL authority: {host_port}")),
         };
-        (addr.to_string(), port)
-    } else if let Some((host, port_text)) = authority.rsplit_once(':') {
-        if !port_text.is_empty() && port_text.chars().all(|ch| ch.is_ascii_digit()) {
-            let port = port_text
-                .parse::<u16>()
-                .map_err(|error| format!("Invalid port: {error}"))?;
-            (host.to_string(), port)
-        } else {
-            (authority.to_string(), default_port)
-        }
+        (addr.to_ascii_lowercase(), port)
     } else {
-        (authority.to_string(), default_port)
+        match host_port.rsplit_once(':') {
+            Some((host, port_text)) if !port_text.is_empty() => (
+                host.to_ascii_lowercase(),
+                Some(
+                    port_text
+                        .parse::<u16>()
+                        .map_err(|error| format!("Invalid port: {error}"))?,
+                ),
+            ),
+            Some((host, _)) => (host.to_ascii_lowercase(), None),
+            None => (host_port.to_ascii_lowercase(), None),
+        }
     };
     if host.is_empty() {
         return Err("URL host is required".to_string());
     }
-    Ok(UrlParts { scheme, host, port })
+    let port = explicit_port.unwrap_or(default_port);
+    let host_text = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let mut normalized = format!("{scheme}://");
+    if !userinfo.is_empty() {
+        normalized.push_str(userinfo);
+        normalized.push('@');
+    }
+    normalized.push_str(&host_text);
+    if let Some(port) = explicit_port {
+        normalized.push_str(&format!(":{port}"));
+    }
+    normalized.push_str(parsed.path_and_query().map_or("/", |item| item.as_str()));
+    let uri =
+        Uri::try_from(normalized.as_str()).map_err(|error| format!("Invalid URL: {error}"))?;
+    Ok(UrlParts {
+        scheme,
+        host,
+        port,
+        uri,
+    })
 }
 // Resolve a possibly-relative target (redirect Location or <a href>) against a base URL.
 pub fn resolve_url(base: &str, target: &str) -> String {
@@ -753,7 +837,7 @@ fn charset_after(text: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 // limit 초과는 maxBytes 증액이 해법임을 에러 문장에 직접 싣는다(에이전트 재시도 유도).
-fn body_limit_error(max_bytes: u64, detail: &str) -> String {
+pub(super) fn body_limit_error(max_bytes: u64, detail: &str) -> String {
     // ureq는 "larger than request limit", writer 경로는 "body exceeds limit"을 쓴다.
     let lowered = detail.to_ascii_lowercase();
     if lowered.contains("exceed") || lowered.contains("larger than") {
@@ -894,6 +978,57 @@ mod tests {
     #[test]
     fn allow_private_flag_bypasses_guard() {
         assert!(ensure_url_allowed("http://127.0.0.1/", true).is_ok());
+    }
+    #[test]
+    fn rejects_parser_differential_urls() {
+        for url in [
+            "http://192.168.1.115:63224\\@example.com/",
+            "http://LOCALHOST:8080\\@example.com/",
+            "http://LOCALHOST:8080/a b",
+            "http://127.0.0.1:8080/a b",
+            "http://example.com/a<b",
+            "http://example.com%20/",
+            "http://bücher.example/",
+        ] {
+            let error = ensure_url_allowed(url, false).unwrap_err();
+            assert!(error.contains("Invalid URL"), "{url}: {error}");
+        }
+    }
+    #[test]
+    fn rejects_differential_url_without_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}\\@example.com/");
+        let error = http_fetch(&url, &FetchOptions::default(), false).unwrap_err();
+        assert!(error.contains("Invalid URL"), "{url}: {error}");
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "invalid URL reached the loopback listener"
+        );
+    }
+    #[test]
+    fn parse_url_normalizes_host_case_and_rejects_bad_ports() {
+        let parts = parse_url("http://LOCALHOST:8080/a?b=1").unwrap();
+        assert_eq!(parts.scheme, "http");
+        assert_eq!(parts.host, "localhost");
+        assert_eq!(parts.port, 8080);
+        assert_eq!(parts.uri.to_string(), "http://localhost:8080/a?b=1");
+        let parts = parse_url("http://[::1]:8080/a").unwrap();
+        assert_eq!(parts.host, "::1");
+        assert_eq!(parts.port, 8080);
+        assert_eq!(parts.uri.to_string(), "http://[::1]:8080/a");
+        let parts = parse_url("http://User:Dummy@LOCALHOST.:8080/a?b=1").unwrap();
+        assert_eq!(parts.host, "localhost.");
+        assert_eq!(
+            parts.uri.to_string(),
+            "http://User:Dummy@localhost.:8080/a?b=1"
+        );
+        assert!(parse_url("http://example.com:notaport/").is_err());
+        assert!(parse_url("http://[::1]:notaport/").is_err());
     }
     // 403 회피용 기본 헤더 ----------------------------------------------------
     #[test]
@@ -1079,6 +1214,8 @@ mod tests {
                 "javascript:alert(1)",
                 "must include an http:// or https:// scheme",
             ),
+            ("http://192.168.1.115:63224\\@example.com/", "Invalid URL"),
+            ("http://LOCALHOST:8080/a b", "Invalid URL"),
         ] {
             let (url, server) = serve_loopback_http(0, move |_| {
                 format!(

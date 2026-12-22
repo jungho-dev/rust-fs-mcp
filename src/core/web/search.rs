@@ -1,8 +1,8 @@
 //! search.rs
 //! core::web::search
 //!
-//! Search-engine backends for web-search: Google Programmable Search (the cse.google.com element
-//! endpoint, reachable where only Google domains are allowed) first, DuckDuckGo HTML second.
+//! Search-engine backends for web-search: Bing HTML first, DuckDuckGo HTML fallback in auto mode,
+//! and Google Programmable Search (the cse.google.com element endpoint) when explicitly chosen.
 //! Each engine returns plain hits; the tool layer renders them. CSE tokens are cached per engine
 //! id and refreshed once when Google rejects one. Every request of one search shares one deadline.
 //!
@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod bing;
+
 // 웹 전체 검색 공개 CSE 엔진 id (앞에서부터 시도)
 const GOOGLE_CSE_IDS: [&str; 3] = [
     "partner-pub-8993703457585266:4862972284",
@@ -22,8 +24,10 @@ const GOOGLE_CSE_IDS: [&str; 3] = [
     "partner-pub-7364574998956639:7193898547",
 ];
 const CSE_TOKEN_TTL: Duration = Duration::from_secs(600);
-// CSE 한 요청 결과 상한
+// CSE·Bing 한 요청 결과 상한
 pub const MAX_SEARCH_RESULTS: usize = 20;
+// 결과 페이지 상한 (Bing 전용)
+pub const MAX_SEARCH_PAGES: usize = 10;
 const DUCKDUCKGO_URL: &str = "https://html.duckduckgo.com/html/";
 
 static CSE_TOKENS: OnceLock<Mutex<HashMap<&'static str, CseToken>>> = OnceLock::new();
@@ -31,6 +35,7 @@ static CSE_TOKENS: OnceLock<Mutex<HashMap<&'static str, CseToken>>> = OnceLock::
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SearchEngine {
     Auto,
+    Bing,
     Google,
     DuckDuckGo,
 }
@@ -58,51 +63,71 @@ struct CseToken {
 pub fn parse_engine(value: &str) -> Result<SearchEngine, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => Ok(SearchEngine::Auto),
+        "bing" => Ok(SearchEngine::Bing),
         "google" => Ok(SearchEngine::Google),
         "duckduckgo" | "ddg" => Ok(SearchEngine::DuckDuckGo),
         other => Err(format!(
-            "Unknown engine '{other}' (use auto|google|duckduckgo)"
+            "Unknown engine '{other}' (use auto|bing|ddg|duckduckgo|google)"
         )),
     }
 }
-// Auto: Google, then DuckDuckGo when Google fails or finds nothing.
+// Auto: Bing, then DuckDuckGo when Bing fails or finds nothing. Google runs only when chosen.
+fn engine_order(engine: SearchEngine) -> &'static [SearchEngine] {
+    match engine {
+        SearchEngine::Auto => &[SearchEngine::Bing, SearchEngine::DuckDuckGo],
+        SearchEngine::Bing => &[SearchEngine::Bing],
+        SearchEngine::Google => &[SearchEngine::Google],
+        SearchEngine::DuckDuckGo => &[SearchEngine::DuckDuckGo],
+    }
+}
+// page > 1 is Bing-only; every engine request of one search shares one deadline.
 pub fn web_search(
     query: &str,
     count: usize,
     lang: &str,
     engine: SearchEngine,
+    page: usize,
     opts: &FetchOptions,
 ) -> Result<SearchOutcome, Vec<String>> {
     let count = count.clamp(1, MAX_SEARCH_RESULTS);
+    let page = page.clamp(1, MAX_SEARCH_PAGES);
+    if page > 1 && engine != SearchEngine::Bing {
+        return Err(vec![format!(
+            "page {page} is supported only with engine bing"
+        )]);
+    }
     let deadline = Instant::now().checked_add(Duration::from_millis(opts.timeout_ms));
     let mut failures = Vec::new();
-    if matches!(engine, SearchEngine::Auto | SearchEngine::Google) {
-        match search_google(query, count, lang, opts, deadline) {
-            Ok(hits) if !hits.is_empty() || engine == SearchEngine::Google => {
+    for candidate in engine_order(engine) {
+        let (label, attempt) = match candidate {
+            SearchEngine::Bing => (
+                "Bing",
+                bing::search_bing(query, count, lang, page, opts, deadline),
+            ),
+            SearchEngine::Google => ("Google", search_google(query, count, lang, opts, deadline)),
+            SearchEngine::DuckDuckGo => (
+                "DuckDuckGo",
+                search_duckduckgo(query, count, lang, opts, deadline),
+            ),
+            SearchEngine::Auto => unreachable!("engine_order yields concrete engines only"),
+        };
+        match attempt {
+            Ok(hits)
+                if !hits.is_empty()
+                    || *candidate == engine
+                    || *candidate == SearchEngine::DuckDuckGo =>
+            {
                 return Ok(SearchOutcome {
-                    engine: "Google",
+                    engine: label,
                     hits,
                     failures,
                 });
             }
-            Ok(_) => failures.push("Google: no results".to_string()),
-            Err(error) => failures.push(format!("Google: {error}")),
+            Ok(_) => failures.push(format!("{label}: no results")),
+            Err(error) => failures.push(format!("{label}: {error}")),
         }
     }
-    if engine == SearchEngine::Google {
-        return Err(failures);
-    }
-    match search_duckduckgo(query, count, lang, opts, deadline) {
-        Ok(hits) => Ok(SearchOutcome {
-            engine: "DuckDuckGo",
-            hits,
-            failures,
-        }),
-        Err(error) => {
-            failures.push(format!("DuckDuckGo: {error}"));
-            Err(failures)
-        }
-    }
+    Err(failures)
 }
 
 // 2. Google Programmable Search (CSE element endpoint) ------------------------
@@ -180,14 +205,7 @@ fn cse_query(
     deadline: Option<Instant>,
 ) -> Result<Vec<SearchHit>, String> {
     // 1) JSONP 요청 (exp·rurl·callback은 빈 값이라도 있어야 403을 피한다)
-    let url = format!(
-        "https://cse.google.com/cse/element/v1?rsz=filtered_cse&num={count}&hl={}&source=gcsc&cselibv={}&cx={}&q={}&safe=off&cse_tok={}&exp=&callback=google.search.cse.api1&rurl=",
-        percent_encode(lang),
-        percent_encode(&token.lib_version),
-        percent_encode(cx),
-        percent_encode(query),
-        percent_encode(&token.token)
-    );
+    let url = cse_element_url(cx, token, query, count, lang);
     let page = fetch_within(&url, opts, deadline)?;
     if page.status >= 400 {
         return Err(format!("element search returned HTTP {}", page.status));
@@ -230,6 +248,17 @@ fn cse_query(
         .take(count)
         .collect();
     Ok(hits)
+}
+// Google CSE element 요청 URL
+fn cse_element_url(cx: &str, token: &CseToken, query: &str, count: usize, lang: &str) -> String {
+    format!(
+        "https://cse.google.com/cse/element/v1?rsz=filtered_cse&num={count}&hl={}&source=gcsc&cselibv={}&cx={}&q={}&safe=off&cse_tok={}&exp=&callback=google.search.cse.api1&rurl=",
+        percent_encode(lang),
+        percent_encode(&token.lib_version),
+        percent_encode(cx),
+        percent_encode(query),
+        percent_encode(&token.token)
+    )
 }
 
 // 3. DuckDuckGo HTML ----------------------------------------------------------
@@ -371,9 +400,93 @@ mod tests {
     #[test]
     fn parses_engine_names() {
         assert_eq!(parse_engine("").unwrap(), SearchEngine::Auto);
+        assert_eq!(parse_engine("bing").unwrap(), SearchEngine::Bing);
         assert_eq!(parse_engine("Google").unwrap(), SearchEngine::Google);
         assert_eq!(parse_engine("ddg").unwrap(), SearchEngine::DuckDuckGo);
-        assert!(parse_engine("bing").is_err());
+        assert_eq!(parse_engine("DDG").unwrap(), SearchEngine::DuckDuckGo);
+        assert_eq!(
+            parse_engine("duckduckgo").unwrap(),
+            SearchEngine::DuckDuckGo
+        );
+        let error = parse_engine("yandex").unwrap_err();
+        assert!(
+            error.contains("use auto|bing|ddg|duckduckgo|google"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn auto_orders_bing_before_duckduckgo() {
+        assert_eq!(
+            engine_order(SearchEngine::Auto),
+            [SearchEngine::Bing, SearchEngine::DuckDuckGo]
+        );
+        assert_eq!(engine_order(SearchEngine::Bing), [SearchEngine::Bing]);
+        assert_eq!(engine_order(SearchEngine::Google), [SearchEngine::Google]);
+        assert_eq!(
+            engine_order(SearchEngine::DuckDuckGo),
+            [SearchEngine::DuckDuckGo]
+        );
+    }
+
+    #[test]
+    fn exhausted_budget_aggregates_failures_without_network() {
+        let opts = FetchOptions {
+            timeout_ms: 0,
+            ..FetchOptions::default()
+        };
+        let failures = web_search("q", 10, "en", SearchEngine::Auto, 1, &opts).unwrap_err();
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(
+            failures[0].starts_with("Bing: ") && failures[0].contains("budget"),
+            "{failures:?}"
+        );
+        assert!(failures[1].starts_with("DuckDuckGo: "), "{failures:?}");
+        for (engine, prefix) in [
+            (SearchEngine::Bing, "Bing: "),
+            (SearchEngine::Google, "Google: "),
+            (SearchEngine::DuckDuckGo, "DuckDuckGo: "),
+        ] {
+            let failures = web_search("q", 10, "en", engine, 1, &opts).unwrap_err();
+            assert_eq!(failures.len(), 1, "{engine:?}: {failures:?}");
+            assert!(failures[0].starts_with(prefix), "{engine:?}: {failures:?}");
+        }
+    }
+
+    #[test]
+    fn google_request_keeps_legacy_url() {
+        let token = CseToken {
+            token: "tok".to_string(),
+            lib_version: "v1".to_string(),
+            fetched: Instant::now(),
+        };
+        assert_eq!(
+            cse_element_url("cx:1", &token, "rust lang", 10, "en"),
+            "https://cse.google.com/cse/element/v1?rsz=filtered_cse&num=10&hl=en&source=gcsc&cselibv=v1&cx=cx%3A1&q=rust%20lang&safe=off&cse_tok=tok&exp=&callback=google.search.cse.api1&rurl="
+        );
+    }
+
+    #[test]
+    fn page_beyond_one_is_bing_only() {
+        let opts = FetchOptions::default();
+        for engine in [
+            SearchEngine::Auto,
+            SearchEngine::Google,
+            SearchEngine::DuckDuckGo,
+        ] {
+            let failures = web_search("q", 10, "en", engine, 2, &opts).unwrap_err();
+            assert!(
+                failures[0].contains("page 2 is supported only with engine bing"),
+                "{engine:?}: {failures:?}"
+            );
+            assert_eq!(failures.len(), 1);
+        }
+        // page 상한(10)으로 잘라 오류 문구에도 10이 남는다
+        let failures = web_search("q", 10, "en", SearchEngine::DuckDuckGo, 99, &opts).unwrap_err();
+        assert!(
+            failures[0].contains("page 10 is supported only with engine bing"),
+            "{failures:?}"
+        );
     }
 
     #[test]

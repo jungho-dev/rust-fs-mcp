@@ -157,6 +157,59 @@ jobs:
           targets: ${{ matrix.target }}
           components: clippy, rustfmt
 
+      - name: Install BoringSSL prerequisites (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build perl clang libclang-dev nasm
+          libclang=$(find /usr/lib -maxdepth 3 -name 'libclang.so' -print -quit)
+          test -n "$libclang"
+          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
+
+      - name: Install BoringSSL prerequisites (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install cmake ninja nasm llvm
+          if ! command -v perl >/dev/null 2>&1; then
+            brew install perl
+            echo "$(brew --prefix perl)/bin" >> "$GITHUB_PATH"
+          fi
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+
+      - name: Install BoringSSL prerequisites (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($tool in @('cmake', 'ninja', 'perl', 'nasm')) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+              $pkg = switch ($tool) {
+                'perl' { 'strawberryperl' }
+                default { $tool }
+              }
+              choco install $pkg --no-progress -y
+              $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+            }
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is required for BoringSSL" }
+          }
+          $llvmBins = @(
+            (Join-Path $env:ProgramFiles 'LLVM\bin'),
+            (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin')
+          )
+          $llvmBin = $llvmBins | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          if (-not $llvmBin) {
+            choco install llvm --no-progress -y
+            $llvmBin = $llvmBins | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
+          }
+          if (-not $llvmBin) { throw 'libclang.dll not found; install LLVM with bindgen support' }
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       # fd and ast-grep back optional parity and ast tests (skipped when absent)
       - name: Install fd
         if: matrix.cross == false

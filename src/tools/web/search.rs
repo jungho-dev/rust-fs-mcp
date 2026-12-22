@@ -1,17 +1,18 @@
 //! search.rs
 //! tools::web::search
 //!
-//! web-search handler: query, queries[], or items[] through core::web::web_search (Google first,
-//! DuckDuckGo fallback), compact numbered hits, and optional fetchTop page text of the top hits
-//! so one call can replace a search plus several web-fetch rounds.
+//! web-search handler: query, queries[], or items[] through core::web::web_search (Bing first,
+//! DuckDuckGo fallback in auto mode; Google on demand), compact numbered hits, page on Bing, and
+//! optional fetchTop page text of the top hits so one call can replace a search plus several
+//! web-fetch rounds.
 //!
 
 use super::{opt_str, opt_u64};
 use crate::core::batch::{FETCH_PLAN, create_batch_response, run_batch_parallel};
 use crate::core::response::RawResult;
 use crate::core::web::{
-    DumpMode, FetchOptions, SearchHit, SearchOutcome, http_fetch, parse_engine, render_html,
-    web_search,
+    DumpMode, FetchOptions, MAX_SEARCH_PAGES, SearchHit, SearchOutcome, http_fetch, parse_engine,
+    render_html, web_search,
 };
 use serde_json::{Value, json};
 use std::thread;
@@ -29,6 +30,7 @@ const PAGE_MAX_BYTES: u64 = 5_000_000;
 struct SearchDefaults {
     max_results: u64,
     engine: String,
+    page: u64,
     lang: Option<String>,
     fetch_top: u64,
     fetch_chars: u64,
@@ -60,6 +62,9 @@ pub fn handle_web_search(args: &Value) -> RawResult {
     let defaults = SearchDefaults {
         max_results: opt_u64(args, "maxResults").unwrap_or(DEFAULT_MAX_RESULTS),
         engine: opt_str(args, "engine").unwrap_or("auto").to_string(),
+        page: opt_u64(args, "page")
+            .unwrap_or(1)
+            .clamp(1, MAX_SEARCH_PAGES as u64),
         lang: opt_str(args, "lang").map(str::to_string),
         fetch_top: opt_u64(args, "fetchTop").unwrap_or(0),
         fetch_chars: opt_u64(args, "fetchChars").unwrap_or(DEFAULT_FETCH_CHARS),
@@ -86,6 +91,9 @@ fn search_one(item: &Value, defaults: &SearchDefaults) -> RawResult {
         Err(error) => return RawResult::error(error),
     };
     let max_results = opt_u64(item, "maxResults").unwrap_or(defaults.max_results) as usize;
+    let page = opt_u64(item, "page")
+        .unwrap_or(defaults.page)
+        .clamp(1, MAX_SEARCH_PAGES as u64) as usize;
     let lang = opt_str(item, "lang")
         .or(defaults.lang.as_deref())
         .unwrap_or_else(|| {
@@ -104,7 +112,7 @@ fn search_one(item: &Value, defaults: &SearchDefaults) -> RawResult {
     };
 
     // 2) 검색
-    let outcome = match web_search(query, max_results, lang, engine, &opts) {
+    let outcome = match web_search(query, max_results, lang, engine, page, &opts) {
         Ok(outcome) => outcome,
         Err(failures) => {
             return RawResult::error(format!(
@@ -217,8 +225,56 @@ mod tests {
     fn requires_a_query() {
         assert!(handle_web_search(&json!({})).is_error);
         assert!(handle_web_search(&json!({ "query": "  " })).is_error);
-        let result = handle_web_search(&json!({ "query": "x", "engine": "bing" }));
+        let result = handle_web_search(&json!({ "query": "x", "engine": "yandex" }));
         assert!(result.is_error);
+        let text = result.content[0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("Unknown engine 'yandex'"), "{text}");
+        assert!(
+            text.contains("use auto|bing|ddg|duckduckgo|google"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn rejects_page_beyond_one_outside_bing() {
+        for engine in [
+            None,
+            Some("auto"),
+            Some("ddg"),
+            Some("google"),
+            Some("duckduckgo"),
+        ] {
+            let mut args = json!({ "query": "x", "page": 2 });
+            if let Some(name) = engine {
+                args["engine"] = json!(name);
+            }
+            let result = handle_web_search(&args);
+            assert!(result.is_error, "{engine:?}");
+            let text = result.content[0]["text"].as_str().unwrap_or_default();
+            assert!(
+                text.contains("page 2 is supported only with engine bing"),
+                "{engine:?}: {text}"
+            );
+        }
+        let clamped =
+            handle_web_search(&json!({ "query": "x", "engine": "duckduckgo", "page": 99 }));
+        assert!(clamped.is_error);
+        let text = clamped.content[0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("page 10 is supported only with engine bing"),
+            "{text}"
+        );
+        let item = handle_web_search(
+            &json!({ "items": [{ "query": "x", "engine": "google", "page": 3 }] }),
+        );
+        assert!(item.is_error);
+        let custom = handle_web_search(&json!({ "query": "x", "page": "2", "engine": "google" }));
+        assert!(custom.is_error);
+        let custom_text = custom.content[0]["text"].as_str().unwrap_or_default();
+        assert!(
+            custom_text.contains("page 2 is supported only with engine bing"),
+            "{custom_text}"
+        );
     }
 
     #[test]

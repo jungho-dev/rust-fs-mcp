@@ -37,3 +37,12 @@
 # connect_timeout_ms = 10000
 # command_timeout_ms = 10000
 # max_items = 1000
+
+# Web transport for the web tools: transport is "wreq" (default) or "ureq".
+# profile is "chrome149" (default) or "chrome148"; any other chrome<digits> name is accepted and runs as chrome149.
+# proxy is an optional proxy URL (empty or omitted = none); identity_retry defaults to true.
+# [web]
+# transport = "wreq"
+# profile = "chrome149"
+# proxy = "http://127.0.0.1:8080"
+# identity_retry = true

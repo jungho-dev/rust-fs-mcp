@@ -12,9 +12,11 @@ use crate::core::cancel::{current_cancel_flag, enter_cancel_scope};
 use crate::core::client::current_client_host;
 use crate::core::config::canonical_key;
 use crate::core::response::{
-    RawResult, TruncateScope, compact_enabled, effective_compress, enforce_payload_budget,
-    error_text_copies, escaped_len, host_output_bytes, payload_bytes,
+    ITEM_OVERHEAD_BYTES, RawResult, TruncateScope, compact_enabled, content_bytes,
+    drop_text_fields, effective_compress, enforce_payload_budget, error_text_copies,
+    host_output_bytes, structured_bytes, text_content, wire_len, wire_prefix_end,
 };
+use crate::core::settings::CompressMode;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -218,8 +220,7 @@ impl PoolJob {
             if index >= self.total {
                 break;
             }
-            // release panic=abort makes this moot; under cargo test an unwinding item must still
-            // count as completed or the dispatching caller would wait forever.
+            // 패닉한 항목도 완료로 세야 기다리는 호출이 끝남
             let _ = catch_unwind(AssertUnwindSafe(|| (self.work)(index)));
             if self.completed.fetch_add(1, Ordering::AcqRel) + 1 == self.total {
                 *self.finished.lock().unwrap() = true;
@@ -303,40 +304,104 @@ where
     }
 }
 // 2. Create batch response ----------------------------------------------------------------
-pub fn create_batch_response(tool_name: &str, mut items: Vec<BatchItem>, full: bool) -> RawResult {
+pub fn create_batch_response(tool_name: &str, items: Vec<BatchItem>, full: bool) -> RawResult {
+    let host = current_client_host();
+    let mode = effective_compress(host);
+    batch_response_within(tool_name, items, full, host_output_bytes(host), mode)
+}
+fn batch_response_within(
+    tool_name: &str,
+    mut items: Vec<BatchItem>,
+    full: bool,
+    budget: usize,
+    mode: CompressMode,
+) -> RawResult {
     let total = items.len();
     let failed = items.iter().filter(|item| item.result.is_error).count();
+    for item in &mut items {
+        if !full {
+            shorten_success(tool_name, item, mode);
+        }
+        drop_text_fields(tool_name, &mut item.result, mode);
+    }
     let succeeded = total - failed;
-
-    // Per-item response quotas
-    let host = current_client_host();
     let copies = if failed == total {
-        error_text_copies(effective_compress(host))
+        error_text_copies(mode)
     } else {
         1
     };
-    // 배치 요약 줄·봉투 키 예약분
-    let reserve = 1_024
-        + items
+
+    // 항목 라벨
+    let mut labels: Vec<String> = items.iter().map(|item| item_label(item, full)).collect();
+
+    // Per-item response quotas
+    let (envelope_bytes, item_overhead) = match mode {
+        CompressMode::Off => (BATCH_ENVELOPE_BYTES, ITEM_OVERHEAD_BYTES),
+        CompressMode::Lossless => (BATCH_META_BYTES, 0),
+    };
+    let label_bytes: usize = labels.iter().map(|label| wire_len(label, mode) + 4).sum();
+    let head_bytes = envelope_bytes + BATCH_HEADER_BYTES * copies;
+    let room = budget.checked_sub(head_bytes + label_bytes * copies);
+    let (texts, rows): (Vec<usize>, Vec<usize>) = items
+        .iter()
+        .map(|entry| {
+            let text = content_bytes(&entry.result, copies, mode, budget);
+            let row = structured_bytes(&entry.result, budget, mode) + item_overhead;
+            (text, row)
+        })
+        .unzip();
+    let sizes: Vec<usize> = texts
+        .iter()
+        .zip(&rows)
+        .map(|(text, row)| text + row)
+        .collect();
+    let floor_sizes = |sizes: &[usize]| -> Vec<usize> {
+        items
             .iter()
-            .map(|entry| escaped_len(&entry.summary) + 24)
-            .sum::<usize>();
-    let quotas = item_quotas(
-        &items,
-        host_output_bytes(host).saturating_sub(reserve),
-        copies,
-    );
+            .zip(sizes)
+            .map(|(entry, size)| ((MIN_ITEM_QUOTA + entry.summary.len() * 2) * copies).min(*size))
+            .collect()
+    };
+    let floors = floor_sizes(&sizes);
+    let text_floors = floor_sizes(&texts);
+    let mut notes = String::new();
+    let quotas = match room {
+        Some(room) if floors.iter().sum::<usize>() <= room => item_quotas(&sizes, &floors, room),
+        // 구조화 행 우선 양보
+        Some(room) if text_floors.iter().sum::<usize>() <= room => {
+            item_quotas(&texts, &text_floors, room)
+                .into_iter()
+                .zip(&rows)
+                .map(|(quota, row)| quota.map(|bytes| bytes + row))
+                .collect()
+        }
+        _ => {
+            let costs = ItemCosts {
+                texts,
+                text_floors,
+                rows,
+            };
+            let room = budget.saturating_sub(head_bytes);
+            let (summary, quotas) = fit_crowded_batch(
+                tool_name,
+                &mut items,
+                &mut labels,
+                &costs,
+                room,
+                copies,
+                mode,
+            );
+            notes = summary;
+            quotas
+        }
+    };
+    let scope = TruncateScope::Item(tool_name);
     for (entry, quota) in items.iter_mut().zip(quotas) {
         if let Some(quota) = quota {
-            enforce_payload_budget(
-                &mut entry.result,
-                quota,
-                copies,
-                TruncateScope::Item(tool_name),
-            );
+            enforce_payload_budget(&mut entry.result, quota, copies, mode, scope);
         }
     }
-    let output_truncated = items.iter().any(|entry| {
+    let item_truncated = items.iter().any(|entry| {
         entry
             .result
             .meta
@@ -344,6 +409,7 @@ pub fn create_batch_response(tool_name: &str, mut items: Vec<BatchItem>, full: b
             .and_then(Value::as_bool)
             == Some(true)
     });
+    let output_truncated = item_truncated || !notes.is_empty();
     let retained_bytes: usize = items
         .iter()
         .flat_map(|entry| &entry.result.content)
@@ -357,92 +423,62 @@ pub fn create_batch_response(tool_name: &str, mut items: Vec<BatchItem>, full: b
         let _ = write!(&mut text_buf, ", {failed} failed");
     }
     text_buf.push('\n');
+    text_buf.push_str(&notes);
     text_buf.push('\n');
-    for item in &items {
-        let status = if item.result.is_error { "ERROR" } else { "OK" };
-        let summary = item.summary.as_str();
-        // 이미지 항목 요약 (블록은 최상위 content로 이동)
-        let image_note = item
-            .result
-            .content
-            .iter()
-            .find(|block| block.get("type").and_then(Value::as_str) == Some("image"))
-            .map(|block| {
-                let data = block.get("data").and_then(Value::as_str).unwrap_or("");
-                let padding = data.bytes().rev().take_while(|byte| *byte == b'=').count();
-                let bytes = (data.len() / 4 * 3).saturating_sub(padding);
-                let mime = block.get("mimeType").and_then(Value::as_str).unwrap_or("");
-                format!(" ({mime}, {bytes} bytes)")
-            })
-            .unwrap_or_default();
+    let mut merged = 0usize;
+    for (position, (item, label)) in items.iter().zip(&labels).enumerate() {
+        // 요약 줄 번호로만 표시한 항목, 앞줄에 합친 항목
+        if label.is_empty() || position < merged {
+            continue;
+        }
+        let repeats = if full || !CHANGE_TOOLS.contains(&tool_name) {
+            0
+        } else {
+            count_repeats(&items[position..])
+        };
+        merged = position + 1 + repeats;
+        if repeats > 0 {
+            let last = item.index + repeats;
+            let _ = write!(
+                &mut text_buf,
+                "- [{}-{last}] OK {}",
+                item.index, item.summary
+            );
+        } else {
+            text_buf.push_str(label);
+        }
         let has_text = item
             .result
             .content
             .iter()
             .filter_map(|block| block.get("text").and_then(Value::as_str))
             .any(|text| !text.trim().is_empty());
-        if full {
-            // 경로 헤더 중복 라벨 생략
-            let first_line = item
-                .result
-                .content
-                .iter()
-                .find_map(|block| block.get("text").and_then(Value::as_str))
-                .and_then(|text| text.lines().next())
-                .unwrap_or("");
-            if has_text && same_path_label(summary, first_line) {
-                let _ = writeln!(&mut text_buf, "- [{}] {status}", item.index);
-            } else {
-                let _ = writeln!(
-                    &mut text_buf,
-                    "- [{}] {status} {summary}{image_note}",
-                    item.index
-                );
-            }
-            if has_text {
-                for (block_index, text) in item
-                    .result
-                    .content
-                    .iter()
-                    .filter_map(|block| block.get("text").and_then(Value::as_str))
-                    .enumerate()
-                {
-                    if block_index > 0 {
-                        text_buf.push(' ');
-                    }
-                    text_buf.push_str(text);
-                }
-                text_buf.push('\n');
-            }
-            text_buf.push('\n');
-        } else {
-            let _ = write!(
-                &mut text_buf,
-                "- [{}] {status} {summary}{image_note}",
-                item.index
-            );
-            if has_text {
-                text_buf.push_str(": ");
-                for (block_index, text) in item
-                    .result
-                    .content
-                    .iter()
-                    .filter_map(|block| block.get("text").and_then(Value::as_str))
-                    .enumerate()
-                {
-                    if block_index > 0 {
-                        text_buf.push(' ');
-                    }
-                    for (segment_index, segment) in text.split('\n').enumerate() {
-                        if segment_index > 0 {
-                            text_buf.push(' ');
-                        }
-                        text_buf.push_str(segment);
-                    }
-                }
-            }
-            text_buf.push('\n');
+        if has_text {
+            text_buf.push_str(if full { "\n" } else { ": " });
         }
+        for (block_index, text) in item
+            .result
+            .content
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .filter(|_| has_text)
+            .enumerate()
+        {
+            if block_index > 0 {
+                text_buf.push(' ');
+            }
+            if full {
+                text_buf.push_str(text);
+                continue;
+            }
+            for (segment_index, segment) in text.split('\n').enumerate() {
+                if segment_index > 0 {
+                    text_buf.push(' ');
+                }
+                text_buf.push_str(segment);
+            }
+        }
+        text_buf.push_str(if full { "\n\n" } else { "\n" });
     }
     while text_buf.ends_with('\n') {
         text_buf.pop();
@@ -470,15 +506,19 @@ pub fn create_batch_response(tool_name: &str, mut items: Vec<BatchItem>, full: b
                 result,
             } = item;
             if compact {
+                let shown_whole = mode == CompressMode::Lossless && shows_whole_file(&result);
                 let mut entry = Map::new();
                 entry.insert("index".to_string(), json!(index));
                 entry.insert("ok".to_string(), json!(!result.is_error));
                 if result.meta.get("outputTruncated").and_then(Value::as_bool) == Some(true) {
                     entry.insert("truncated".to_string(), Value::Bool(true));
                 }
-                if let Some(data) = result.structured
+                if let Some(mut data) = result.structured
                     && !data.is_null()
                 {
+                    if shown_whole && let Some(fields) = data.as_object_mut() {
+                        fields.retain(|key, _| !matches!(key.as_str(), "bytes" | "lineCount"));
+                    }
                     entry.insert("data".to_string(), data);
                 }
                 return Value::Object(entry);
@@ -515,44 +555,452 @@ pub fn create_batch_response(tool_name: &str, mut items: Vec<BatchItem>, full: b
     }
     result
 }
-// 2a. Water-filling quotas ----------------------------------------------------
-// 소형 항목 잔여 예산 재분배
-const MIN_ITEM_QUOTA: usize = 2_048;
-fn item_quotas(items: &[BatchItem], budget: usize, copies: usize) -> Vec<Option<usize>> {
-    let sizes: Vec<usize> = items
-        .iter()
-        .map(|entry| payload_bytes(&entry.result, copies))
-        .collect();
+// 2a. Whole-first quotas ------------------------------------------------------
+// 작은 항목부터 온전히 담고 나머지만 균등 절단
+const MIN_ITEM_QUOTA: usize = 1_024;
+const BATCH_HEADER_BYTES: usize = 96;
+const BATCH_ENVELOPE_BYTES: usize = 672;
+const BATCH_META_BYTES: usize = 64;
+// 합계가 예산 안인 최소 몫 전제 (초과 시 절단 없음)
+fn item_quotas(sizes: &[usize], floors: &[usize], budget: usize) -> Vec<Option<usize>> {
     let mut order: Vec<usize> = (0..sizes.len()).collect();
     order.sort_by_key(|&index| sizes[index]);
     let mut quotas = vec![None; sizes.len()];
     let mut remaining = budget;
+    let mut reserved: usize = floors.iter().sum();
+    if reserved > budget {
+        return quotas;
+    }
     for (position, &index) in order.iter().enumerate() {
-        let share = remaining / (order.len() - position);
-        if sizes[index] <= share {
+        if sizes[index] + reserved - floors[index] <= remaining {
             remaining -= sizes[index];
+            reserved -= floors[index];
             continue;
         }
-        // 소액 몫: 봉투 절단 위임
-        if share < MIN_ITEM_QUOTA {
-            continue;
+        let extra = (remaining - reserved) / (order.len() - position);
+        for &cut in &order[position..] {
+            quotas[cut] = Some(floors[cut] + extra);
         }
-        quotas[index] = Some(share);
-        remaining -= share;
+        break;
     }
     quotas
+}
+// 2a-1. Crowded batch ---------------------------------------------------------
+// Labels plus minimum shares exceed the budget. What stays, in order: every failed item number,
+// failed names, failure messages, then item text; the notes say what was left out.
+struct ItemCosts {
+    texts: Vec<usize>,
+    text_floors: Vec<usize>,
+    rows: Vec<usize>,
+}
+const HIDDEN_NOTE_BYTES: usize = 192;
+// 항목마다 남길 실패 사유 최소 크기
+const MIN_REASON_BYTES: usize = 64;
+const NOT_SHOWN: &str = " (not shown)";
+// 재실행 금지 대상
+const CHANGE_TOOLS: &[&str] = &[
+    "file-write",
+    "file-edit",
+    "file-edit-lines",
+    "file-replace",
+    "dir-create",
+    "path-copy",
+    "path-move",
+    "path-remove",
+    "download-to-file",
+];
+fn fit_crowded_batch(
+    tool_name: &str,
+    items: &mut [BatchItem],
+    labels: &mut [String],
+    costs: &ItemCosts,
+    room: usize,
+    copies: usize,
+    mode: CompressMode,
+) -> (String, Vec<Option<usize>>) {
+    let mut quotas = vec![None; items.len()];
+    let (failed, passed): (Vec<usize>, Vec<usize>) =
+        (0..items.len()).partition(|&index| items[index].result.is_error);
+    let list_bytes = room / copies / 8;
+    let line_cost = |text: &str| (wire_len(text, mode) + 4) * copies;
+    let hide = |item: &mut BatchItem| {
+        item.result.content.clear();
+        let truncated = ("outputTruncated".to_string(), Value::Bool(true));
+        item.result.meta.extend([truncated]);
+    };
+
+    // 실패 번호
+    let mut notes = String::new();
+    if !failed.is_empty() {
+        let numbers: Vec<usize> = failed.iter().map(|&index| items[index].index).collect();
+        let _ = writeln!(
+            &mut notes,
+            "failed items: {}",
+            index_ranges(&numbers, list_bytes)
+        );
+    }
+    let hidden_note = if passed.is_empty() {
+        0
+    } else {
+        // 번호 하나는 구분자 포함 8바이트 이내
+        list_bytes.min(passed.len() * 8) + HIDDEN_NOTE_BYTES
+    };
+    let mut left = room.saturating_sub(line_cost(&notes) + hidden_note * copies);
+
+    // 실패 이름과 줄인 사유
+    let failed_labels: usize = failed.iter().map(|&index| line_cost(&labels[index])).sum();
+    let least_reasons: usize = failed
+        .iter()
+        .map(|&index| costs.texts[index].min(MIN_REASON_BYTES * copies))
+        .sum();
+    let names_fit = failed_labels + least_reasons <= left;
+    if names_fit && !failed.is_empty() {
+        left -= failed_labels;
+        let sizes: Vec<usize> = failed
+            .iter()
+            .map(|&index| costs.texts[index].min(MIN_ITEM_QUOTA * copies))
+            .collect();
+        let floors: Vec<usize> = sizes
+            .iter()
+            .map(|size| *size.min(&(left / failed.len())))
+            .collect();
+        let shares = item_quotas(&sizes, &floors, left);
+        for ((&index, size), share) in failed.iter().zip(&sizes).zip(shares) {
+            let share = share.unwrap_or(*size).min(*size);
+            left -= share;
+            if share < costs.texts[index] {
+                let message = shorten_message(&items[index], share / copies, mode);
+                hide(&mut items[index]);
+                items[index].result.content.push(text_content(message));
+            }
+        }
+    }
+    let mut failed_names = String::new();
+    if !names_fit {
+        failed_names = list_failed_names(items, &failed, left / copies, mode);
+        left = 0;
+        for &index in &failed {
+            labels[index].clear();
+            items[index].result.content.clear();
+        }
+    }
+
+    // 성공 항목: 작은 것부터 번호 순
+    let name_line = |item: &BatchItem| format!("- [{}] OK {}{NOT_SHOWN}", item.index, item.summary);
+    let names: usize = passed
+        .iter()
+        .map(|&index| line_cost(&name_line(&items[index])).max(line_cost(&labels[index])))
+        .sum();
+    let named = names <= left / 2;
+    if named {
+        left -= names;
+    }
+    let mut order = passed;
+    order.sort_by_key(|&index| costs.texts[index] > MIN_ITEM_QUOTA);
+    let mut used = 0usize;
+    let shown = order
+        .iter()
+        .take_while(|&&index| {
+            let label = if named { 0 } else { line_cost(&labels[index]) };
+            used += label + costs.text_floors[index];
+            used <= left
+        })
+        .count();
+    let hidden = order.split_off(shown);
+    if !named {
+        left -= order
+            .iter()
+            .map(|&index| line_cost(&labels[index]))
+            .sum::<usize>();
+    }
+    let sizes: Vec<usize> = order.iter().map(|&index| costs.texts[index]).collect();
+    let floors: Vec<usize> = order
+        .iter()
+        .map(|&index| costs.text_floors[index])
+        .collect();
+    for (&index, share) in order.iter().zip(item_quotas(&sizes, &floors, left)) {
+        quotas[index] = share.map(|bytes| bytes + costs.rows[index]);
+    }
+
+    // 생략 번호와 후속 안내
+    let mut numbers: Vec<usize> = hidden.iter().map(|&index| items[index].index).collect();
+    numbers.sort_unstable();
+    for &index in &hidden {
+        labels[index] = if named {
+            name_line(&items[index])
+        } else {
+            String::new()
+        };
+        hide(&mut items[index]);
+    }
+    if !numbers.is_empty() {
+        let advice = if CHANGE_TOOLS.contains(&tool_name) {
+            "they succeeded and only their text is left out, so do not run them again"
+        } else {
+            "to read them, call again with only these items, a few at a time"
+        };
+        let _ = writeln!(
+            &mut notes,
+            "{} OK items not shown to fit the client output limit: {}; {advice}",
+            numbers.len(),
+            index_ranges(&numbers, list_bytes)
+        );
+    }
+    notes.push_str(&failed_names);
+    (notes, quotas)
+}
+// 연속 번호 구간 표기
+fn index_ranges(numbers: &[usize], limit: usize) -> String {
+    let mut text = String::new();
+    let mut listed = 0usize;
+    for run in numbers.chunk_by(|left, right| left + 1 == *right) {
+        let range = match run {
+            [only] => only.to_string(),
+            _ => format!("{}-{}", run[0], run[run.len() - 1]),
+        };
+        // 남은 개수 표기 여유
+        if text.len() + range.len() + 24 > limit {
+            let _ = write!(&mut text, " and {} more", numbers.len() - listed);
+            break;
+        }
+        if listed > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&range);
+        listed += run.len();
+    }
+    text
+}
+fn shorten_message(item: &BatchItem, share: usize, mode: CompressMode) -> String {
+    let text = item
+        .result
+        .content
+        .iter()
+        .find_map(|block| block.get("text").and_then(Value::as_str))
+        .unwrap_or("");
+    // 말줄임표와 줄바꿈 여유
+    let end = wire_prefix_end(text, share.saturating_sub(8), mode);
+    if end == text.len() {
+        return text.to_string();
+    }
+    format!("{}…", &text[..end])
+}
+// 종류별 첫 사유와 공통 폴더를 뺀 실패 이름
+fn list_failed_names(
+    items: &[BatchItem],
+    failed: &[usize],
+    room: usize,
+    mode: CompressMode,
+) -> String {
+    let mut folder = items[failed[0]].summary.as_str();
+    for &index in failed {
+        let same = folder
+            .char_indices()
+            .zip(items[index].summary.chars())
+            .find(|((_, left), right)| left != right)
+            .map_or(
+                folder.len().min(items[index].summary.len()),
+                |((end, _), _)| end,
+            );
+        folder = &folder[..same];
+    }
+    folder = &folder[..folder.rfind(['/', '\\']).map_or(0, |slash| slash + 1)];
+
+    let mut text = "reasons, first item of each kind that fits:\n".to_string();
+    let mut kinds: Vec<String> = Vec::new();
+    for &index in failed {
+        let kind = shorten_message(&items[index], 40, mode);
+        if kinds.contains(&kind) {
+            continue;
+        }
+        let reason = shorten_message(&items[index], room / 8, mode).replace('\n', " ");
+        let line = format!("[{}] {reason}\n", items[index].index);
+        if !kinds.is_empty() && wire_len(&text, mode) + wire_len(&line, mode) > room / 4 {
+            break;
+        }
+        text.push_str(&line);
+        kinds.push(kind);
+    }
+    let heading = if folder.is_empty() {
+        "failed names:\n".to_string()
+    } else {
+        format!("failed names under {folder}\n")
+    };
+    text.push_str(&heading);
+    let mut used = wire_len(&text, mode);
+    for (listed, &index) in failed.iter().enumerate() {
+        let item = &items[index];
+        let line = format!("[{}] {}\n", item.index, &item.summary[folder.len()..]);
+        // 남은 개수 줄 여유
+        used += wire_len(&line, mode);
+        if used + 64 > room {
+            let _ = writeln!(
+                &mut text,
+                "and {} more failed items, by number above",
+                failed.len() - listed
+            );
+            break;
+        }
+        text.push_str(&line);
+    }
+    text
+}
+// 2a-2. Item label ------------------------------------------------------------
+fn item_label(item: &BatchItem, full: bool) -> String {
+    let status = if item.result.is_error { "ERROR" } else { "OK" };
+    let first_text = item
+        .result
+        .content
+        .iter()
+        .find_map(|block| block.get("text").and_then(Value::as_str))
+        .unwrap_or("");
+    // 경로 헤더 중복 라벨 생략
+    if full && same_path_label(&item.summary, first_text.lines().next().unwrap_or("")) {
+        return format!("- [{}] {status}", item.index);
+    }
+    // 이미지 항목 요약 (블록은 최상위 content로 이동)
+    let image_note = item
+        .result
+        .content
+        .iter()
+        .find(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+        .map(|block| {
+            let data = block.get("data").and_then(Value::as_str).unwrap_or("");
+            let padding = data.bytes().rev().take_while(|byte| *byte == b'=').count();
+            let bytes = (data.len() / 4 * 3).saturating_sub(padding);
+            let mime = block.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            format!(" ({mime}, {bytes} bytes)")
+        })
+        .unwrap_or_default();
+    format!("- [{}] {status} {}{image_note}", item.index, item.summary)
+}
+// 2a-3. Short success line ----------------------------------------------------
+// - 라벨의 경로, 요청에 있던 값은 다시 싣지 않음. 실패 항목은 그대로
+// - 상대 경로와 ~ 는 실제 위치를 덧붙임
+fn shorten_success(tool_name: &str, item: &mut BatchItem, mode: CompressMode) {
+    let result = &mut item.result;
+    let Some(data) = result.structured.as_ref().filter(|_| !result.is_error) else {
+        return;
+    };
+    let text = result
+        .content
+        .first()
+        .and_then(|block| block["text"].as_str());
+    let Some(mut note) = success_note(tool_name, data, text.unwrap_or_default()) else {
+        return;
+    };
+    // off는 구조화 필드에 위치가 남음
+    if mode == CompressMode::Lossless
+        && let Some(place) = resolved_place(&item.summary, data)
+    {
+        let gap = if note.is_empty() { "" } else { " " };
+        let _ = write!(&mut note, "{gap}at {place}");
+    }
+    result.content.clear();
+    if !note.is_empty() {
+        result.content.push(text_content(note));
+    }
+    if mode == CompressMode::Lossless && CHANGE_TOOLS.contains(&tool_name) {
+        result.structured = None;
+    }
+}
+// None = 본문 유지
+fn success_note(tool_name: &str, data: &Value, text: &str) -> Option<String> {
+    let mut note = match tool_name {
+        "file-edit" => match data["replacements"].as_u64()? {
+            1 => String::new(),
+            count => format!("{count} replacements"),
+        },
+        // 이어지는 줄 편집의 기준
+        "file-edit-lines" => {
+            let (start, end) = (data["start_line"].as_u64()?, data["end_line"].as_u64()?);
+            let lines = if start == end {
+                format!("line {start}")
+            } else {
+                format!("lines {start}-{end}")
+            };
+            let (action, total) = (data["action"].as_str()?, data["total_lines"].as_u64()?);
+            format!("{action} {lines}, file now {total} lines")
+        }
+        "file-write" => format!("{} bytes", data["bytes"].as_u64()?),
+        "path-remove" if data["removed"] == false => "already absent".to_string(),
+        "path-copy" if !data["skippedLinks"].is_null() => return None,
+        "dir-create" | "path-copy" | "path-move" | "path-remove" => String::new(),
+        "path-stat" if data["missing"] == true => "missing".to_string(),
+        "path-stat" => {
+            let head = format!("{}: ", data["path"].as_str()?);
+            return text.strip_prefix(&head).map(str::to_string);
+        }
+        _ => return None,
+    };
+    if let Some(encoding) = data["encoding"].as_str() {
+        let gap = if note.is_empty() { "" } else { ", " };
+        let _ = write!(&mut note, "{gap}{encoding}");
+    }
+    // 교체로 바뀐 인코딩과 줄 끝
+    if let Some(converted) = data["converted"].as_str() {
+        let _ = write!(&mut note, ", {converted}");
+    }
+    Some(note)
+}
+// 요청 표기와 다른 실제 경로 (복사와 이동은 양쪽 모두)
+fn resolved_place(requested: &str, data: &Value) -> Option<String> {
+    let single = data["path"].as_str().or_else(|| data["file_path"].as_str());
+    if let Some(path) = single {
+        return (comparable_label(requested) != comparable_label(path)).then(|| path.to_string());
+    }
+    let (source, destination) = (data["source"].as_str()?, data["destination"].as_str()?);
+    let is_same = requested.split_once(" -> ").is_some_and(|(from, to)| {
+        comparable_label(from) == comparable_label(source)
+            && comparable_label(to) == comparable_label(destination)
+    });
+    (!is_same).then(|| format!("{source} -> {destination}"))
+}
+// 구분자, 끝 구분자, 대소문자 차이를 없앤 비교형
+fn comparable_label(text: &str) -> String {
+    text.replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+// 바로 뒤에 이어지는 같은 성공 항목 수
+fn count_repeats(items: &[BatchItem]) -> usize {
+    let first = &items[0];
+    let is_plain = |item: &BatchItem| {
+        !item.result.is_error && item.result.meta.get("outputTruncated").is_none()
+    };
+    if !is_plain(first) {
+        return 0;
+    }
+    let repeats = items[1..].iter().take_while(|item| {
+        is_plain(item)
+            && item.summary == first.summary
+            && item.result.content == first.result.content
+    });
+    repeats.count()
+}
+// 본문이 파일 전체라 크기와 줄 수를 따로 알릴 필요가 없음
+fn shows_whole_file(result: &RawResult) -> bool {
+    let Some(data) = result.structured.as_ref() else {
+        return false;
+    };
+    let (Some(path), Some(bytes)) = (data["path"].as_str(), data["bytes"].as_u64()) else {
+        return false;
+    };
+    let body = result
+        .content
+        .first()
+        .and_then(|block| block["text"].as_str());
+    data["lineCount"].is_u64()
+        && body
+            .and_then(|text| text.strip_prefix(path)?.strip_prefix(":\n"))
+            .is_some_and(|text| text.len() as u64 == bytes)
 }
 // 2b. Header dedupe -----------------------------------------------------------
 fn same_path_label(summary: &str, first_line: &str) -> bool {
     let Some(header) = first_line.strip_suffix(':') else {
         return false;
     };
-    let normalize = |text: &str| {
-        text.replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-    };
-    !summary.is_empty() && normalize(summary) == normalize(header)
+    !summary.is_empty() && comparable_label(summary) == comparable_label(header)
 }
 // 3. Summarize input --------------------------------------------------------------------
 fn summarize_input(input: &Value) -> String {
@@ -611,7 +1059,7 @@ impl std::io::Write for LabelSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::response::max_output_bytes;
+    use crate::core::response::{max_output_bytes, normalize_within};
 
     #[test]
     fn retain_escaped_batch_item_previews() {
@@ -622,7 +1070,7 @@ mod tests {
             RawResult::text(format!(
                 "{}: 한글\n{}",
                 input["path"].as_str().unwrap(),
-                "\"\\\n".repeat(2_500)
+                "\"\\\n".repeat(6_000)
             ))
         });
         let response = create_batch_response("file-read", entries, true);
@@ -670,6 +1118,480 @@ mod tests {
             "used only {} bytes",
             standard.len()
         );
+    }
+    // 예산별 파일 배치 응답 (본문, 절단 여부)
+    fn read_files(
+        files: &[(&str, String)],
+        offsets: &[usize],
+        budget: usize,
+        mode: CompressMode,
+    ) -> (String, bool) {
+        let inputs: Vec<Value> = files
+            .iter()
+            .zip(offsets)
+            .map(|((path, body), offset)| json!({ "path": path, "body": body, "offset": offset }))
+            .collect();
+        let entries = run_batch(&inputs, |input| {
+            let path = input["path"].as_str().unwrap().replace('/', "\\");
+            let offset = input["offset"].as_u64().unwrap() as usize;
+            let body = input["body"].as_str().unwrap();
+            let window: String = body.chars().skip(offset).collect();
+            RawResult::structured(
+                format!("{path}:\n{window}"),
+                json!({ "path": path, "bytes": body.len(), "lineCount": 9, "offset": offset }),
+            )
+        });
+        let response = batch_response_within("file-read", entries, true, budget, mode);
+        let envelope = normalize_within(
+            "file-read",
+            response,
+            std::time::Duration::ZERO,
+            budget,
+            mode,
+        );
+        let cut = envelope["_meta"]["fsMcpResult"]["outputTruncated"] == true;
+        let (text, wire_bytes) = match mode {
+            CompressMode::Lossless => {
+                let text = envelope["content"][0]["text"].as_str().unwrap();
+                (text, text.len())
+            }
+            CompressMode::Off => {
+                let standard = &envelope["structuredContent"];
+                let text = standard["data"]["content"][0]["text"].as_str().unwrap();
+                (text, serde_json::to_vec(standard).unwrap().len())
+            }
+        };
+        assert!(wire_bytes <= budget, "{wire_bytes} > {budget}");
+        (text.to_string(), cut)
+    }
+    // 절단 항목 본문과 이어 읽기 offset
+    fn shown_body<'a>(text: &'a str, path: &str) -> (&'a str, Option<usize>) {
+        let header = format!("{}:\n", path.replace('/', "\\"));
+        let start = text.find(&header).unwrap() + header.len();
+        let rest = &text[start..];
+        let Some((body, notice)) = rest.split_once("\n[truncated: kept ") else {
+            return (rest, None);
+        };
+        // 다음 항목의 절단문
+        if body.contains("\n\n- [") {
+            return (rest, None);
+        }
+        let cursor = notice.split_once("next: offset=").unwrap().1;
+        let offset = cursor.split(';').next().unwrap().parse().unwrap();
+        (body, Some(offset))
+    }
+    // 편집 배치 응답 (실패 번호는 1부터)
+    fn edit_reply(count: usize, failed: &[usize], mode: CompressMode) -> String {
+        let inputs: Vec<Value> = (1..=count)
+            .map(|index| {
+                let path = format!("C:/work/project/src/file-{index}.rs");
+                json!({ "file_path": path, "failed": failed.contains(&index) })
+            })
+            .collect();
+        let entries = run_batch(&inputs, |input| {
+            let path = input["file_path"].as_str().unwrap().replace('/', "\\");
+            if input["failed"] == true {
+                return RawResult::error(format!("old_string was not found in {path}"));
+            }
+            RawResult::structured(
+                format!("Edited {path} (1 replacements)"),
+                json!({ "file_path": path, "replacements": 1, "bytes": 12_345, "eolMode": "lf" }),
+            )
+        });
+        let response = batch_response_within("file-edit", entries, false, 20_000, mode);
+        reply_text("file-edit", response, 20_000, mode)
+    }
+    // 예산 확인을 거친 배치 본문
+    fn reply_text(tool: &str, response: RawResult, budget: usize, mode: CompressMode) -> String {
+        let elapsed = std::time::Duration::ZERO;
+        let mut envelope = normalize_within(tool, response, elapsed, budget, mode);
+        // 이미지는 클라이언트가 따로 계량
+        let blocks = envelope["content"].as_array_mut().unwrap();
+        blocks.retain(|block| block["type"] == "text");
+        if envelope["isError"] == true {
+            let whole = serde_json::to_vec(&envelope).unwrap().len();
+            let limit = if mode == CompressMode::Off {
+                budget
+            } else {
+                budget * 2
+            };
+            assert!(whole <= limit, "{whole} > {limit}");
+        }
+        if mode == CompressMode::Lossless {
+            let text = envelope["content"][0]["text"].as_str().unwrap();
+            assert!(text.len() <= budget, "{} > {budget}", text.len());
+            return text.to_string();
+        }
+        let standard = &envelope["structuredContent"];
+        let bytes = serde_json::to_vec(standard).unwrap().len();
+        assert!(bytes <= budget, "{bytes} > {budget}");
+        let text = &standard["data"]["content"][0]["text"];
+        text.as_str().unwrap().to_string()
+    }
+    // 표지 뒤 번호 목록과 생략 개수
+    fn listed_numbers(text: &str, before: &str) -> (Vec<usize>, usize) {
+        let head = text.split("\n\n").next().unwrap();
+        let Some((_, rest)) = head.split_once(before) else {
+            return (Vec::new(), 0);
+        };
+        let list = rest.split([';', '\n']).next().unwrap();
+        let (list, more) = match list.split_once(" and ") {
+            Some((list, more)) => (list, more.trim_end_matches(" more").parse().unwrap()),
+            None => (list, 0),
+        };
+        let numbers = list
+            .split(", ")
+            .filter(|range| !range.is_empty())
+            .flat_map(|range| {
+                let (from, to) = range.split_once('-').unwrap_or((range, range));
+                from.parse::<usize>().unwrap()..=to.parse::<usize>().unwrap()
+            })
+            .collect();
+        (numbers, more)
+    }
+    #[test]
+    fn failed_items_are_named_in_every_batch_size() {
+        for mode in [CompressMode::Lossless, CompressMode::Off] {
+            for count in [70, 120, 1_000] {
+                for failed in [1, count / 2, count] {
+                    let text = edit_reply(count, &[failed], mode);
+                    let summary = format!("file-edit: {}/{count} succeeded, 1 failed\n", count - 1);
+                    assert!(text.starts_with(&summary), "{text}");
+                    let line = format!(
+                        "- [{failed}] ERROR C:/work/project/src/file-{failed}.rs: Error: old_string was not found in C:\\work\\project\\src\\file-{failed}.rs\n"
+                    );
+                    assert!(
+                        format!("{text}\n").contains(&line),
+                        "{mode:?} {count} {text}"
+                    );
+                    assert!(!text.contains("[truncated"), "{text}");
+                }
+            }
+        }
+        let text = edit_reply(1_000, &[500], CompressMode::Lossless);
+        assert!(text.contains("\nfailed items: 500\n"), "{text}");
+        assert!(text.contains("do not run them again"), "{text}");
+    }
+    #[test]
+    fn all_failed_batch_names_items_before_reasons() {
+        for (count, mode) in [
+            (70, CompressMode::Lossless),
+            (120, CompressMode::Lossless),
+            (1_000, CompressMode::Lossless),
+            (70, CompressMode::Off),
+            (120, CompressMode::Off),
+        ] {
+            let failed: Vec<usize> = (1..=count).collect();
+            let text = edit_reply(count, &failed, mode);
+            let summary = format!("file-edit: 0/{count} succeeded, {count} failed\n");
+            assert!(text.starts_with(&summary), "{text}");
+            assert!(text.contains("old_string was not found"), "{text}");
+            for index in failed {
+                let name = format!("file-{index}.rs");
+                let shown = text.contains(&format!("\n[{index}] {name}"))
+                    || text.contains(&format!("- [{index}] ERROR C:/work/project/src/{name}"));
+                assert!(shown, "{mode:?} {count} {index}\n{text}");
+            }
+        }
+        // 네 번 복제되는 오류 봉투는 이름 일부와 남은 개수
+        let failed: Vec<usize> = (1..=1_000).collect();
+        let text = edit_reply(1_000, &failed, CompressMode::Off);
+        assert!(text.contains("\nfailed items: 1-1000\n"), "{text}");
+        assert!(
+            text.contains("more failed items, by number above"),
+            "{text}"
+        );
+        // 종류별 사유, 실패 행 표지 없음
+        let text = edit_reply(1_000, &failed, CompressMode::Lossless);
+        assert!(
+            text.contains("\n[1] Error: old_string was not found in"),
+            "{text}"
+        );
+        assert!(!text.contains("\"truncated\":true"), "{text}");
+    }
+    #[test]
+    fn crowded_read_batch_lists_files_not_shown() {
+        let names: Vec<String> = (1..=30)
+            .map(|index| format!("C:/file-{index}.txt"))
+            .collect();
+        let files: Vec<(&str, String)> = names
+            .iter()
+            .map(|name| (name.as_str(), "한글 line of text\n".repeat(2_000)))
+            .collect();
+        for mode in [CompressMode::Lossless, CompressMode::Off] {
+            let (text, cut) = read_files(&files, &[0; 30], 20_000, mode);
+            assert!(cut && text.starts_with("file-read: 30/30 succeeded\n"));
+            // off는 봉투와 이스케이프 몫 제외
+            let least = if mode == CompressMode::Off {
+                15_000
+            } else {
+                17_000
+            };
+            assert!(text.len() > least, "{mode:?} used only {}", text.len());
+            let (hidden, more) = listed_numbers(&text, "client output limit: ");
+            assert!(more == 0 && (1..30).contains(&hidden.len()), "{hidden:?}");
+            assert!(text.contains("to read them, call again with only these items"));
+            for (position, name) in names.iter().enumerate() {
+                let line = format!("- [{}] OK {name} (not shown)", position + 1);
+                assert_eq!(
+                    text.contains(&line),
+                    hidden.contains(&(position + 1)),
+                    "{text}"
+                );
+                if !hidden.contains(&(position + 1)) {
+                    let (body, next) = shown_body(&text, name);
+                    assert!(body.len() > 400 && next.is_some(), "{name} {}", body.len());
+                }
+            }
+        }
+    }
+    #[test]
+    fn change_tools_match_the_catalog() {
+        // 배치 응답을 쓰지 않는 변경 도구
+        let single = [
+            "git-add",
+            "git-commit",
+            "git-amend",
+            "redis-command",
+            "sqlite-query",
+        ];
+        let catalog = crate::protocol::catalog::tool_catalog();
+        let mut changing: Vec<&str> = catalog
+            .iter()
+            .filter(|tool| tool["annotations"]["readOnlyHint"] == false)
+            .map(|tool| tool["name"].as_str().unwrap())
+            .filter(|name| !single.contains(name))
+            .collect();
+        changing.sort_unstable();
+        let mut listed = CHANGE_TOOLS.to_vec();
+        listed.sort_unstable();
+        assert_eq!(changing, listed);
+    }
+    #[test]
+    fn random_batches_stay_in_budget_and_report_every_item() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut pick = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        let pieces = [
+            "한글 경로 문장 ",
+            "say \"hi\"\n",
+            "a\\b\t",
+            "plain text ",
+            "🙂\u{1}",
+            "x",
+        ];
+        let tools = [
+            "file-read",
+            "file-read-line-range",
+            "file-edit",
+            "fs-search",
+        ];
+        for round in 0..150 {
+            let mode = [CompressMode::Lossless, CompressMode::Off][pick(2)];
+            let budget = [4_096, 9_000, 20_000, 30_000][pick(4)];
+            let largest_batch = [4, 40, 200, 1_500][pick(4)];
+            let count = 1 + pick(largest_batch);
+            let (failure_rate, longest_name) = ([0, 2, 50, 100][pick(4)], [1, 8, 40][pick(3)]);
+            let largest = [20, 300, 3_000][pick(3)];
+            let items: Vec<BatchItem> = (1..=count)
+                .map(|index| {
+                    let folder = pieces[[0, 3][pick(2)]].repeat(1 + pick(longest_name));
+                    let summary = format!("C:/{folder}/{index}.txt");
+                    let body = pieces[pick(pieces.len())].repeat(pick(largest));
+                    let mut result = RawResult::structured(
+                        format!("{summary}:\n{body}"),
+                        json!({ "path": summary, "bytes": body.len(), "note": "n".repeat(pick(90)) }),
+                    );
+                    if pick(100) < failure_rate {
+                        result = RawResult::error(body);
+                    } else if pick(20) == 0 {
+                        let image = json!({ "type": "image", "data": "A".repeat(4_000), "mimeType": "image/png" });
+                        result.content = vec![image];
+                    }
+                    BatchItem {
+                        index,
+                        summary,
+                        input: None,
+                        result,
+                    }
+                })
+                .collect();
+            let states: Vec<(String, bool)> = items
+                .iter()
+                .map(|item| (item.summary.clone(), item.result.is_error))
+                .collect();
+            let failed = states.iter().filter(|(_, is_error)| *is_error).count();
+            let tool = tools[pick(tools.len())];
+            let context = format!("round {round} {mode:?} {budget} {tool} {count} {failed}");
+            let response = batch_response_within(tool, items, pick(2) == 0, budget, mode);
+            let text = reply_text(tool, response, budget, mode);
+
+            let mut summary = format!("{tool}: {}/{count} succeeded", count - failed);
+            if failed > 0 {
+                summary.push_str(&format!(", {failed} failed"));
+            }
+            assert_eq!(text.lines().next(), Some(summary.as_str()), "{context}");
+            let (failed_numbers, more_failed) = listed_numbers(&text, "failed items: ");
+            let (hidden_numbers, more_hidden) = listed_numbers(&text, "client output limit: ");
+            let (mut missing_failed, mut missing_passed) = (0, 0);
+            for (position, (name, is_error)) in states.iter().enumerate() {
+                let index = position + 1;
+                if *is_error {
+                    let named = text.contains(&format!("- [{index}] ERROR {name}"));
+                    missing_failed += usize::from(!named && !failed_numbers.contains(&index));
+                } else {
+                    let labelled = text.contains(&format!("- [{index}] OK"));
+                    missing_passed += usize::from(!labelled && !hidden_numbers.contains(&index));
+                }
+            }
+            assert!(missing_failed <= more_failed, "{context}\n{text}");
+            assert!(missing_passed <= more_hidden, "{context}\n{text}");
+        }
+    }
+    #[test]
+    fn three_file_batch_uses_the_whole_budget() {
+        // 실측 배치 (4,811 / 12,899 / 5,416 byte)
+        let line = "- `path` is \"quoted\" text in a rule file.\n";
+        let files = [
+            ("C:/rules/main.md", line.repeat(200)[..4_811].to_string()),
+            (
+                "C:/rules/delegation.md",
+                line.repeat(400)[..12_899].to_string(),
+            ),
+            (
+                "C:/rules/planning.md",
+                line.repeat(200)[..5_416].to_string(),
+            ),
+        ];
+        let (text, cut) = read_files(&files, &[0; 3], 24_000, CompressMode::Lossless);
+        assert!(!cut);
+        assert!(files.iter().all(|(_, body)| text.contains(body.as_str())));
+
+        let (text, cut) = read_files(&files, &[0; 3], 20_000, CompressMode::Lossless);
+        assert!(cut);
+        assert_eq!(text.matches("next: offset=").count(), 1, "{text}");
+        assert!(text.contains(&files[0].1) && text.contains(&files[2].1));
+        assert!(text.len() > 19_000, "used only {} bytes", text.len());
+    }
+    #[test]
+    fn batch_within_budget_is_never_cut() {
+        // 이스케이프 많은 본문도 평문 크기로 판정
+        let body = "{\"id\":1,\"path\":\"a\\\\b\"}\n".repeat(400)[..6_400].to_string();
+        let files = [
+            ("C:/a.json", body.clone()),
+            ("C:/b.json", body.clone()),
+            ("C:/c.json", body),
+        ];
+        let (text, cut) = read_files(&files, &[0; 3], 20_000, CompressMode::Lossless);
+        assert!(!cut && !text.contains("[truncated"), "{}", text.len());
+        // JSON 봉투는 이스케이프 크기로 판정
+        let (_, cut) = read_files(&files, &[0; 3], 20_000, CompressMode::Off);
+        assert!(cut);
+    }
+    #[test]
+    fn small_files_stay_whole_beside_huge_ones() {
+        let line = "0123456789abcdef\n";
+        for mode in [CompressMode::Lossless, CompressMode::Off] {
+            let mixed = [
+                ("C:/huge.txt", line.repeat(8_000)),
+                ("C:/a.txt", line.repeat(100)),
+                ("C:/b.txt", line.repeat(200)),
+            ];
+            let (text, _) = read_files(&mixed, &[0; 3], 20_000, mode);
+            assert!(shown_body(&text, "C:/a.txt").1.is_none());
+            assert!(shown_body(&text, "C:/b.txt").1.is_none());
+            assert!(shown_body(&text, "C:/huge.txt").1.is_some());
+
+            // 균등 분할이면 셋 다 절단
+            let near = [
+                ("C:/a.txt", line.repeat(470)),
+                ("C:/b.txt", line.repeat(500)),
+                ("C:/c.txt", line.repeat(560)),
+            ];
+            let (text, _) = read_files(&near, &[0; 3], 20_000, mode);
+            assert_eq!(text.matches("next: offset=").count(), 1, "{mode:?}");
+
+            let huge = [
+                ("C:/a.txt", line.repeat(8_000)),
+                ("C:/b.txt", line.repeat(8_000)),
+                ("C:/c.txt", line.repeat(8_000)),
+            ];
+            let (text, _) = read_files(&huge, &[0; 3], 20_000, mode);
+            for (path, _) in &huge {
+                assert!(shown_body(&text, path).0.len() > 4_000, "{mode:?}");
+            }
+        }
+    }
+    #[test]
+    fn cut_offsets_continue_without_gap_or_overlap() {
+        // 줄바꿈 없는 한글은 문자 중간 절단 위험
+        let korean = "한글 문장과 \"인용\" 🙂 줄입니다.\r\n".repeat(900);
+        let solid = "가나다라마바사".repeat(1_500);
+        let long_line = format!("{}\n{}", "x".repeat(1_500), "tail line\n".repeat(3_000));
+        let files = [
+            ("C:/ko.txt", korean),
+            ("C:/solid.txt", solid),
+            ("C:/long.txt", long_line),
+        ];
+        for mode in [CompressMode::Lossless, CompressMode::Off] {
+            for (path, whole) in &files {
+                let neighbour = ("C:/other.txt", "z".repeat(9_000));
+                let (mut offset, mut joined) = (0, String::new());
+                for _ in 0..40 {
+                    let batch = [(*path, whole.clone()), neighbour.clone()];
+                    let (text, _) = read_files(&batch, &[offset, 0], 8_000, mode);
+                    let (body, next) = shown_body(&text, path);
+                    let Some(next) = next else {
+                        let end = body.find("\n\n- [2]").unwrap();
+                        joined.push_str(&body[..end]);
+                        break;
+                    };
+                    assert!(next > offset, "{path} stalled at {offset}");
+                    joined.push_str(body);
+                    offset = next;
+                }
+                assert_eq!(&joined, whole, "{path} {mode:?}");
+            }
+        }
+    }
+    #[test]
+    fn quotas_pack_whole_items_before_cutting() {
+        let floors = [1_024; 3];
+        assert_eq!(
+            item_quotas(&[8_000, 9_000, 10_000], &floors, 19_000),
+            [None, None, Some(2_000)]
+        );
+        assert_eq!(
+            item_quotas(&[9_000, 9_000, 9_000], &floors, 27_000),
+            [None; 3]
+        );
+        // 최소 몫 미달은 봉투 절단 위임
+        assert_eq!(
+            item_quotas(&[9_000, 9_000, 9_000], &floors, 3_000),
+            [None; 3]
+        );
+        assert!(item_quotas(&[], &[], 100).is_empty());
+    }
+    #[test]
+    fn every_large_batch_item_keeps_a_cursor() {
+        let names: Vec<String> = (0..10)
+            .map(|index| format!("C:/file-{index}.txt"))
+            .collect();
+        let files: Vec<(&str, String)> = names
+            .iter()
+            .map(|name| (name.as_str(), "short line of text\n".repeat(270)))
+            .collect();
+        let (text, _) = read_files(&files, &[0; 10], 20_000, CompressMode::Lossless);
+        let cut = names
+            .iter()
+            .filter(|name| shown_body(&text, name).1.is_some())
+            .count();
+        assert_eq!(cut, text.matches("next: offset=").count());
+        assert!((1..10).contains(&cut), "{cut}");
     }
     #[test]
     fn header_matching_summary_is_not_repeated() {
@@ -783,6 +1705,189 @@ mod tests {
                     .ends_with(&format!("mut-{index}.txt"))
             );
         }
+    }
+    // 성공 한 줄, 같은 줄은 합치고 실패 사유는 그대로
+    #[test]
+    fn change_batches_keep_one_line_per_success_and_full_failures() {
+        let inputs: Vec<Value> = ["a", "a", "a", "b", "a", "a"]
+            .iter()
+            .map(|name| json!({ "file_path": format!("C:/w/{name}.rs") }))
+            .collect();
+        let run = |mode: CompressMode| {
+            let mut calls = 0;
+            let entries = run_batch(&inputs, |input| {
+                calls += 1;
+                if calls == 5 {
+                    return RawResult::error("old_string was not found\nclosest text is line 7");
+                }
+                let count = if input["file_path"] == "C:/w/b.rs" {
+                    3
+                } else {
+                    1
+                };
+                RawResult::structured(
+                    format!("Edited C:\\w ({count} replacements)"),
+                    json!({ "file_path": input["file_path"], "replacements": count, "bytes": 9, "eolMode": "raw" }),
+                )
+            });
+            let response = batch_response_within("file-edit", entries, false, 20_000, mode);
+            reply_text("file-edit", response, 20_000, mode)
+        };
+        let expected = "file-edit: 5/6 succeeded, 1 failed\n\n- [1-3] OK C:/w/a.rs\n- [4] OK C:/w/b.rs: 3 replacements\n- [5] ERROR C:/w/a.rs: Error: old_string was not found closest text is line 7\n- [6] OK C:/w/a.rs";
+        for mode in [CompressMode::Lossless, CompressMode::Off] {
+            assert_eq!(run(mode), expected, "{mode:?}");
+        }
+    }
+    #[test]
+    fn success_notes_keep_what_the_caller_did_not_send() {
+        let cases = [
+            ("file-edit", json!({ "replacements": 1 }), Some("")),
+            (
+                "file-edit",
+                json!({ "replacements": 1, "encoding": "EUC-KR" }),
+                Some("EUC-KR"),
+            ),
+            (
+                "file-edit-lines",
+                json!({ "action": "replace", "start_line": 3, "end_line": 5, "total_lines": 40 }),
+                Some("replace lines 3-5, file now 40 lines"),
+            ),
+            (
+                "file-edit-lines",
+                json!({ "action": "delete", "start_line": 3, "end_line": 3, "total_lines": 2 }),
+                Some("delete line 3, file now 2 lines"),
+            ),
+            (
+                "file-write",
+                json!({ "bytes": 12, "mode": "rewrite" }),
+                Some("12 bytes"),
+            ),
+            (
+                "file-write",
+                json!({ "bytes": 8, "converted": "EUC-KR -> UTF-8, CRLF -> LF" }),
+                Some("8 bytes, EUC-KR -> UTF-8, CRLF -> LF"),
+            ),
+            ("path-remove", json!({ "removed": true }), Some("")),
+            (
+                "path-remove",
+                json!({ "removed": false }),
+                Some("already absent"),
+            ),
+            ("path-copy", json!({ "source": "a" }), Some("")),
+            (
+                "path-copy",
+                json!({ "source": "a", "skippedLinks": 2 }),
+                None,
+            ),
+            (
+                "path-stat",
+                json!({ "path": "C:/a", "len": 5 }),
+                Some("5 bytes sha256=ab"),
+            ),
+            (
+                "path-stat",
+                json!({ "path": "C:/a", "missing": true }),
+                Some("missing"),
+            ),
+            ("file-read", json!({ "bytes": 12 }), None),
+            // 모르는 모양은 본문 유지
+            ("file-edit", json!({ "bytes": 12 }), None),
+        ];
+        for (tool, data, expected) in cases {
+            let note = success_note(tool, &data, "C:/a: 5 bytes sha256=ab");
+            assert_eq!(note.as_deref(), expected, "{tool} {data}");
+        }
+    }
+    #[test]
+    fn relative_requests_show_where_the_change_landed() {
+        let reply = |tool: &str, input: &Value, data: &Value, mode: CompressMode| {
+            let entries = run_batch(std::slice::from_ref(input), |_| {
+                let text = format!("{}: 8 bytes", data["path"].as_str().unwrap_or("done"));
+                RawResult::structured(text, data.clone())
+            });
+            let response = batch_response_within(tool, entries, false, 4_096, mode);
+            let text = reply_text(tool, response, 4_096, mode);
+            text.lines().nth(2).unwrap().to_string()
+        };
+        let place = "C:\\main\\fx\\rel.txt";
+        let edited = json!({ "file_path": place, "replacements": 1 });
+        let lines = json!({ "file_path": place, "action": "delete", "start_line": 3, "end_line": 3, "total_lines": 2 });
+        let known = json!({ "path": place });
+        let written = json!({ "path": place, "bytes": 1 });
+        let absent = json!({ "path": place, "removed": false });
+        // (도구, 응답 필드, 짧은 문구)
+        let singles = [
+            ("file-write", &written, "1 bytes"),
+            ("file-edit", &edited, ""),
+            ("file-edit-lines", &lines, "delete line 3, file now 2 lines"),
+            ("dir-create", &known, ""),
+            ("path-remove", &known, ""),
+            ("path-remove", &absent, "already absent"),
+            ("path-stat", &known, "8 bytes"),
+        ];
+        for (tool, data, note) in singles {
+            let key = if data["path"].is_null() {
+                "file_path"
+            } else {
+                "path"
+            };
+            for sent in ["fx/rel.txt", "~/fx/rel.txt", "/main/fx/rel.txt"] {
+                let line = reply(tool, &json!({ key: sent }), data, CompressMode::Lossless);
+                let gap = if note.is_empty() { "" } else { " " };
+                let expected = format!("- [1] OK {sent}: {note}{gap}at {place}");
+                assert_eq!(line, expected, "{tool}");
+            }
+            // 절대 경로는 짧은 형태 유지
+            for sent in ["C:/main/fx/rel.txt", "c:\\main/fx\\rel.txt/"] {
+                let line = reply(tool, &json!({ key: sent }), data, CompressMode::Lossless);
+                let tail = if note.is_empty() { "" } else { ": " };
+                assert_eq!(line, format!("- [1] OK {sent}{tail}{note}"), "{tool}");
+            }
+        }
+
+        // 복사와 이동은 한쪽만 상대여도 양쪽 표시
+        let moved = json!({ "source": "C:\\main\\a.txt", "destination": "C:\\main\\b.txt" });
+        for tool in ["path-copy", "path-move"] {
+            for (from, to) in [("a.txt", "b.txt"), ("C:/main/a.txt", "b.txt")] {
+                let input = json!({ "source": from, "destination": to });
+                let line = reply(tool, &input, &moved, CompressMode::Lossless);
+                let expected =
+                    format!("- [1] OK {from} -> {to}: at C:\\main\\a.txt -> C:\\main\\b.txt");
+                assert_eq!(line, expected, "{tool}");
+            }
+            let input = json!({ "source": "C:/main/a.txt", "destination": "C:/main/b.txt" });
+            let line = reply(tool, &input, &moved, CompressMode::Lossless);
+            assert_eq!(line, "- [1] OK C:/main/a.txt -> C:/main/b.txt", "{tool}");
+        }
+
+        // off는 구조화 필드가 위치를 실음
+        let input = json!({ "path": "fx/rel.txt" });
+        let line = reply("file-write", &input, &written, CompressMode::Off);
+        assert_eq!(line, "- [1] OK fx/rel.txt: 1 bytes");
+    }
+    #[test]
+    fn whole_file_reads_drop_size_fields_and_slices_keep_them() {
+        let read = |body: &str, bytes: usize| {
+            let inputs = [json!({ "path": "C:/a.txt" })];
+            let entries = run_batch(&inputs, |_| {
+                RawResult::structured(
+                    format!("C:/a.txt:\n{body}"),
+                    json!({ "path": "C:/a.txt", "bytes": bytes, "lineCount": 2 }),
+                )
+            });
+            let mode = CompressMode::Lossless;
+            let response = batch_response_within("file-read", entries, true, 4_096, mode);
+            reply_text("file-read", response, 4_096, mode)
+        };
+        assert!(read("한글\nx", 8).ends_with("한글\nx"));
+        assert!(
+            read("part", 900).ends_with("[meta] {\"results\":[{\"bytes\":900,\"lineCount\":2}]}")
+        );
+        let cut = read(&"long line\n".repeat(2_000), 20_000);
+        assert!(
+            cut.contains("\"bytes\":20000") && cut.contains("next: offset="),
+            "{cut}"
+        );
     }
     #[test]
     fn compact_summary_flattens_newlines_to_spaces() {

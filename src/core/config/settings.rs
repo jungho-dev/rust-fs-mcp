@@ -8,7 +8,8 @@
 //! An unset output.compress leaves the choice to the detected MCP host (core::client).
 //! `[mysql]` with host and user turns on the mysql-query tool; the password comes from password_env, password_dpapi, or password.
 //! `[redis]` and `[redis.<name>]` sections with a host turn on the redis-command tool (core::config::redis).
-//! `[web]` sets web transport (`wreq` default or `ureq`), chrome profile, proxy, and identity retry.
+//! `[web]` sets web transport (`wreq` default or `ureq`), chrome profile, proxy, identity retry, and the browser step.
+//! `[tools]` defer names tools that a schema-deferring host should load on demand.
 //!
 
 use super::redis::RedisSections;
@@ -77,6 +78,8 @@ pub struct WebSettings {
     pub profile: String,
     pub proxy: Option<String>,
     pub identity_retry: bool,
+    // 막힌 페이지용 브라우저 (페이지 스크립트 실행)
+    pub browser: bool,
 }
 impl Default for WebSettings {
     fn default() -> Self {
@@ -85,6 +88,7 @@ impl Default for WebSettings {
             profile: DEFAULT_WEB_PROFILE.to_string(),
             proxy: None,
             identity_retry: true,
+            browser: false,
         }
     }
 }
@@ -98,6 +102,8 @@ pub struct Settings {
     // 비어 있으면 redis-command 끔
     pub redis: Vec<RedisTarget>,
     pub web: WebSettings,
+    // 처음부터 싣지 않을 도구 이름
+    pub deferred_tools: Vec<String>,
 }
 const DEFAULT_MYSQL_PORT: u64 = 3306;
 const DEFAULT_MYSQL_TIMEOUT_MS: u64 = 10_000;
@@ -170,6 +176,11 @@ pub fn parse_settings(text: &str) -> (Settings, Vec<String>) {
             continue;
         };
         let key = key.trim();
+        // 오타 줄의 값 조각 비노출
+        let is_plain_key = key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+        let key = if is_plain_key { key } else { "<hidden>" };
         let raw_value = raw_value.trim();
         match (section.as_str(), key) {
             ("output", "compress") => match parse_string(raw_value) {
@@ -245,6 +256,17 @@ pub fn parse_settings(text: &str) -> (Settings, Vec<String>) {
                 "false" => settings.web.identity_retry = false,
                 _ => warnings.push(format!(
                     "line {line_no}: web.identity_retry must be true or false"
+                )),
+            },
+            ("web", "browser") => match raw_value {
+                "true" => settings.web.browser = true,
+                "false" => settings.web.browser = false,
+                _ => warnings.push(format!("line {line_no}: web.browser must be true or false")),
+            },
+            ("tools", "defer") => match parse_string_list(raw_value) {
+                Some(names) => settings.deferred_tools = names,
+                None => warnings.push(format!(
+                    "line {line_no}: tools.defer must be a one-line list such as [\"git-show\", \"file-diff\"]"
                 )),
             },
             (name, _) if RedisSections::claims(name) => {
@@ -326,10 +348,41 @@ pub(super) fn parse_string(raw_value: &str) -> Option<&str> {
             .and_then(|rest| rest.strip_suffix('\''))
     })
 }
+// 한 줄 문자열 배열 (끝 쉼표 허용)
+fn parse_string_list(raw_value: &str) -> Option<Vec<String>> {
+    let inner = raw_value.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let inner = inner.strip_suffix(',').unwrap_or(inner);
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    inner
+        .split(',')
+        .map(|entry| parse_string(entry.trim()).map(|name| name.trim().to_string()))
+        .collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn parses_deferred_tools() {
+        let text = "[tools]\ndefer = [\"git-show\", 'file-diff',] # on demand\n";
+        let (settings, warnings) = parse_settings(text);
+        assert_eq!(settings.deferred_tools, ["git-show", "file-diff"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (settings, warnings) = parse_settings("[tools]\ndefer = []\n");
+        assert!(settings.deferred_tools.is_empty() && warnings.is_empty());
+        for broken in [
+            "\"git-show\"",
+            "[git-show]",
+            "[\"git-show\"",
+            "[\"a\",,\"b\"]",
+        ] {
+            let (settings, warnings) = parse_settings(&format!("[tools]\ndefer = {broken}\n"));
+            assert!(settings.deferred_tools.is_empty(), "{broken}");
+            assert_eq!(warnings.len(), 1, "{broken} {warnings:?}");
+        }
+    }
     #[test]
     fn parses_output_section() {
         let text = "\u{feff}# rust-fs-mcp\n[output]\ncompress = \"lossless\" # 본문 평문\nmax_bytes = 40_000\n";
@@ -344,6 +397,26 @@ mod tests {
         let (settings, warnings) = parse_settings(text);
         assert_eq!(settings, Settings::default());
         assert_eq!(warnings.len(), 4, "{warnings:?}");
+    }
+    #[test]
+    fn unknown_key_warning_hides_text_that_is_not_a_plain_key() {
+        // 주소에 로그인 정보가 든 글자를 소스에 남기지 않는다
+        let login = "DUMMY:DUMMY";
+        let text = format!(
+            "[web]\nproxy : \"http://{login}@h/?x=1\"\ntimeout-ms_2 = 1\n[redis]\npassword : DUMMY==\n"
+        );
+        let (_, warnings) = parse_settings(&text);
+        assert!(
+            warnings.iter().all(|warning| !warning.contains("DUMMY")),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            warnings[..2],
+            [
+                "line 2: unknown key `web.<hidden>` ignored",
+                "line 3: unknown key `web.timeout-ms_2` ignored",
+            ]
+        );
     }
     #[test]
     fn empty_text_uses_defaults() {
@@ -390,15 +463,15 @@ mod tests {
     }
     #[test]
     fn plain_password_stays_out_of_debug_output() {
-        let text = "[mysql]\nhost = \"h\"\nuser = \"u\"\npassword = ' sentinel-secret '\n";
+        let text = "[mysql]\nhost = \"h\"\nuser = \"u\"\npassword = ' dummy-sentinel '\n";
         let (settings, warnings) = parse_settings(text);
         assert!(warnings.is_empty(), "{warnings:?}");
         let mysql = settings.mysql.clone().unwrap();
         assert_eq!(
             mysql.password,
-            PasswordSource::Plain(" sentinel-secret ".to_string())
+            PasswordSource::Plain(" dummy-sentinel ".to_string())
         );
-        assert!(!format!("{settings:?}").contains("sentinel-secret"));
+        assert!(!format!("{settings:?}").contains("dummy-sentinel"));
     }
     #[test]
     fn web_defaults_without_section() {
@@ -411,12 +484,13 @@ mod tests {
                 profile: "chrome149".to_string(),
                 proxy: None,
                 identity_retry: true,
+                browser: false,
             }
         );
     }
     #[test]
     fn parses_web_section() {
-        let text = "[web]\ntransport = \"ureq\"\nprofile = \"chrome148\"\nproxy = \"http://127.0.0.1:8080\"\nidentity_retry = false\n";
+        let text = "[web]\ntransport = \"ureq\"\nprofile = \"chrome148\"\nproxy = \"http://127.0.0.1:8080\"\nidentity_retry = false\nbrowser = true\n";
         let (settings, warnings) = parse_settings(text);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
@@ -426,6 +500,7 @@ mod tests {
                 profile: "chrome148".to_string(),
                 proxy: Some("http://127.0.0.1:8080".to_string()),
                 identity_retry: false,
+                browser: true,
             }
         );
     }
@@ -448,14 +523,15 @@ mod tests {
     }
     #[test]
     fn web_invalid_values_keep_defaults_and_warn() {
-        let text = "[web]\ntransport = \"curl\"\nprofile = \"safari\"\nproxy = 8080\nidentity_retry = \"yes\"\n";
+        let text = "[web]\ntransport = \"curl\"\nprofile = \"safari\"\nproxy = 8080\nidentity_retry = \"yes\"\nbrowser = 1\n";
         let (settings, warnings) = parse_settings(text);
         assert_eq!(settings.web, WebSettings::default());
-        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
         assert!(warnings[0].contains("web.transport"), "{warnings:?}");
         assert!(warnings[1].contains("web.profile"), "{warnings:?}");
         assert!(warnings[2].contains("web.proxy"), "{warnings:?}");
         assert!(warnings[3].contains("web.identity_retry"), "{warnings:?}");
+        assert!(warnings[4].contains("web.browser"), "{warnings:?}");
     }
     #[test]
     fn web_profile_accepts_chrome_digits() {

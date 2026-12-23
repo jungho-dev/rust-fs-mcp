@@ -8,10 +8,10 @@
 //!
 
 use super::resp::{Reply, ReplyLimits, encode_command, read_reply};
+use crate::core::call::budget::{BudgetedStream, CallBudget};
 use std::fmt;
 use std::io::{self, BufReader, ErrorKind, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CONTROL_LIMITS: ReplyLimits = ReplyLimits {
     max_items: 16,
@@ -28,7 +28,7 @@ pub struct ConnectOptions {
     pub password: String,
     pub db: u32,
     pub connect_timeout: Duration,
-    pub io_timeout: Duration,
+    pub budget: CallBudget,
 }
 // 비밀번호 비노출
 impl fmt::Debug for ConnectOptions {
@@ -41,7 +41,7 @@ impl fmt::Debug for ConnectOptions {
             .field("password", &"<redacted>")
             .field("db", &self.db)
             .field("connect_timeout", &self.connect_timeout)
-            .field("io_timeout", &self.io_timeout)
+            .field("budget", &self.budget)
             .finish()
     }
 }
@@ -89,37 +89,19 @@ impl From<io::Error> for RedisError {
 // 2. Connection ---------------------------------------------------------------
 #[derive(Debug)]
 pub struct Connection {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<BudgetedStream>,
     db: u32,
     reusable: bool,
 }
 impl Connection {
     pub fn connect(options: &ConnectOptions) -> Result<Connection, RedisError> {
-        // 1. TCP 연결 (주소별 시도, 전체 시한)
-        let deadline = Instant::now() + options.connect_timeout;
-        let mut stream = None;
-        let mut last_error =
-            io::Error::new(ErrorKind::AddrNotAvailable, "host resolved to no address");
-        for address in (options.host.as_str(), options.port).to_socket_addrs()? {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                last_error = io::Error::new(ErrorKind::TimedOut, "connect timed out");
-                break;
-            }
-            match TcpStream::connect_timeout(&address, remaining) {
-                Ok(connected) => {
-                    stream = Some(connected);
-                    break;
-                }
-                Err(error) => last_error = error,
-            }
-        }
-        let Some(stream) = stream else {
-            return Err(RedisError::Io(last_error));
-        };
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(options.io_timeout))?;
-        stream.set_write_timeout(Some(options.io_timeout))?;
+        // 1. TCP 연결
+        let stream = BudgetedStream::connect(
+            &options.host,
+            options.port,
+            options.connect_timeout,
+            &options.budget,
+        )?;
         let mut connection = Connection {
             reader: BufReader::new(stream),
             db: 0,
@@ -203,15 +185,9 @@ impl Connection {
     pub fn db(&self) -> u32 {
         self.db
     }
-    pub fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), RedisError> {
-        let stream = self.reader.get_ref();
-        let applied = stream
-            .set_read_timeout(Some(timeout))
-            .and_then(|()| stream.set_write_timeout(Some(timeout)));
-        if applied.is_err() {
-            self.reusable = false;
-        }
-        applied.map_err(RedisError::Io)
+    // 재사용 연결의 새 호출 예산
+    pub fn set_budget(&mut self, budget: CallBudget) {
+        self.reader.get_mut().set_budget(budget);
     }
     pub fn is_reusable(&self) -> bool {
         self.reusable
@@ -232,7 +208,7 @@ mod tests {
             password: password.to_string(),
             db,
             connect_timeout: Duration::from_secs(5),
-            io_timeout: Duration::from_secs(5),
+            budget: CallBudget::start(Duration::from_secs(10)),
         }
     }
     fn build_argv(words: &[&str]) -> Vec<Vec<u8>> {
@@ -331,9 +307,7 @@ mod tests {
     fn flags_timeout_and_drops_the_connection() {
         let (port, server) = spawn_fake_redis(vec![None]);
         let mut connection = Connection::connect(&build_options(port, None, "", 0)).unwrap();
-        connection
-            .set_io_timeout(Duration::from_millis(200))
-            .unwrap();
+        connection.set_budget(CallBudget::start(Duration::from_millis(200)));
         let error = connection
             .run(&build_argv(&["BLPOP", "k", "9"]), &mut wide_limits())
             .unwrap_err();

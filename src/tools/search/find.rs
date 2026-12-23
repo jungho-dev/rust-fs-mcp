@@ -6,31 +6,46 @@
 //! merge after the walk, so a capped listing is the exact first page, not the first entries found.
 //! Offset-free dates resolve in the local zone like fd: a DST fold takes the later instant, a gap
 //! keeps the pre-transition offset (02:30 in a 02:00-03:00 gap is 03:30).
+//! Every entry gets the tier of the first reading it fits, and only the best tier found is listed:
+//! pattern as regex, then as glob; glob as written, then on the root-relative path, then at any depth.
+//! The walk records what it passed over (hidden, excluded), and an empty result rechecks only those
+//! entries with looser switches, so a skipped match is named, not hidden. A smart-case name and a tree
+//! in a repository (.gitignore) are rechecked whole within 500 ms, because no record covers them.
 //!
 
-use super::matcher::has_uppercase_literal;
+use super::matcher::{has_uppercase_literal, parse_error_gist};
+use super::passed::{FilterRules, PassLog, PassedEntry, WalkFilter};
 use super::walk::{ProbeSkip, WalkWorkload, ignore_walk_builder, search_threads};
 use crate::core::batch::{SEARCH_PLAN, create_batch_response, run_batch_parallel};
 use crate::core::cancel::current_cancel_flag;
-use crate::core::config::ensure_path_allowed;
+use crate::core::config::{describe_nearby, ensure_path_allowed};
 use crate::core::response::{RawResult, max_output_bytes};
-use crate::tools::args::common::{bool_field, path_in_heavy_dir};
+use crate::tools::args::common::{bool_field, path_in_heavy_dir, readable_path};
 use crate::tools::fs::text_line_count;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use ignore::WalkState;
 use ignore::overrides::OverrideBuilder;
+use ignore::{WalkBuilder, WalkState};
 use regex::bytes::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FIND_BACKEND: &str = "native-walk";
 // fs-search 동일 기본 시간 예산
 const FIND_TIMEOUT_MS: u64 = 25_000;
+const REGEX_ONLY_SYNTAX: [char; 6] = ['\\', '^', '$', '(', ')', '+'];
+// tier = pattern 단계 * GLOB_LEVELS + glob 단계
+const GLOB_LEVELS: u8 = 3;
+const ANY_DEPTH_LEVEL: u8 = 2;
+// 0건 재확인 상한 (테스트는 부하에 흔들리지 않게 넉넉히)
+const RECHECK_MIN_MS: u64 = if cfg!(test) { 10_000 } else { 250 };
+const RECHECK_MAX_MS: u64 = if cfg!(test) { 10_000 } else { 500 };
+// 다시 볼 항목의 규모 추정 상한
+const PROBE_LIMIT: Duration = Duration::from_millis(2);
 
 // 1. Find spec and entries ----------------------------------------------------
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,10 +73,32 @@ enum TimeBound {
     After(SystemTime),
     Before(SystemTime),
 }
+// 루트 기준 glob 대안
+struct GlobPiece {
+    raw: String,
+    text: String,
+    rooted: bool,
+    nested: bool,
+}
+// 단계별 glob 해석
+struct GlobRung {
+    level: u8,
+    on_path: bool,
+    globs: GlobSet,
+}
+// pattern 의 glob 해석
+struct PatternGlob {
+    rungs: Vec<GlobRung>,
+    on_path: bool,
+    regex_error: Option<regex::Error>,
+    regex_syntax: bool,
+}
 struct FindSpec {
     root: PathBuf,
     name_regex: Option<Regex>,
-    name_globs: Option<GlobSet>,
+    pattern_glob: Option<PatternGlob>,
+    name_globs: Vec<GlobRung>,
+    outside_globs: Vec<String>,
     full_path: bool,
     kind: EntryKind,
     empty_only: bool,
@@ -71,6 +108,9 @@ struct FindSpec {
     min_depth: usize,
     max_depth: Option<usize>,
     include_hidden: bool,
+    // 0건일 때 완화 대상
+    retry_hidden: bool,
+    smart_case: bool,
     respect_ignore: bool,
     default_excludes: bool,
     exclude_globs: Vec<String>,
@@ -84,9 +124,10 @@ struct FindSpec {
     timeout_ms: u64,
     local_offsets: Vec<i64>,
 }
-// 정렬 순위·상대 경로·표시 꼬리
+// 해석 단계·정렬 순위·상대 경로·표시 꼬리
 #[derive(PartialEq, Eq)]
 struct FoundEntry {
+    tier: u8,
     rank: i128,
     rel: String,
     tail: String,
@@ -95,8 +136,9 @@ impl Ord for FoundEntry {
     fn cmp(&self, other: &Self) -> CmpOrdering {
         // 컴포넌트 단위 바이트 순서 (a < a/b < a-x)
         let low = |byte: u8| if byte == b'/' { 0 } else { byte };
-        self.rank
-            .cmp(&other.rank)
+        self.tier
+            .cmp(&other.tier)
+            .then_with(|| self.rank.cmp(&other.rank))
             .then_with(|| self.rel.bytes().map(low).cmp(other.rel.bytes().map(low)))
     }
 }
@@ -135,6 +177,13 @@ struct FindOutcome {
     timed_out: bool,
     partial: bool,
     limit_reached: bool,
+    tier: u8,
+    pattern_extra: bool,
+    glob_extra: bool,
+    // 지나친 항목 (상한 초과, 저장소 유무)
+    passed: Vec<PassedEntry>,
+    passed_over: bool,
+    saw_repo: bool,
 }
 
 // 2. Path find tool -----------------------------------------------------------
@@ -148,20 +197,81 @@ pub fn handle_path_find(args: &Value) -> RawResult {
     create_batch_response("path-find", results, true)
 }
 fn find_item(item: &Value) -> RawResult {
-    let spec = match read_find_spec(item) {
+    let started = Instant::now();
+    let mut spec = match read_find_spec(item) {
         Ok(spec) => spec,
         Err(error) => return RawResult::error(error),
     };
-    let outcome = match run_find_walk(&spec) {
+    let (loose_item, switches) = loosen_item(item, &spec);
+    let mut outcome = match run_find_walk(&spec, None) {
         Ok(outcome) => outcome,
         Err(error) => return RawResult::error(error),
     };
+
+    // 점 이름의 hidden 재탐색
+    let mut note = None;
+    let (hidden_entries, other_entries): (Vec<_>, Vec<_>) = std::mem::take(&mut outcome.passed)
+        .into_iter()
+        .partition(|entry| spec.retry_hidden && entry.is_hidden);
+    outcome.passed = other_entries;
+    if !hidden_entries.is_empty()
+        && outcome.entries.is_empty()
+        && !outcome.timed_out
+        && !outcome.limit_reached
+    {
+        let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if spec.pattern_glob.is_some() {
+            spec.name_regex = None;
+        }
+        spec.include_hidden = true;
+        spec.timeout_ms = spec.timeout_ms.saturating_sub(spent);
+        let mut hidden = match run_find_walk(&spec, Some(&hidden_entries)) {
+            Ok(hidden) => hidden,
+            Err(error) => return RawResult::error(error),
+        };
+        if !hidden.entries.is_empty() {
+            note = Some("no visible entry matched, so these are hidden entries".to_string());
+        } else if hidden.timed_out || outcome.passed_over {
+            note = Some(
+                "hidden entries were skipped and could not all be checked in time; includeHidden: true with a deeper path searches them"
+                    .to_string(),
+            );
+        }
+        if !hidden.entries.is_empty() || !hidden.timed_out {
+            hidden.passed.append(&mut outcome.passed);
+            hidden.passed_over |= outcome.passed_over;
+            hidden.saw_repo |= outcome.saw_repo;
+            hidden.partial |= outcome.partial;
+            outcome = hidden;
+        }
+    }
+
     // 수집분 없는 타임아웃 오류
     if outcome.timed_out && outcome.entries.is_empty() {
         return RawResult::error(format!(
             "path-find timed out after {}ms with no entries yet; narrow the path or the filters, or raise timeout_ms",
             spec.timeout_ms
         ));
+    }
+
+    // regex 문법이 섞인 glob 의 0건
+    if let Some(reading) = &spec.pattern_glob
+        && let Some(error) = &reading.regex_error
+        && reading.regex_syntax
+        && outcome.entries.is_empty()
+    {
+        return RawResult::error(format!(
+            "Invalid pattern regex: {error}\nRead as a glob it matched nothing."
+        ));
+    }
+
+    // 0건의 건너뛴 항목 재확인
+    if note.is_none() && outcome.entries.is_empty() && !outcome.limit_reached {
+        let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        note = match recheck_passed(&spec, item, &loose_item, &outcome, spent, &switches) {
+            Ok(note) => note,
+            Err(error) => return RawResult::error(error),
+        };
     }
 
     // 루트 줄, 상태 표식, 항목 순서
@@ -182,6 +292,46 @@ fn find_item(item: &Value) -> RawResult {
     }
     if outcome.partial {
         text.push_str("\n[some entries could not be read; the listing may be incomplete]");
+    }
+    let listed = !outcome.entries.is_empty();
+    if let Some(reading) = &spec.pattern_glob {
+        let level = outcome.tier / GLOB_LEVELS;
+        let target = if level == ANY_DEPTH_LEVEL {
+            "path at any depth"
+        } else if reading.on_path {
+            "root-relative path"
+        } else {
+            "entry name"
+        };
+        if let Some(error) = &reading.regex_error {
+            text.push_str(&format!(
+                "\n[pattern is not a valid regex ({}), so it was read as a glob on the {target}]",
+                parse_error_gist(error)
+            ));
+        } else if level > 0 && listed {
+            text.push_str(&format!(
+                "\n[pattern matched nothing as a regex, so it was read as a glob on the {target}]"
+            ));
+        } else if listed && !outcome.limit_reached && (outcome.pattern_extra || spec.retry_hidden) {
+            text.push_str("\n[pattern was read as a regex; as a glob it can match other entries, so pass it as glob if you meant one]");
+        }
+    }
+    let glob_level = outcome.tier % GLOB_LEVELS;
+    if glob_level == ANY_DEPTH_LEVEL && listed {
+        text.push_str(
+            "\n[glob matched nothing from the search root, so it was matched at any depth like **/]",
+        );
+    }
+    if glob_level == 0 && outcome.glob_extra && !spec.full_path && !outcome.limit_reached {
+        text.push_str("\n[only the name alternatives of glob are listed; the ones with '/' match other paths, so search them in a separate item]");
+    }
+    for glob in &spec.outside_globs {
+        text.push_str(&format!(
+            "\n[glob '{glob}' was skipped: it points outside the search root]"
+        ));
+    }
+    if let Some(note) = note {
+        text.push_str(&format!("\n[{note}]"));
     }
     if !spec.local_offsets.is_empty() {
         // 적용 오프셋 표기 (LMT 초 단위 포함)
@@ -232,6 +382,133 @@ fn find_item(item: &Value) -> RawResult {
         .insert("backend".to_string(), json!(FIND_BACKEND));
     result
 }
+// 지나친 항목까지 보는 요청과 바뀐 인자 이름
+fn loosen_item(item: &Value, spec: &FindSpec) -> (Value, Vec<(&'static str, bool)>) {
+    let mut loose = item.clone();
+    let mut switches = Vec::new();
+    for (key, value, applies) in [
+        ("includeHidden", true, !spec.include_hidden),
+        ("ignoreCase", true, spec.smart_case),
+        ("respectGitignore", false, spec.respect_ignore),
+        ("noDefaultExcludes", true, spec.default_excludes),
+    ] {
+        if applies {
+            loose[key] = json!(value);
+            switches.push((key, value));
+        }
+    }
+    loose["maxResults"] = json!(1);
+    loose["sortBy"] = json!("path");
+    (loose, switches)
+}
+fn join_switches(switches: &[(&str, bool)]) -> String {
+    let named: Vec<String> = switches
+        .iter()
+        .map(|(key, value)| format!("{key}: {value}"))
+        .collect();
+    named.join(", ")
+}
+// 찾은 항목이 실제로 요구하는 인자 (시간 안에 모르면 남김)
+fn needed_switches(
+    item: &Value,
+    loose_item: &Value,
+    switches: &[(&'static str, bool)],
+    found: &PassedEntry,
+    depth: usize,
+) -> Result<Vec<(&'static str, bool)>, String> {
+    let deadline = Instant::now() + Duration::from_millis(RECHECK_MIN_MS);
+    let mut needed = switches.to_vec();
+    let mut kept = loose_item.clone();
+    for (key, value) in switches {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if needed.len() == 1 || left.is_zero() {
+            break;
+        }
+        let mut trial = kept.clone();
+        trial[*key] = item[*key].clone();
+        let mut spec = read_find_spec(&trial)?;
+        spec.max_depth = Some(depth);
+        spec.timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+        let outcome = run_find_walk(&spec, Some(std::slice::from_ref(found)))?;
+        if !outcome.entries.is_empty() {
+            needed.retain(|switch| *switch != (*key, *value));
+            kept = trial;
+        }
+    }
+    Ok(needed)
+}
+// 지나친 항목만 완화 조건으로 확인 (smart-case 와 .gitignore 대상은 트리 전체)
+fn recheck_passed(
+    spec: &FindSpec,
+    item: &Value,
+    loose_item: &Value,
+    outcome: &FindOutcome,
+    spent_ms: u64,
+    switches: &[(&'static str, bool)],
+) -> Result<Option<String>, String> {
+    // 1. 범위 (.gitignore 는 저장소 안에서만 적용)
+    let asks_ignored = spec.respect_ignore
+        && (outcome.saw_repo
+            || std::fs::canonicalize(&spec.root)
+                .as_deref()
+                .unwrap_or(&spec.root)
+                .ancestors()
+                .any(|above| above.join(".git").exists()));
+    let opened = (!spec.smart_case && !asks_ignored).then_some(outcome.passed.as_slice());
+    if opened.is_some_and(<[PassedEntry]>::is_empty) {
+        return Ok(None);
+    }
+
+    // 2. 완화 조건 순회
+    let mut loose = read_find_spec(loose_item)?;
+    let extra_ms = spent_ms
+        .clamp(RECHECK_MIN_MS, RECHECK_MAX_MS)
+        .min(spec.timeout_ms);
+    // 사유 확인이 뒤따를 수 있으면 절반씩
+    let asks_reason = outcome.passed.is_empty() && asks_ignored;
+    loose.timeout_ms = if asks_reason { extra_ms / 2 } else { extra_ms };
+    let recheck = run_find_walk(&loose, opened)?;
+    if let Some(found) = recheck.entries.first() {
+        let entry = PassedEntry {
+            path: found
+                .rel
+                .split('/')
+                .fold(spec.root.clone(), |mut path, part| {
+                    path.push(part);
+                    path
+                }),
+            is_hidden: false,
+        };
+        let depth = found.rel.split('/').count();
+        let needed = needed_switches(item, loose_item, switches, &entry, depth)?;
+        return Ok(Some(format!(
+            "nothing matched as asked, but {} finds {}{}",
+            join_switches(&needed),
+            found.rel,
+            found.tail
+        )));
+    }
+    if !recheck.timed_out && (opened.is_none() || !outcome.passed_over) {
+        return Ok(None);
+    }
+
+    // 3. 못 끝낸 확인의 대상 (실제로 지나친 항목만 지목)
+    let ignored = if asks_reason {
+        has_ignored(spec, extra_ms / 2)?
+    } else {
+        Some(!outcome.passed.is_empty())
+    };
+    let subject = match ignored {
+        Some(true) => "skipped entries",
+        None => "entries that .gitignore may hide",
+        Some(false) if spec.smart_case => "names that differ only in letter case",
+        Some(false) => return Ok(None),
+    };
+    Ok(Some(format!(
+        "{subject} could not all be checked in time; {} searches them",
+        join_switches(switches)
+    )))
+}
 
 // 3. Argument readers ---------------------------------------------------------
 fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
@@ -239,9 +516,13 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
     let Some(path) = item.get("path").and_then(Value::as_str) else {
         return Err("path must be a string".to_string());
     };
-    let root = ensure_path_allowed(path)?;
+    let root = readable_path(path)?;
     let Ok(root_meta) = std::fs::metadata(&root) else {
-        return Err(format!("Path does not exist: {}", root.display()));
+        return Err(format!(
+            "Path does not exist: {}{}",
+            root.display(),
+            describe_nearby(&root)
+        ));
     };
     if !root_meta.is_dir() {
         return Err(format!(
@@ -254,51 +535,206 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
     let full_path = bool_field(item, "fullPath", false);
     let ignore_case = item.get("ignoreCase").and_then(Value::as_bool);
     let pattern = item.get("pattern").and_then(Value::as_str);
-    let name_regex = match pattern {
-        Some(pattern) => Some(
-            RegexBuilder::new(pattern)
-                .case_insensitive(
-                    ignore_case.unwrap_or_else(|| !has_uppercase_literal(pattern, false)),
-                )
-                .build()
-                .map_err(|error| format!("Invalid pattern regex: {error}"))?,
-        ),
-        None => None,
-    };
-    let glob_alternatives: Vec<&str> = item
-        .get("glob")
-        .and_then(Value::as_str)
-        .into_iter()
-        .flat_map(|glob| glob.split('|'))
-        .map(str::trim)
-        .filter(|glob| !glob.is_empty())
-        .collect();
-    let name_globs = if glob_alternatives.is_empty() {
-        None
-    } else {
-        let mut globs = GlobSetBuilder::new();
-        for glob in &glob_alternatives {
+    let build_globs = |globs: &[String], on_path: bool| -> Result<GlobSet, String> {
+        let mut set = GlobSetBuilder::new();
+        for glob in globs {
             let compiled = GlobBuilder::new(glob)
                 .case_insensitive(ignore_case.unwrap_or_else(|| !has_uppercase_literal(glob, true)))
-                .literal_separator(full_path)
+                .literal_separator(on_path)
                 .build()
                 .map_err(|error| format!("Invalid glob '{glob}': {error}"))?;
-            globs.add(compiled);
+            set.add(compiled);
         }
-        Some(globs.build().map_err(|error| error.to_string())?)
+        set.build().map_err(|error| error.to_string())
     };
-    // 점 시작 패턴 hidden 자동 포함 (명시값 우선)
-    let dot_pattern = pattern.is_some_and(|pattern| pattern.starts_with("^\\."));
-    let dot_glob = glob_alternatives.iter().any(|glob| {
-        glob.split('/')
+    // 루트 기준과 임의 깊이 단계
+    let build_rungs = |pieces: &[GlobPiece], from_root: bool| -> Result<Vec<GlobRung>, String> {
+        let on_path = from_root || pieces.iter().any(|piece| piece.nested);
+        let near: Vec<String> = pieces
+            .iter()
+            .map(|piece| {
+                if on_path && !from_root && !piece.nested {
+                    format!("**/{}", piece.text)
+                } else {
+                    piece.text.clone()
+                }
+            })
+            .collect();
+        let deep: Vec<String> = pieces
+            .iter()
+            .map(|piece| {
+                if piece.rooted || piece.text.starts_with("**/") {
+                    piece.text.clone()
+                } else {
+                    format!("**/{}", piece.text)
+                }
+            })
+            .collect();
+        let mut rungs = vec![GlobRung {
+            level: 1,
+            on_path,
+            globs: build_globs(&near, on_path)?,
+        }];
+        if on_path && deep != near {
+            rungs.push(GlobRung {
+                level: ANY_DEPTH_LEVEL,
+                on_path,
+                globs: build_globs(&deep, on_path)?,
+            });
+        }
+        Ok(rungs)
+    };
+    let split_globs = |text: &str| -> Vec<String> {
+        text.split('|')
+            .map(str::trim)
+            .filter(|glob| !glob.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let names_hidden = |globs: &[String]| {
+        globs
+            .iter()
+            .flat_map(|glob| glob.split('/'))
             .any(|segment| segment.starts_with('.') && segment != "." && segment != "..")
-    });
+    };
+    let glob_alternatives = item
+        .get("glob")
+        .and_then(Value::as_str)
+        .map(split_globs)
+        .unwrap_or_default();
+    let mut outside_globs = Vec::new();
+    let mut glob_pieces = Vec::new();
+    for glob in &glob_alternatives {
+        match resolve_glob_piece(&root, glob) {
+            Some(piece) => glob_pieces.push(piece),
+            None => outside_globs.push(glob.clone()),
+        }
+    }
+    if glob_pieces.is_empty()
+        && let Some(glob) = outside_globs.first()
+    {
+        return Err(format!(
+            "glob '{glob}' names nothing below the search root {}; set path to the directory it starts in and pass glob relative to it",
+            root.display()
+        ));
+    }
+    let mut name_globs = Vec::new();
+    if !glob_pieces.is_empty() {
+        name_globs.push(GlobRung {
+            level: 0,
+            on_path: full_path,
+            globs: build_globs(&glob_alternatives, full_path)?,
+        });
+        // 원문 해석과 같은 단계 생략
+        let differs = glob_pieces.iter().any(|piece| {
+            let name = piece.text.strip_prefix("**/").unwrap_or(&piece.text);
+            piece.raw != piece.text || (!full_path && name.contains('/'))
+        });
+        name_globs.extend(
+            build_rungs(&glob_pieces, full_path)?
+                .into_iter()
+                .filter(|rung| differs || rung.level == ANY_DEPTH_LEVEL),
+        );
+    }
+    let (name_regex, regex_error) = match pattern.map(|pattern| {
+        RegexBuilder::new(pattern)
+            .case_insensitive(ignore_case.unwrap_or_else(|| !has_uppercase_literal(pattern, false)))
+            .build()
+    }) {
+        Some(Ok(regex)) => (Some(regex), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    };
+
+    // 3. pattern 의 glob 해석
+    let pattern_text = pattern.unwrap_or_default();
+    let regex_syntax = pattern_text.contains(REGEX_ONLY_SYNTAX);
+    let glob_shaped = match &regex_error {
+        Some(regex::Error::Syntax(_)) => {
+            pattern_text.contains(['*', '?', '[', '{']) && !pattern_text.contains("(?")
+        }
+        Some(_) => false,
+        // 리터럴 뒤 와일드카드 (.* 제외)
+        None => {
+            !regex_syntax
+                && pattern_text
+                    .chars()
+                    .zip(pattern_text.chars().skip(1))
+                    .any(|(before, mark)| {
+                        matches!(mark, '*' | '?') && !matches!(before, '.' | '}' | '*' | '?')
+                    })
+        }
+    };
+    let pattern_globs = if glob_shaped {
+        split_globs(pattern_text)
+    } else {
+        Vec::new()
+    };
+    let pattern_hidden = names_hidden(&pattern_globs);
+    let pattern_pieces: Vec<GlobPiece> = pattern_globs
+        .iter()
+        .filter_map(|glob| resolve_glob_piece(&root, glob))
+        .collect();
+    let on_path = pattern_pieces.iter().any(|piece| piece.nested);
+    let glob_reading = if pattern_pieces.is_empty() {
+        None
+    } else {
+        Some(build_rungs(&pattern_pieces, false))
+    };
+    let pattern_rungs = match (glob_reading, &regex_error) {
+        (Some(Ok(rungs)), _) => Some(rungs),
+        (Some(Err(glob_error)), Some(error)) => {
+            return Err(format!(
+                "Invalid pattern regex: {error}\nRead as a glob it is invalid too: {glob_error}"
+            ));
+        }
+        (None, Some(error)) => return Err(format!("Invalid pattern regex: {error}")),
+        (_, None) => None,
+    };
+
+    // 점 시작 패턴 hidden 자동 포함 (명시값 우선)
+    let dot_pattern = pattern_text.starts_with("^\\.") || (regex_error.is_some() && pattern_hidden);
     let include_hidden = item
         .get("includeHidden")
         .and_then(Value::as_bool)
-        .unwrap_or(dot_pattern || dot_glob);
+        .unwrap_or(dot_pattern || names_hidden(&glob_alternatives));
+    let names_dot = |text: &str| {
+        let plain = text.replace("\\.", ".");
+        let mut before = '/';
+        let mut chars = plain.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let starts_name = matches!(before, '/' | '^' | '(' | ')' | '|' | '{' | ',');
+            if ch == '.'
+                && starts_name
+                && chars
+                    .peek()
+                    .is_some_and(|next| next.is_alphanumeric() || *next == '_')
+            {
+                return true;
+            }
+            before = ch;
+        }
+        false
+    };
+    // 확장자 regex 제외 (\.rs$)
+    let extension_regex = pattern_text.ends_with('$') && !pattern_text.contains('^');
+    let retry_hidden = !include_hidden
+        && item.get("includeHidden").is_none()
+        && (glob_pieces.iter().any(|piece| names_dot(&piece.text))
+            || (!extension_regex && names_dot(pattern_text)));
+    let smart_case = ignore_case.is_none()
+        && ((has_uppercase_literal(pattern_text, false) && differs_by_case(pattern_text))
+            || glob_pieces
+                .iter()
+                .any(|piece| has_uppercase_literal(&piece.text, true)));
+    let pattern_glob = pattern_rungs.map(|rungs| PatternGlob {
+        rungs,
+        on_path,
+        regex_error,
+        regex_syntax,
+    });
 
-    // 3. 종류·확장자·정렬
+    // 4. 종류·확장자·정렬
     let kind = match item.get("type").and_then(Value::as_str).unwrap_or("any") {
         "any" => EntryKind::Any,
         "file" | "f" => EntryKind::File,
@@ -334,7 +770,7 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
         }
     };
 
-    // 4. 크기·시간 필터
+    // 5. 크기·시간 필터
     let sizes = match item.get("size").and_then(Value::as_str) {
         Some(text) => parse_size_bounds(text)?,
         None => Vec::new(),
@@ -358,7 +794,7 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
         });
     }
 
-    // 5. 제외 glob·예산
+    // 6. 제외 glob·예산
     let mut exclude_globs = Vec::new();
     if let Some(patterns) = item.get("excludePatterns") {
         let Some(patterns) = patterns.as_array() else {
@@ -378,7 +814,9 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
     };
     Ok(FindSpec {
         name_regex,
+        pattern_glob,
         name_globs,
+        outside_globs,
         full_path,
         kind,
         empty_only: bool_field(item, "empty", false),
@@ -388,6 +826,8 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
         min_depth: read_usize("minDepth").unwrap_or(0),
         max_depth: read_usize("maxDepth"),
         include_hidden,
+        retry_hidden,
+        smart_case,
         respect_ignore: bool_field(item, "respectGitignore", true),
         // heavy dir 내부 루트는 기본 제외 해제
         default_excludes: !bool_field(item, "noDefaultExcludes", false)
@@ -406,6 +846,83 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
             .unwrap_or(FIND_TIMEOUT_MS),
         local_offsets,
         root,
+    })
+}
+// 대소문자 무시로 결과가 달라지는 정규식 (빈 패턴·숫자 패턴은 false)
+fn differs_by_case(pattern: &str) -> bool {
+    let parse = |ignores_case: bool| {
+        regex_syntax::ParserBuilder::new()
+            .case_insensitive(ignores_case)
+            .build()
+            .parse(pattern)
+            .ok()
+    };
+    match (parse(false), parse(true)) {
+        (Some(exact), Some(loose)) => exact != loose,
+        _ => true,
+    }
+}
+// glob 대안의 루트 기준 표기 (루트 밖은 None)
+fn resolve_glob_piece(root: &Path, raw: &str) -> Option<GlobPiece> {
+    // 1. 표기 형태
+    let unified = if cfg!(windows) {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_string()
+    };
+    let drive_path = cfg!(windows)
+        && match unified.as_bytes() {
+            [b'/', drive, b'/', ..] | [drive, b':', ..] => drive.is_ascii_alphabetic(),
+            _ => false,
+        };
+    let absolute =
+        drive_path || unified.starts_with("~/") || Path::new(unified.as_str()).is_absolute();
+    let rooted = absolute
+        || unified.starts_with(['/'])
+        || unified.split('/').any(|part| matches!(part, "." | ".."));
+    let trimmed = unified.trim_end_matches('/');
+    if !rooted && !trimmed.contains('/') {
+        return Some(GlobPiece {
+            raw: raw.to_string(),
+            text: trimmed.to_string(),
+            rooted,
+            nested: false,
+        });
+    }
+
+    // 2. 루트 접두 제거
+    let resolved = if absolute {
+        ensure_path_allowed(&unified)
+    } else {
+        ensure_path_allowed(root.join(unified.trim_start_matches('/')))
+    };
+    let resolved = resolved.ok()?;
+    let mut rest = resolved.components();
+    for expected in root.components() {
+        let (expected, part) = (expected.as_os_str(), rest.next()?.as_os_str());
+        let same = if cfg!(windows) {
+            expected.eq_ignore_ascii_case(part)
+        } else {
+            expected == part
+        };
+        if !same {
+            return None;
+        }
+    }
+    let below = rest.as_path().to_string_lossy();
+    if below.is_empty() {
+        return None;
+    }
+    let text = if cfg!(windows) {
+        below.replace('\\', "/")
+    } else {
+        below.into_owned()
+    };
+    Some(GlobPiece {
+        raw: raw.to_string(),
+        text,
+        rooted,
+        nested: true,
     })
 }
 // fd -S 크기 문법
@@ -628,7 +1145,13 @@ fn parse_civil_seconds(text: &str) -> Option<(i64, bool)> {
 }
 
 // 4. Parallel walk and filters ------------------------------------------------
-fn run_find_walk(spec: &FindSpec) -> Result<FindOutcome, String> {
+// 순회 규칙과 지나친 항목 기록 (opened 가 있으면 그 항목만)
+fn build_walker(
+    spec: &FindSpec,
+    opened: Option<&[PassedEntry]>,
+    finds_ignored: bool,
+    log: &Arc<PassLog>,
+) -> Result<WalkBuilder, String> {
     // 1. fd --exclude 동일 overrides
     let mut overrides = OverrideBuilder::new(&spec.root);
     for glob in &spec.exclude_globs {
@@ -637,22 +1160,81 @@ fn run_find_walk(spec: &FindSpec) -> Result<FindOutcome, String> {
             .map_err(|error| format!("Invalid excludePatterns glob '{glob}': {error}"))?;
     }
     let overrides = overrides.build().map_err(|error| error.to_string())?;
-    // 걷지 않을 디렉터리는 규모 추정 제외
+
+    // 2. 스레드 수 (걷지 않을 디렉터리는 규모 추정 제외)
     let skip = ProbeSkip {
         include_hidden: spec.include_hidden,
         default_excludes: spec.default_excludes,
     };
-    let threads = search_threads(&spec.root, skip, WalkWorkload::NameScan);
-    let mut builder = ignore_walk_builder(&spec.root, spec.include_hidden, spec.respect_ignore);
+    let threads = match opened {
+        // 항목마다 규칙 판정기 하나를 잠그는 순회
+        None if finds_ignored => 1,
+        None => search_threads(&spec.root, skip, WalkWorkload::NameScan),
+        // 작은 항목뿐이면 단일 스레드
+        Some(entries) => {
+            let probing = Instant::now();
+            let large = entries.iter().find(|entry| {
+                probing.elapsed() >= PROBE_LIMIT
+                    || search_threads(&entry.path, skip, WalkWorkload::NameScan) > 1
+            });
+            large.map_or(1, |_| {
+                search_threads(&spec.root, skip, WalkWorkload::NameScan)
+            })
+        }
+    };
+
+    // 3. hidden·기본 제외는 목록 전 필터에서 판정
+    let rules = FilterRules {
+        include_hidden: spec.include_hidden,
+        default_excludes: spec.default_excludes,
+        respect_ignore: spec.respect_ignore,
+        records_passed: !finds_ignored,
+        finds_ignored,
+    };
+    let filter = WalkFilter::new(&spec.root, rules, opened, Arc::clone(log));
+    let mut builder = ignore_walk_builder(&spec.root, true, spec.respect_ignore && !finds_ignored);
     builder
         .overrides(overrides)
         .follow_links(spec.follow_links)
         .max_depth(spec.max_depth)
-        .threads(threads);
-
-    // 2. 워커별 필터·상위 집합
+        .threads(threads)
+        .filter_entry(move |entry| filter.admits(entry));
+    Ok(builder)
+}
+// .gitignore 가 가린 항목 유무 (시간 안에 모르면 None)
+fn has_ignored(spec: &FindSpec, timeout_ms: u64) -> Result<Option<bool>, String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let log = Arc::new(PassLog::default());
+    let timed_out = AtomicBool::new(false);
+    let cancel_flag = current_cancel_flag();
+    build_walker(spec, None, true, &log)?
+        .build_parallel()
+        .run(|| {
+            Box::new(|_| {
+                if log.has_entries() {
+                    return WalkState::Quit;
+                }
+                let cancelled = cancel_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                if cancelled || Instant::now() >= deadline {
+                    timed_out.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+                WalkState::Continue
+            })
+        });
+    let found = log.has_entries();
+    Ok((found || !timed_out.into_inner()).then_some(found))
+}
+fn run_find_walk(spec: &FindSpec, opened: Option<&[PassedEntry]>) -> Result<FindOutcome, String> {
+    // 1. 순회 규칙과 기한
+    let log = Arc::new(PassLog::default());
+    let builder = build_walker(spec, opened, false, &log)?;
     // 표현 불가 기한은 무기한
     let deadline = Instant::now().checked_add(Duration::from_millis(spec.timeout_ms));
+
+    // 2. 워커별 필터·상위 집합
     let shared = Mutex::new(Vec::new());
     let timed_out = AtomicBool::new(false);
     let partial = AtomicBool::new(false);
@@ -661,6 +1243,18 @@ fn run_find_walk(spec: &FindSpec) -> Result<FindOutcome, String> {
         || spec.details
         || spec.empty_only
         || spec.sort != SortKey::Path;
+    let needs_rel = spec.full_path
+        || spec
+            .pattern_glob
+            .iter()
+            .flat_map(|reading| &reading.rungs)
+            .chain(&spec.name_globs)
+            .any(|rung| rung.on_path);
+    let best_tier = if spec.name_regex.is_none() && spec.pattern_glob.is_some() {
+        GLOB_LEVELS
+    } else {
+        0
+    };
     let build_rel = |path: &Path| -> String {
         let rel = path
             .strip_prefix(&spec.root)
@@ -708,25 +1302,17 @@ fn run_find_walk(spec: &FindSpec) -> Result<FindOutcome, String> {
                 return WalkState::Continue;
             }
 
-            // 2-2. 기본 제외·정렬 가지치기
+            // 2-2. 정렬 가지치기
             let file_type = entry.file_type();
             let is_dir = file_type.is_some_and(|kind| kind.is_dir());
             let is_file = file_type.is_some_and(|kind| kind.is_file());
-            if is_dir && spec.default_excludes {
-                let name = entry.file_name();
-                if name == "node_modules"
-                    || name == "target"
-                    || (spec.include_hidden && name == ".git")
-                {
-                    return WalkState::Skip;
-                }
-            }
             let mut rel = None;
             if is_dir
                 && spec.sort == SortKey::Path
                 && let Some(floor) = &sink.set.floor
             {
                 let probe = FoundEntry {
+                    tier: best_tier,
                     rank: 0,
                     rel: build_rel(entry.path()),
                     tail: String::new(),
@@ -741,27 +1327,14 @@ fn run_find_walk(spec: &FindSpec) -> Result<FindOutcome, String> {
             }
 
             // 2-3. 이름 regex·glob
-            if spec.full_path && rel.is_none() {
+            if needs_rel && rel.is_none() {
                 rel = Some(build_rel(entry.path()));
             }
-            let target_text = match &rel {
-                Some(text) if spec.full_path => text.as_bytes(),
-                _ => entry.file_name().as_encoded_bytes(),
-            };
-            if let Some(regex) = &spec.name_regex
-                && !regex.is_match(target_text)
-            {
+            let name = Path::new(entry.file_name());
+            let path = rel.as_deref().map_or(name, Path::new);
+            let Some(tier) = name_tier(spec, name, path) else {
                 return WalkState::Continue;
-            }
-            if let Some(globs) = &spec.name_globs {
-                let target = match &rel {
-                    Some(text) if spec.full_path => Path::new(text.as_str()),
-                    _ => Path::new(entry.file_name()),
-                };
-                if !globs.is_match(target) {
-                    return WalkState::Continue;
-                }
-            }
+            };
 
             // 2-4. 확장자·종류·empty
             if !spec.extensions.is_empty() {
@@ -835,10 +1408,10 @@ fn run_find_walk(spec: &FindSpec) -> Result<FindOutcome, String> {
             }
 
             // 2-6. 줄 수·정렬 순위·표시 꼬리
-            let line_count = if spec.lines && is_file {
+            let counted = if spec.lines && is_file {
                 text_line_count(entry.path())
             } else {
-                None
+                Ok(None)
             };
             let rank = match spec.sort {
                 SortKey::Path => 0,
@@ -851,8 +1424,11 @@ fn run_find_walk(spec: &FindSpec) -> Result<FindOutcome, String> {
                 }
                 // 큰 파일 우선 (디렉터리·크기 없음은 맨 뒤)
                 SortKey::Size => size.map_or(1, |bytes| -i128::from(bytes)),
-                // 줄 많은 파일 우선 (디렉터리·바이너리는 맨 뒤)
-                SortKey::Lines => line_count.map_or(1, |count| -i128::from(count)),
+                // 줄 많은 파일 우선 (디렉터리·바이너리·읽기 실패는 맨 뒤)
+                SortKey::Lines => match &counted {
+                    Ok(Some(count)) => -i128::from(*count),
+                    _ => 1,
+                },
             };
             let slash = if is_dir { "/" } else { "" };
             let mut tail = if spec.details {
@@ -865,12 +1441,17 @@ fn run_find_walk(spec: &FindSpec) -> Result<FindOutcome, String> {
                 slash.to_string()
             };
             if spec.lines && is_file {
-                match line_count {
-                    Some(count) => tail.push_str(&format!("\t{count} lines")),
-                    None => tail.push_str("\tbinary"),
+                match counted {
+                    Ok(Some(count)) => tail.push_str(&format!("\t{count} lines")),
+                    Ok(None) => tail.push_str("\tbinary"),
+                    Err(reason) => {
+                        partial.store(true, Ordering::Relaxed);
+                        tail.push_str(&format!("\tunreadable: {reason}"));
+                    }
                 }
             }
             let found = FoundEntry {
+                tier,
                 rank,
                 rel: rel.unwrap_or_else(|| build_rel(entry.path())),
                 tail,
@@ -883,12 +1464,59 @@ fn run_find_walk(spec: &FindSpec) -> Result<FindOutcome, String> {
     // 3. 워커 집합 병합
     let sets = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
     let merged = merge_top_sets(sets, spec.max_results, spec.byte_budget);
+    let floor_tier = merged.floor.as_ref().map(|floor| floor.tier);
+    let mut entries = merged.heap.into_sorted_vec();
+
+    // 4. 가장 앞선 해석만 유지
+    let tier = entries
+        .first()
+        .map(|found| found.tier)
+        .or(floor_tier)
+        .unwrap_or(best_tier);
+    let mut pattern_extra = false;
+    let mut glob_extra = false;
+    for other in entries.iter().map(|found| found.tier).chain(floor_tier) {
+        pattern_extra |= other / GLOB_LEVELS > tier / GLOB_LEVELS;
+        glob_extra |= other / GLOB_LEVELS == tier / GLOB_LEVELS && other > tier;
+    }
+    entries.retain(|found| found.tier == tier);
     Ok(FindOutcome {
-        limit_reached: merged.clipped,
-        entries: merged.heap.into_sorted_vec(),
+        tier,
+        pattern_extra,
+        glob_extra,
+        limit_reached: merged.clipped && floor_tier.is_none_or(|floor| floor <= tier),
+        entries,
         timed_out: timed_out.into_inner(),
         partial: partial.into_inner(),
+        passed: log.take_entries(),
+        passed_over: log.has_overflowed(),
+        saw_repo: log.has_repo(),
     })
+}
+// 이름이 맞는 가장 앞선 해석 단계
+fn name_tier(spec: &FindSpec, name: &Path, path: &Path) -> Option<u8> {
+    let find_level = |rungs: &[GlobRung]| {
+        rungs
+            .iter()
+            .find(|rung| rung.globs.is_match(if rung.on_path { path } else { name }))
+            .map(|rung| rung.level)
+    };
+    let regex_target = if spec.full_path { path } else { name };
+    let regex_hit = spec
+        .name_regex
+        .as_ref()
+        .map(|regex| regex.is_match(regex_target.as_os_str().as_encoded_bytes()));
+    let pattern_level = match (regex_hit, &spec.pattern_glob) {
+        (Some(true), _) | (None, None) => 0,
+        (Some(false), None) => return None,
+        (_, Some(reading)) => find_level(&reading.rungs)?,
+    };
+    let glob_level = if spec.name_globs.is_empty() {
+        0
+    } else {
+        find_level(&spec.name_globs)?
+    };
+    Some(pattern_level * GLOB_LEVELS + glob_level)
 }
 // 정렬 앞 페이지 유지 (최소 축출 키 기록)
 fn keep_top_entry(set: &mut TopSet, found: FoundEntry, max_results: usize, byte_budget: usize) {
@@ -2012,6 +2640,13 @@ mod tests {
         write_file(&root, "src/deep/b.md", b"# b\n");
         root
     }
+    // 항목 줄과 안내 줄 분리
+    fn split_find(root: &Path, extra: Value) -> (Vec<String>, String) {
+        let entries = listed(root, extra.clone());
+        let text = result_text(&run_find(root, extra));
+        let notes: Vec<&str> = text.lines().filter(|line| line.starts_with('[')).collect();
+        (entries, notes.join("\n"))
+    }
     #[test]
     fn regex_uses_smart_case_unless_forced() {
         let root = sample_tree("rfm-find-smart");
@@ -2032,6 +2667,194 @@ mod tests {
         assert!(result_text(&broken).contains("Invalid pattern regex"));
         fs::remove_dir_all(root).unwrap();
     }
+    fn note_of(root: &Path, extra: Value) -> String {
+        let result = run_find(root, extra);
+        assert!(!result.is_error, "{}", result_text(&result));
+        result_text(&result)
+            .lines()
+            .filter(|line| line.starts_with("[pattern "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    #[test]
+    fn invalid_regex_pattern_is_read_as_glob() {
+        let root = sample_tree("rfm-find-pattern-glob");
+        write_file(&root, "a1.txt", b"\n");
+        write_file(&root, "b2.txt", b"\n");
+        write_file(&root, "문서/보고서_1.md", b"\n");
+        write_file(&root, "src/Outer$Inner.class", b"\n");
+        for (pattern, expected) in [
+            ("*.md", vec!["src/deep/b.md", "문서/보고서_1.md"]),
+            ("**/*.rs", vec!["Main.rs", "src/deep/a.rs", "src/lib.rs"]),
+            ("{a,b}*.txt", vec!["a1.txt", "b2.txt"]),
+            ("*고서*", vec!["문서/보고서_1.md"]),
+            (
+                "*.md|*.toml",
+                vec!["notes.TOML", "src/deep/b.md", "문서/보고서_1.md"],
+            ),
+            // '/' 포함 glob 은 fullPath 없이 상대 경로
+            ("**/deep/**", vec!["src/deep/a.rs", "src/deep/b.md"]),
+            ("**/deep/*.rs|lib*", vec!["src/deep/a.rs", "src/lib.rs"]),
+            ("*$Inner.class", vec!["src/Outer$Inner.class"]),
+        ] {
+            let item = json!({ "pattern": pattern });
+            assert_eq!(listed(&root, item.clone()), expected, "{pattern}");
+            let note = note_of(&root, item);
+            assert!(note.contains("not a valid regex"), "{pattern}: {note}");
+            assert!(note.contains("read as a glob on the"), "{pattern}: {note}");
+        }
+        assert_eq!(
+            note_of(&root, json!({ "pattern": "*.zzz" })),
+            "[pattern is not a valid regex (repetition operator missing expression), so it was read as a glob on the entry name]"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn glob_shaped_regex_falls_back_only_without_regex_hits() {
+        let root = temp_dir("rfm-find-pattern-both");
+        write_file(&root, "logs/vfs_1.log", b"\n");
+        write_file(&root, "logs/vfs_2.log", b"\n");
+        write_file(&root, "logs/보고_1.md", b"\n");
+        write_file(&root, "stage/honor1/apply.py", b"\n");
+        for (pattern, expected) in [
+            ("vfs*.log", vec!["logs/vfs_1.log", "logs/vfs_2.log"]),
+            ("vfs_?.log", vec!["logs/vfs_1.log", "logs/vfs_2.log"]),
+            ("보고*.md", vec!["logs/보고_1.md"]),
+            ("stage/honor*/apply.py", vec!["stage/honor1/apply.py"]),
+        ] {
+            let item = json!({ "pattern": pattern });
+            assert_eq!(listed(&root, item.clone()), expected, "{pattern}");
+            let note = note_of(&root, item);
+            assert!(note.contains("matched nothing as a regex"), "{note}");
+        }
+        // 정렬 첫 페이지 유지
+        let capped = json!({ "pattern": "vfs*.log", "maxResults": 1 });
+        assert_eq!(listed(&root, capped), vec!["logs/vfs_1.log"]);
+
+        // regex 일치 우선과 다른 해석 안내
+        write_file(&root, "vfs.log", b"\n");
+        assert_eq!(
+            listed(&root, json!({ "pattern": "vfs*.log" })),
+            vec!["vfs.log"]
+        );
+        assert!(note_of(&root, json!({ "pattern": "vfs*.log" })).contains("was read as a regex"));
+        // glob 추가분 없는 상위 집합
+        assert_eq!(note_of(&root, json!({ "pattern": "vfs*" })), "");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn ordinary_regex_output_has_no_glob_note() {
+        let root = sample_tree("rfm-find-pattern-regex");
+        for (pattern, expected) in [
+            (".*\\.rs$", vec!["Main.rs", "src/deep/a.rs", "src/lib.rs"]),
+            ("^(main|lib)", vec!["Main.rs", "main.txt", "src/lib.rs"]),
+            ("ma.*t", vec!["main.txt"]),
+            ("tsx?|jsx?", vec![]),
+            ("zz*q", vec![]),
+        ] {
+            let body = if expected.is_empty() {
+                "(no matches)".to_string()
+            } else {
+                expected.join("\n")
+            };
+            assert_eq!(
+                result_text(&run_find(&root, json!({ "pattern": pattern }))),
+                format!("{}:\n{body}", root.display()),
+                "{pattern}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn pattern_wrong_in_both_readings_is_an_error() {
+        let root = sample_tree("rfm-find-pattern-wrong");
+        for (pattern, reason) in [
+            ("*[", "Read as a glob it is invalid too"),
+            ("*.rs$", "Read as a glob it matched nothing"),
+            ("*(main|lib)*", "Read as a glob it matched nothing"),
+        ] {
+            let broken = run_find(&root, json!({ "pattern": pattern }));
+            let text = result_text(&broken);
+            assert!(broken.is_error, "{pattern}: {text}");
+            assert!(text.contains("Invalid pattern regex"), "{text}");
+            assert!(text.contains(reason), "{pattern}: {text}");
+        }
+        // 룩어라운드·크기 초과는 glob 해석 없음
+        for pattern in ["(?!main).*", "a{1000}{1000}{1000}"] {
+            let broken = run_find(&root, json!({ "pattern": pattern }));
+            assert!(broken.is_error, "{pattern}");
+            assert!(!result_text(&broken).contains("glob"), "{pattern}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn pattern_glob_combines_with_other_filters() {
+        let root = sample_tree("rfm-find-pattern-combo");
+        write_file(&root, "src/main_dir/x.txt", b"\n");
+        for (extra, expected) in [
+            (
+                json!({ "pattern": "*a*", "glob": "*.rs" }),
+                vec!["Main.rs", "src/deep/a.rs"],
+            ),
+            (
+                json!({ "pattern": "*main*", "extension": "rs" }),
+                vec!["Main.rs"],
+            ),
+            (
+                json!({ "pattern": "*main*", "type": "directory" }),
+                vec!["src/main_dir/"],
+            ),
+            (json!({ "pattern": "*Main*" }), vec!["Main.rs"]),
+            (
+                json!({ "pattern": "*Main*", "ignoreCase": true, "type": "file" }),
+                vec!["Main.rs", "main.txt"],
+            ),
+            (
+                json!({ "pattern": "*main*", "ignoreCase": false, "type": "file" }),
+                vec!["main.txt"],
+            ),
+            // fullPath 와 무관한 '/' 기준
+            (
+                json!({ "pattern": "*.md", "fullPath": true }),
+                vec!["src/deep/b.md"],
+            ),
+            (
+                json!({ "pattern": "**/deep/*.md", "fullPath": true }),
+                vec!["src/deep/b.md"],
+            ),
+            (
+                json!({ "pattern": "l*.rs", "glob": "src/*", "fullPath": true }),
+                vec!["src/lib.rs"],
+            ),
+        ] {
+            assert_eq!(listed(&root, extra.clone()), expected, "{extra}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn dot_glob_pattern_reaches_hidden_entries() {
+        let root = sample_tree("rfm-find-pattern-hidden");
+        write_file(&root, ".env.local", b"\n");
+        for pattern in [".env*", "**/.env*"] {
+            assert_eq!(
+                listed(&root, json!({ "pattern": pattern })),
+                vec![".env.local"],
+                "{pattern}"
+            );
+            assert!(
+                listed(&root, json!({ "pattern": pattern, "includeHidden": false })).is_empty(),
+                "{pattern}"
+            );
+        }
+        // regex 일치 시 hidden 미탐색 안내
+        write_file(&root, "my-env.ts", b"\n");
+        assert_eq!(
+            listed(&root, json!({ "pattern": ".env*" })),
+            vec!["my-env.ts"]
+        );
+        assert!(note_of(&root, json!({ "pattern": ".env*" })).contains("was read as a regex"));
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn glob_matches_names_with_alternatives() {
         let root = sample_tree("rfm-find-glob");
@@ -2045,6 +2868,447 @@ mod tests {
         );
         // 대문자 glob 은 대소문자 구분
         assert!(listed(&root, json!({ "glob": "*.Toml" })).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn slash_glob_matches_path_with_or_without_full_path() {
+        let root = sample_tree("rfm-find-glob-slash");
+        for (glob, expected) in [
+            ("src/*.rs", vec!["src/lib.rs"]),
+            ("src/**/*.rs", vec!["src/deep/a.rs", "src/lib.rs"]),
+            ("**/deep/*.rs", vec!["src/deep/a.rs"]),
+            ("**/deep/**", vec!["src/deep/a.rs", "src/deep/b.md"]),
+            ("**/*.md", vec!["src/deep/b.md"]),
+            ("./src/*.rs", vec!["src/lib.rs"]),
+            ("./*.rs", vec!["Main.rs"]),
+            ("src//deep/../*.rs", vec!["src/lib.rs"]),
+            ("src/deep/", vec!["src/deep/"]),
+            ("{src,lib}/*.rs", vec!["src/lib.rs"]),
+        ] {
+            for full_path in [false, true] {
+                let item = json!({ "glob": glob, "fullPath": full_path });
+                let (entries, notes) = split_find(&root, item);
+                assert_eq!(entries, expected, "{glob} {full_path}");
+                assert_eq!(notes, "", "{glob} {full_path}");
+            }
+        }
+        if cfg!(windows) {
+            for glob in ["src\\*.rs", ".\\src\\*.rs", "/src/*.rs", "src\\\\*.rs"] {
+                assert_eq!(
+                    listed(&root, json!({ "glob": glob })),
+                    vec!["src/lib.rs"],
+                    "{glob}"
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn slash_glob_falls_back_to_any_depth_with_a_note() {
+        let root = temp_dir("rfm-find-glob-depth");
+        write_file(&root, "mods/one/build/a.asi", b"\n");
+        write_file(&root, "mods/two/build/b.asi", b"\n");
+        write_file(&root, "mods/nexus.md", b"\n");
+        let note =
+            "[glob matched nothing from the search root, so it was matched at any depth like **/]";
+        for (extra, expected) in [
+            (
+                json!({ "glob": "build/*.asi" }),
+                vec!["mods/one/build/a.asi", "mods/two/build/b.asi"],
+            ),
+            (
+                json!({ "glob": "nexus.md", "fullPath": true }),
+                vec!["mods/nexus.md"],
+            ),
+        ] {
+            let (entries, notes) = split_find(&root, extra.clone());
+            assert_eq!(entries, expected, "{extra}");
+            assert_eq!(notes, note, "{extra}");
+        }
+        assert_eq!(
+            listed(&root, json!({ "pattern": "build/*.asi" })),
+            vec!["mods/one/build/a.asi", "mods/two/build/b.asi"]
+        );
+        // 루트를 명시한 표기는 확장 없음
+        assert!(listed(&root, json!({ "glob": "./build/*.asi" })).is_empty());
+
+        // 루트 일치 우선, 낮은 단계의 축출은 한도 표시 제외
+        write_file(&root, "build/c.asi", b"\n");
+        for extra in [
+            json!({ "glob": "build/*.asi" }),
+            json!({ "glob": "build/*.asi", "maxResults": 1 }),
+            json!({ "glob": "build/*.asi", "sortBy": "size", "maxResults": 1 }),
+        ] {
+            assert_eq!(
+                split_find(&root, extra.clone()),
+                (vec!["build/c.asi".to_string()], String::new()),
+                "{extra}"
+            );
+        }
+        let none = run_find(&root, json!({ "glob": "build/*.asi", "maxResults": 0 }));
+        assert_eq!(none.structured.unwrap()["limitReached"], json!(true));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn slash_glob_combines_with_other_filters() {
+        let root = sample_tree("rfm-find-glob-combo");
+        write_file(&root, "src/deep/inner/a.txt", b"\n");
+        for (extra, expected) in [
+            (
+                json!({ "glob": "src/**", "pattern": "^a" }),
+                vec!["src/deep/a.rs", "src/deep/inner/a.txt"],
+            ),
+            (
+                json!({ "glob": "src/**", "pattern": "a*" , "extension": "txt" }),
+                vec!["src/deep/inner/a.txt"],
+            ),
+            (
+                json!({ "glob": "deep/*", "pattern": "*.md" }),
+                vec!["src/deep/b.md"],
+            ),
+            (
+                json!({ "glob": "src/**", "extension": "rs", "minDepth": 3 }),
+                vec!["src/deep/a.rs"],
+            ),
+            (
+                json!({ "glob": "src/*", "type": "directory" }),
+                vec!["src/deep/"],
+            ),
+            (
+                json!({ "glob": "src/*", "type": "file", "pattern": "^src/", "fullPath": true }),
+                vec!["src/lib.rs"],
+            ),
+        ] {
+            assert_eq!(listed(&root, extra.clone()), expected, "{extra}");
+        }
+
+        // 이름 대안의 기존 결과 유지와 안내
+        let (entries, notes) = split_find(&root, json!({ "glob": "*.txt|src/*.rs" }));
+        assert_eq!(entries, vec!["main.txt", "src/deep/inner/a.txt"]);
+        assert!(
+            notes.contains("only the name alternatives of glob"),
+            "{notes}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn absolute_glob_is_read_below_the_root_or_rejected() {
+        let root = sample_tree("rfm-find-glob-absolute");
+        let base = root.display().to_string();
+        let mut spellings = vec![format!("{base}/src/*.rs")];
+        if cfg!(windows) {
+            let slashed = base.replace('\\', "/");
+            spellings.push(format!("{base}\\src\\*.rs"));
+            spellings.push(format!("{}/src/*.rs", slashed.to_lowercase()));
+            spellings.push(format!("/{}{}/src/*.rs", &slashed[..1], &slashed[2..]));
+        }
+        for glob in &spellings {
+            for full_path in [false, true] {
+                let item = json!({ "glob": glob, "fullPath": full_path });
+                assert_eq!(
+                    split_find(&root, item),
+                    (vec!["src/lib.rs".to_string()], String::new()),
+                    "{glob}"
+                );
+            }
+        }
+        let outside = format!("{base}-other/*.rs");
+        for glob in [outside.as_str(), base.as_str(), "../*.rs", "./"] {
+            let result = run_find(&root, json!({ "glob": glob }));
+            let text = result_text(&result);
+            assert!(result.is_error, "{glob}: {text}");
+            assert!(
+                text.contains("names nothing below the search root"),
+                "{text}"
+            );
+        }
+        let mixed = format!("*.md|{outside}");
+        let (entries, notes) = split_find(&root, json!({ "glob": mixed }));
+        assert_eq!(entries, vec!["src/deep/b.md"]);
+        assert!(notes.contains("points outside the search root"), "{notes}");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn named_dot_entries_are_listed_or_reported() {
+        let root = sample_tree("rfm-find-dot-named");
+        write_file(&root, "app/.env", b"\n");
+        write_file(&root, ".github/ci.yml", b"\n");
+        let hidden_note = "[no visible entry matched, so these are hidden entries]";
+        for (extra, expected) in [
+            (json!({ "pattern": ".env" }), "app/.env"),
+            (json!({ "pattern": "\\.env" }), "app/.env"),
+            (json!({ "pattern": "(?i)\\.ENV" }), "app/.env"),
+            (json!({ "glob": "{.env,.envrc}" }), "app/.env"),
+        ] {
+            assert_eq!(
+                split_find(&root, extra.clone()),
+                (vec![expected.to_string()], hidden_note.to_string()),
+                "{extra}"
+            );
+        }
+        for glob in [".github/*.yml", "**/.github/*.yml"] {
+            assert_eq!(
+                split_find(&root, json!({ "glob": glob })),
+                (vec![".github/ci.yml".to_string()], String::new()),
+                "{glob}"
+            );
+        }
+
+        // 명시적 false 는 안내만
+        let (entries, notes) = split_find(
+            &root,
+            json!({ "glob": ".github/*.yml", "includeHidden": false }),
+        );
+        assert!(entries.is_empty());
+        assert!(
+            notes.contains("includeHidden: true") && notes.contains("finds .github/ci.yml"),
+            "{notes}"
+        );
+
+        // 결과가 있으면 안내 없음
+        write_file(&root, "my.env", b"\n");
+        assert_eq!(
+            split_find(&root, json!({ "pattern": "\\.env" })),
+            (vec!["my.env".to_string()], String::new())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn empty_result_names_the_switch_that_finds_a_skipped_match() {
+        let root = sample_tree("rfm-find-recheck");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        write_file(&root, ".gitignore", b"out/\n");
+        write_file(&root, "out/app.log", b"\n");
+        write_file(&root, "target/release/tool.exe", b"\n");
+        write_file(&root, ".config/link.ts", b"\n");
+        for (extra, switch, found) in [
+            (
+                json!({ "glob": "link.ts" }),
+                "includeHidden: true",
+                ".config/link.ts",
+            ),
+            (
+                json!({ "pattern": "^link\\.ts$" }),
+                "includeHidden: true",
+                ".config/link.ts",
+            ),
+            (
+                json!({ "glob": "*.Toml" }),
+                "ignoreCase: true",
+                "notes.TOML",
+            ),
+            (
+                json!({ "glob": "out/*.log" }),
+                "respectGitignore: false",
+                "out/app.log",
+            ),
+            (
+                json!({ "glob": "target/release/*.exe" }),
+                "noDefaultExcludes: true",
+                "target/release/tool.exe",
+            ),
+            (
+                json!({ "glob": ".git" }),
+                "noDefaultExcludes: true",
+                ".git/",
+            ),
+        ] {
+            let (entries, notes) = split_find(&root, extra.clone());
+            assert!(entries.is_empty(), "{extra}");
+            assert!(notes.contains(switch), "{extra}: {notes}");
+            assert!(
+                notes.ends_with(&format!("finds {found}]")),
+                "{extra}: {notes}"
+            );
+        }
+        for extra in [
+            json!({ "glob": "src/*.zzz" }),
+            json!({ "glob": "*.Toml", "ignoreCase": false }),
+            json!({ "glob": "link.ts", "type": "directory" }),
+            json!({ "extension": "zzz" }),
+        ] {
+            assert_eq!(
+                result_text(&run_find(&root, extra.clone())),
+                format!("{}:\n(no matches)", root.display()),
+                "{extra}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn every_skip_reason_names_only_the_switches_it_needs() {
+        let root = sample_tree("rfm-find-reasons");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        write_file(&root, ".gitignore", b"cache/\n*.log\n");
+        write_file(&root, "app/node_modules/x/i.js", b"\n");
+        write_file(&root, "app/z.log", b"\n");
+        write_file(&root, "app/cache/.deep/k.bin", b"\n");
+        write_file(&root, "app/.env.local", b"\n");
+        let (excluded, ignored) = ("noDefaultExcludes: true", "respectGitignore: false");
+        for (extra, switches, found) in [
+            (
+                json!({ "glob": "i.js" }),
+                excluded,
+                "app/node_modules/x/i.js",
+            ),
+            (
+                json!({ "extension": "js" }),
+                excluded,
+                "app/node_modules/x/i.js",
+            ),
+            (json!({ "pattern": "^z\\.log$" }), ignored, "app/z.log"),
+            (
+                json!({ "glob": "*.local" }),
+                "includeHidden: true",
+                "app/.env.local",
+            ),
+            (
+                json!({ "glob": "k.bin" }),
+                "includeHidden: true, respectGitignore: false",
+                "app/cache/.deep/k.bin",
+            ),
+            (
+                json!({ "glob": "I.js" }),
+                "ignoreCase: true, noDefaultExcludes: true",
+                "app/node_modules/x/i.js",
+            ),
+        ] {
+            assert_eq!(
+                split_find(&root, extra.clone()),
+                (
+                    Vec::new(),
+                    format!("[nothing matched as asked, but {switches} finds {found}]")
+                ),
+                "{extra}"
+            );
+        }
+
+        // 저장소 밖에서는 .gitignore 를 묻지 않음
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        let (_, notes) = split_find(&root, json!({ "glob": "i.js" }));
+        assert!(
+            notes.contains(excluded) && !notes.contains(ignored),
+            "{notes}"
+        );
+        assert_eq!(listed(&root, json!({ "glob": "z.log" })), ["app/z.log"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn walk_records_only_what_it_passed_over() {
+        let root = sample_tree("rfm-find-passed");
+        fs::create_dir_all(root.join("logs/deep")).unwrap();
+        let passed = |extra: Value| -> Vec<String> {
+            let mut item = json!({ "path": root.display().to_string() });
+            for (key, value) in extra.as_object().unwrap() {
+                item[key] = value.clone();
+            }
+            let spec = read_find_spec(&item).unwrap();
+            let outcome = run_find_walk(&spec, None).unwrap();
+            assert!(outcome.entries.is_empty() && !outcome.passed_over, "{item}");
+            sorted(
+                outcome
+                    .passed
+                    .iter()
+                    .map(|entry| {
+                        let rel = entry.path.strip_prefix(&root).unwrap();
+                        rel.to_string_lossy().replace('\\', "/")
+                    })
+                    .collect(),
+            )
+        };
+        // 1. 숨은 항목이 없는 폴더는 재확인 없음 (글자 크기로 갈리는 이름만 예외)
+        assert_eq!(passed(json!({ "glob": "*.zzz" })), Vec::<String>::new());
+        for (extra, differs) in [
+            (json!({ "glob": "*.zzz" }), false),
+            (json!({ "extension": "zzz" }), false),
+            (json!({ "pattern": "zzz$" }), false),
+            (json!({ "pattern": "^\\d{9}$" }), false),
+            (json!({ "pattern": "" }), false),
+            (json!({ "glob": "*.Zzz" }), true),
+            (json!({ "pattern": "Zzz$" }), true),
+            (json!({ "pattern": "^\\p{Lu}{9}$" }), true),
+            (json!({ "pattern": "Zzz$", "ignoreCase": false }), false),
+        ] {
+            let mut item = extra.clone();
+            item["path"] = json!(root.display().to_string());
+            assert_eq!(
+                read_find_spec(&item).unwrap().smart_case,
+                differs,
+                "{extra}"
+            );
+        }
+
+        // 2. 종류별 기록 (하위는 세지 않음)
+        write_file(&root, ".config/a/b.txt", b"\n");
+        write_file(&root, "logs/.keep", b"\n");
+        write_file(&root, "node_modules/x/index.js", b"\n");
+        let all = [".config", "logs/.keep", "node_modules"];
+        for extra in [json!({ "glob": "*.zzz" }), json!({ "extension": "zzz" })] {
+            assert_eq!(passed(extra.clone()), all, "{extra}");
+        }
+        assert_eq!(
+            passed(json!({ "glob": "*.zzz", "includeHidden": true })),
+            ["node_modules"]
+        );
+        assert_eq!(
+            passed(json!({ "glob": "*.zzz", "noDefaultExcludes": true })),
+            [".config", "logs/.keep"]
+        );
+
+        // 3. .gitignore 대상은 저장소 안에서만 존재
+        let ignored = || {
+            let item = json!({ "path": root.display().to_string(), "glob": "logs/*.zzz" });
+            has_ignored(&read_find_spec(&item).unwrap(), 10_000).unwrap()
+        };
+        fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(ignored(), Some(false));
+        write_file(&root, "logs/.gitignore", b"deep/\n");
+        assert_eq!(ignored(), Some(true));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn recheck_keeps_depth_links_and_ignore_rules() {
+        let root = sample_tree("rfm-find-reopen");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        write_file(&root, ".gitignore", b"out/\nnode_modules/\n!.shown\n");
+        write_file(&root, "app/.cache/a/b/deep.bin", b"\n");
+        write_file(&root, "app/.cache/out/lost.bin", b"\n");
+        write_file(&root, "app/node_modules/pkg/index.js", b"\n");
+        write_file(&root, "app/.shown/seen.bin", b"\n");
+        let quiet = format!("{}:\n(no matches)", root.display());
+        for (extra, found) in [
+            // 깊이는 루트 기준
+            (
+                json!({ "glob": "deep.bin", "maxDepth": 5 }),
+                Some("app/.cache/a/b/deep.bin"),
+            ),
+            (json!({ "glob": "deep.bin", "maxDepth": 4 }), None),
+            // 이름으로 지목하지 않은 .gitignore 대상
+            (
+                json!({ "glob": "lost.bin" }),
+                Some("app/.cache/out/lost.bin"),
+            ),
+            // 기본 제외이면서 .gitignore 대상
+            (
+                json!({ "glob": "**/node_modules/pkg/*.js" }),
+                Some("app/node_modules/pkg/index.js"),
+            ),
+            (
+                json!({ "glob": "app/.cache/out/*.bin" }),
+                Some("app/.cache/out/lost.bin"),
+            ),
+        ] {
+            let text = result_text(&run_find(&root, extra.clone()));
+            match found {
+                Some(found) => assert!(text.contains(&format!("finds {found}]")), "{text}"),
+                None => assert_eq!(text, quiet, "{extra}"),
+            }
+        }
+        // .gitignore 예외로 드러난 숨은 폴더
+        assert_eq!(
+            listed(&root, json!({ "glob": "*.bin" })),
+            ["app/.shown/seen.bin"]
+        );
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -2373,6 +3637,7 @@ mod tests {
     }
     fn entry_of(rel: &str) -> FoundEntry {
         FoundEntry {
+            tier: 0,
             rank: 0,
             rel: rel.to_string(),
             tail: String::new(),
@@ -2442,7 +3707,7 @@ mod tests {
         for sort in ["path", "size"] {
             let item = json!({ "path": root.display().to_string(), "sortBy": sort });
             let mut spec = read_find_spec(&item).unwrap();
-            let full = run_find_walk(&spec).unwrap();
+            let full = run_find_walk(&spec, None).unwrap();
             assert!(!full.limit_reached);
             let cost = |found: &FoundEntry| found.rel.len() + found.tail.len() + 1;
             for budget in [300, 1_000, 4_000] {
@@ -2458,7 +3723,7 @@ mod tests {
                     .map(|found| found.rel.as_str())
                     .collect();
                 for _ in 0..5 {
-                    let page = run_find_walk(&spec).unwrap();
+                    let page = run_find_walk(&spec, None).unwrap();
                     assert!(page.limit_reached, "{sort} {budget}");
                     let got: Vec<&str> = page
                         .entries
@@ -2535,6 +3800,31 @@ mod tests {
             assert_eq!(result.structured.unwrap()["timedOut"], json!(true));
             assert!(text.contains("[walk stopped at the time budget"), "{text}");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+    // 다른 프로그램이 잠근 파일 (로그, 데이터베이스)
+    #[cfg(windows)]
+    #[test]
+    fn lines_name_the_reason_a_file_was_not_counted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_dir("rfm-find-locked");
+        write_file(&root, "a.txt", b"1\n2\n");
+        write_file(&root, "b.bin", b"\0\0");
+        write_file(&root, "locked.txt", b"1\n");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(root.join("locked.txt"))
+            .unwrap();
+        let result = run_find(&root, json!({ "sortBy": "lines" }));
+        let text = result_text(&result);
+        let rows: Vec<&str> = text.lines().rev().take(3).collect();
+        assert!(rows[0].starts_with("locked.txt\tunreadable: "), "{text}");
+        assert!(rows[0].ends_with("(os error 32)"), "{text}");
+        assert_eq!(rows[1..], ["b.bin\tbinary", "a.txt\t2 lines"], "{text}");
+        assert!(text.contains("could not be read"), "{text}");
+        assert_eq!(result.structured.unwrap()["partial"], json!(true));
+        drop(held);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

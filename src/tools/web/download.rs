@@ -2,24 +2,34 @@
 //! tools::web::download
 //!
 //! download-to-file handler: sandboxed URL -> file streaming through a same-directory temp file.
+//! Only a complete 2xx body is published; every other outcome leaves the destination untouched.
 //!
 
 use super::{fetch_options, opt_bool, opt_str, opt_u64};
 use crate::core::batch::{DOWNLOAD_PLAN, create_batch_response, run_batch, run_batch_parallel};
+use crate::core::cancel::current_cancel_flag;
 use crate::core::config::{canonical_key, target_path};
 use crate::core::response::RawResult;
-use crate::core::web::{FetchOptions, MAX_ALLOWED_BYTES, http_fetch_to_writer};
+use crate::core::web::{
+    FetchMeta, FetchOptions, MAX_ALLOWED_BYTES, http_fetch_to_writer, sanitize_detail,
+};
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::fs;
-use std::io::{self, Write};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 // No default cap below the hard ceiling: an omitted maxBytes downloads up to MAX_ALLOWED_BYTES.
 const DOWNLOAD_DEFAULT_MAX_BYTES: u64 = MAX_ALLOWED_BYTES;
 // 목적지 확인·게시 직렬화
 static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+// 디렉터리별 마지막 고아 임시 파일 정리 시각
+static SWEPT_DIRS: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+// 고아 판정 나이 겸 디렉터리별 정리 간격
+const ORPHAN_AGE: Duration = Duration::from_secs(600);
 
 // 1. download-to-file (sandboxed URL -> file) ---------------------------------
 pub fn handle_download_to_file(args: &Value) -> RawResult {
@@ -54,16 +64,11 @@ fn download_one(item: &Value, base_opts: &FetchOptions, allow_private: bool) -> 
     };
     let target = match target_path(path) {
         Ok(target) => target,
-        Err(error) => return RawResult::error(error),
+        Err(error) => {
+            return RawResult::error(format!("{error}; nothing was written to {path}"));
+        }
     };
     let overwrite = opt_bool(item, "overwrite", false);
-    if target.exists() && !overwrite {
-        return RawResult::error(format!(
-            "File already exists (set overwrite:true): {}",
-            target.display()
-        ));
-    }
-
     let mut opts = base_opts.clone();
     if let Some(value) = opt_u64(item, "maxBytes") {
         opts.max_bytes = value;
@@ -71,106 +76,163 @@ fn download_one(item: &Value, base_opts: &FetchOptions, allow_private: bool) -> 
     if let Some(value) = opt_u64(item, "timeoutMs") {
         opts.timeout_ms = value;
     }
-    if let Some(parent) = target.parent()
-        && let Err(error) = fs::create_dir_all(parent)
-    {
-        return RawResult::error(format!("Failed to create parent directory: {error}"));
+    match fetch_to_target(url, &target, overwrite, &opts, allow_private) {
+        Ok(meta) => RawResult::structured(
+            format!(
+                "Downloaded {} bytes from {} to {}",
+                meta.bytes,
+                meta.final_url,
+                target.display()
+            ),
+            json!({
+                "url": url,
+                "finalUrl": meta.final_url,
+                "path": target.display().to_string(),
+                "bytes": meta.bytes,
+                "status": meta.status,
+                "contentType": meta.content_type
+            }),
+        ),
+        Err(error) => RawResult::error(format!(
+            "{error}; nothing was written to {}",
+            target.display()
+        )),
+    }
+}
+// 본문 수신과 게시 (Err는 목적지 무변경)
+fn fetch_to_target(
+    url: &str,
+    target: &Path,
+    overwrite: bool,
+    opts: &FetchOptions,
+    allow_private: bool,
+) -> Result<FetchMeta, String> {
+    const TAKEN: &str = "File already exists (set overwrite:true)";
+    if target.exists() && !overwrite {
+        return Err(TAKEN.to_string());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Failed to create parent directory: {error}"))?;
     }
     // 전체 본문을 메모리에 버퍼링하지 않고 임시 파일로 스트림 후 rename(go 동일: 부분
     // 다운로드가 목적지 경로에 남지 않고, 대용량도 RSS를 부풀리지 않는다).
-    let temp = match create_download_temp(&target) {
-        Ok(temp) => temp,
-        Err(error) => return RawResult::error(error),
-    };
-    let meta = {
-        let mut file = match fs::OpenOptions::new().write(true).open(&temp) {
-            Ok(file) => file,
-            Err(error) => {
-                let _ = fs::remove_file(&temp);
-                return RawResult::error(format!("Failed to open temp file: {error}"));
-            }
-        };
-        match http_fetch_to_writer(url, &opts, allow_private, &mut file) {
-            Ok(meta) => {
-                if let Err(error) = file.flush() {
-                    drop(file);
-                    let _ = fs::remove_file(&temp);
-                    return RawResult::error(format!(
-                        "Failed to write {}: {error}",
-                        target.display()
-                    ));
-                }
-                meta
-            }
-            Err(error) => {
-                drop(file);
-                let _ = fs::remove_file(&temp);
-                return RawResult::error(error);
-            }
-        }
-    };
+    let (temp, mut file) = create_download_temp(target)?;
+    let meta = http_fetch_to_writer(url, opts, allow_private, &mut file)?;
+    drop(file);
+    if let Some(reason) = refusal(&meta) {
+        return Err(reason);
+    }
 
     // 원본 선삭제 없는 교체 게시
     let published = {
         let _publish_guard = PUBLISH_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let cancelled = current_cancel_flag().is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if cancelled {
+            return Err("Download cancelled by the client".to_string());
+        }
         if !overwrite && target.exists() {
             Err(io::Error::from(io::ErrorKind::AlreadyExists))
         } else {
-            fs::rename(&temp, &target)
+            fs::rename(&temp.path, target)
         }
     };
-    if let Err(error) = published {
-        let _ = fs::remove_file(&temp);
-        let shown = target.display();
-        return RawResult::error(
-            if !overwrite && error.kind() == io::ErrorKind::AlreadyExists {
-                format!("File already exists (set overwrite:true): {shown}")
-            } else if overwrite && target.exists() {
-                format!("Failed to replace {shown}: {error}")
-            } else {
-                format!("Failed to write {shown}: {error}")
-            },
-        );
+    match published {
+        Ok(()) => Ok(meta),
+        Err(error) if !overwrite && error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(TAKEN.to_string())
+        }
+        Err(error) if overwrite && target.exists() => {
+            Err(format!("Failed to replace the file: {error}"))
+        }
+        Err(error) => Err(format!("Failed to write the file: {error}")),
     }
-
-    RawResult::structured(
-        format!(
-            "Downloaded {} bytes from {} to {}",
-            meta.bytes,
-            meta.final_url,
-            target.display()
-        ),
-        json!({
-            "url": url,
-            "finalUrl": meta.final_url,
-            "path": target.display().to_string(),
-            "bytes": meta.bytes,
-            "status": meta.status,
-            "contentType": meta.content_type
-        }),
-    )
 }
 
+// 파일로 게시하지 않을 응답의 사유
+fn refusal(meta: &FetchMeta) -> Option<String> {
+    let origin = format!(
+        "HTTP {} from {}",
+        meta.status,
+        sanitize_detail(&meta.final_url)
+    );
+    if let Some(label) = meta.challenge {
+        return Some(format!("{origin} is a bot challenge page ({label})"));
+    }
+    if !(200..300).contains(&meta.status) {
+        return Some(format!("{origin} is not a successful download"));
+    }
+    (meta.bytes == 0).then(|| format!("{origin} returned an empty body"))
+}
+
+// 2. Temp file ownership ------------------------------------------------------
+// 모든 종료 경로에서 지워지는 임시 파일 (게시 뒤에는 경로가 비어 무동작)
+struct DownloadTemp {
+    path: PathBuf,
+}
+impl Drop for DownloadTemp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 // 목적지와 같은 디렉터리에 충돌 없는 임시 파일을 만든다(create_new로 경합 방지).
-fn create_download_temp(target: &Path) -> Result<PathBuf, String> {
+// 파일 잠금은 다른 서버의 고아 정리에 살아 있는 다운로드임을 알린다.
+fn create_download_temp(target: &Path) -> Result<(DownloadTemp, File), String> {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    sweep_orphans(dir, Instant::now());
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or(0);
     for attempt in 0u32..16 {
-        let candidate = dir.join(format!(".download-{stamp}-{attempt}.tmp"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => return Ok(candidate),
+        let path = dir.join(format!(".download-{stamp}-{attempt}.tmp"));
+        match File::create_new(&path) {
+            Ok(file) => {
+                let _ = file.try_lock();
+                return Ok((DownloadTemp { path }, file));
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(format!("Failed to create temp file: {error}")),
         }
     }
     Err("Failed to create temp file: exhausted candidates".to_string())
+}
+// 강제 종료된 서버가 남긴 임시 파일 정리 (디렉터리별 간격마다 1회)
+fn sweep_orphans(dir: &Path, now: Instant) {
+    let mut swept = SWEPT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+    let last_sweep = swept.get(dir);
+    if last_sweep.is_some_and(|last| now.saturating_duration_since(*last) < ORPHAN_AGE) {
+        return;
+    }
+    swept.insert(dir.to_path_buf(), now);
+    drop(swept);
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".download-"))
+            .and_then(|name| name.strip_suffix(".tmp"))
+            .is_some_and(|stamp| stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+        if !ours {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        let stale = modified
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > ORPHAN_AGE);
+        let path = entry.path();
+        let abandoned = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .is_ok_and(|file| file.try_lock().is_ok());
+        if stale && abandoned {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -199,6 +261,52 @@ mod tests {
         })
     }
 
+    #[test]
+    fn every_failure_says_nothing_was_written() {
+        let dir = make_download_dir("nothing");
+        fs::write(dir.join("taken.txt"), "old").unwrap();
+        fs::create_dir_all(dir.join("folder/keep")).unwrap();
+        let refused = |name: &str, extra: Value, response: Option<&'static str>| {
+            let target = name
+                .split('/')
+                .fold(dir.clone(), |path, part| path.join(part));
+            let served = response.map(|text| serve_loopback_http(0, move |_| text.to_string()));
+            let url = served
+                .as_ref()
+                .map_or("http://127.0.0.1:9/", |(url, _)| url.as_str());
+            let mut item = json!({ "url": url, "path": target.display().to_string() });
+            item.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let answer = handle_download_to_file(&json!({ "items": [item], "timeoutMs": 3000 }));
+            if let Some((_, server)) = served {
+                server.join().unwrap();
+            }
+            assert!(answer.is_error, "{name}: {answer:?}");
+            let text = answer.content[0]["text"].as_str().unwrap();
+            let ending = format!("; nothing was written to {}", target.display());
+            assert!(text.trim_end().ends_with(&ending), "{name}: {text}");
+            assert_eq!(text.matches("nothing was written").count(), 1, "{text}");
+            text.to_string()
+        };
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnine byte";
+        let short = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\nshort";
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+        refused("big.bin", json!({ "maxBytes": 3 }), Some(ok));
+        refused("short.bin", json!({}), Some(short));
+        refused("gone.bin", json!({}), Some(missing));
+        refused("dead.bin", json!({}), None);
+        let taken = refused("taken.txt", json!({}), None);
+        assert!(taken.contains("File already exists"), "{taken}");
+        let below = refused("taken.txt/below.bin", json!({}), None);
+        assert!(below.contains("parent directory"), "{below}");
+        let folder = refused("folder", json!({ "overwrite": true }), Some(ok));
+        assert!(folder.contains("Failed to replace the file"), "{folder}");
+        // 임시 파일·부분 본문 잔여 없음
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(fs::read_to_string(dir.join("taken.txt")).unwrap(), "old");
+        fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn download_requires_url_and_path() {
         let result =
@@ -309,6 +417,38 @@ mod tests {
         assert!(text.contains("File already exists"), "{text}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "external");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn orphans_are_swept_again_after_the_interval() {
+        let dir = make_download_dir("orphans");
+        let leave_orphan = |stamp: u32| {
+            let path = dir.join(format!(".download-{stamp}-0.tmp"));
+            let file = File::create_new(&path).unwrap();
+            let long_ago = std::time::SystemTime::now() - ORPHAN_AGE * 2;
+            file.set_modified(long_ago).unwrap();
+            path
+        };
+        let start = Instant::now();
+        let first = leave_orphan(1);
+        sweep_orphans(&dir, start);
+        assert!(!first.exists());
+
+        // 간격 안의 다운로드는 훑지 않음
+        let second = leave_orphan(2);
+        sweep_orphans(&dir, start + ORPHAN_AGE / 2);
+        assert!(second.exists());
+
+        // 간격 뒤 정리, 새 파일과 잠긴 파일은 유지
+        let fresh = dir.join(".download-3-0.tmp");
+        fs::write(&fresh, "live").unwrap();
+        let locked = leave_orphan(4);
+        let live = File::open(&locked).unwrap();
+        live.try_lock().unwrap();
+        sweep_orphans(&dir, start + ORPHAN_AGE);
+        assert!(!second.exists());
+        assert!(fresh.exists() && locked.exists());
+        drop(live);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

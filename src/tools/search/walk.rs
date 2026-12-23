@@ -1,32 +1,44 @@
 //! walk.rs
 //! tools::search::walk
 //!
-//! Parallel ignore walk, per-file grep sink, line clipping, and the match / byte / time budgets.
+//! Path-ordered parallel walk, per-file grep sink, line clipping, and the match / byte / time budgets.
+//! A capped search keeps the exact first matches in path order, whatever the thread timing.
+//! Everything the walk leaves out is recorded, so a zero can say what it did not cover.
 //!
 
 use super::matcher::SearchMatcher;
 use crate::core::batch::available_parallelism;
 use crate::core::cancel::current_cancel_flag;
-use crate::core::encoding::decode_line;
+use crate::core::encoding::{decode_bytes, decode_line, has_utf16_bom};
 use grep_matcher::Matcher;
 use grep_searcher::{
-    BinaryDetection, Encoding, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch,
+    BinaryDetection, Encoding, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind,
+    SinkFinish, SinkMatch,
 };
-use ignore::WalkState;
-use ignore::overrides::OverrideBuilder;
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::overrides::{Override, OverrideBuilder};
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::ffi::OsStr;
+use std::fs::{DirEntry, File};
 use std::io::{self, Read};
+use std::iter::once;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use std::{cmp, mem, thread};
 
 // 1. Search spec and outcome --------------------------------------------------
+#[derive(Clone)]
 pub(super) struct SearchSpec {
     pub(super) root: PathBuf,
     pub(super) include_hidden: bool,
     pub(super) respect_ignore: bool,
     pub(super) file_globs: Vec<String>,
+    pub(super) exclude_globs: Vec<String>,
     pub(super) default_excludes: bool,
     pub(super) context: usize,
     pub(super) max_results: usize,
@@ -35,6 +47,10 @@ pub(super) struct SearchSpec {
     pub(super) timeout_ms: u64,
     pub(super) multiline: bool,
     pub(super) encoding: Option<Encoding>,
+    // EUC-KR 줄도 표시되는 글자로 검색
+    pub(super) korean: bool,
+    // 매우 긴 줄에서 격리 워커로 전환
+    pub(super) hands_over: bool,
 }
 pub(super) struct NativeOutcome {
     pub(super) lines: Vec<String>,
@@ -42,6 +58,33 @@ pub(super) struct NativeOutcome {
     pub(super) timed_out: bool,
     pub(super) partial: bool,
     pub(super) limit_reached: bool,
+    pub(super) handed_over: bool,
+    pub(super) searched_files: usize,
+    pub(super) saw_crlf: bool,
+    pub(super) skips: Vec<Skip>,
+    deadline: Option<Instant>,
+}
+// 건너뛴 항목을 여는 데 필요한 옵션
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Opens {
+    pub(super) default_excludes: bool,
+    pub(super) gitignore: bool,
+    pub(super) hidden: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SkipReason {
+    Filtered(Opens),
+    Link,
+    Binary,
+    CutAtNul,
+    TooLarge,
+    Unreadable,
+}
+pub(super) struct Skip {
+    place: Place,
+    reason: SkipReason,
+    path: PathBuf,
+    is_dir: bool,
 }
 // 규모 추정에서 하강하지 않을 디렉터리 규칙 (walk 필터와 같은 hidden·기본 제외 기준)
 #[derive(Clone, Copy)]
@@ -55,14 +98,8 @@ pub(super) enum WalkWorkload {
     ContentScan,
     NameScan,
 }
-// 파일 단위 그룹 (경로순 정렬)
-struct Collected {
-    groups: Vec<(PathBuf, Vec<String>)>,
-    bytes: usize,
-    match_lines: usize,
-}
 
-// 2. Parallel walk + per-file sink --------------------------------------------
+// 2. Thread policy and walk size probe ----------------------------------------
 // 프로브 상한: 이 개수나 PROBE_LIMIT 안에 트리가 끝나면 단일 스레드로 충분하다.
 // 실측(2026-10, Windows) 단일 스레드 스캔은 40MB/2000파일에서 58ms, 8스레드 18ms이고
 // 200파일/1.6MB 이하에서는 스레드 기동 비용 때문에 단일 스레드가 더 빠르다.
@@ -72,29 +109,18 @@ const WALK_PROBE_LIMIT_MS: u64 = 2;
 // 10~32파일은 단일 스레드가 최선. 이름 스캔(path-find)은 4스레드 이득이 없다(6.40 대 6.59ms).
 const WALK_MID_ENTRIES: usize = 48;
 const WALK_MID_THREADS: usize = 4;
-// filePattern은 rg --glob과 동일한 overrides 시맨틱으로 적용한다.
-fn walk_builder(spec: &SearchSpec) -> Result<ignore::WalkBuilder, String> {
-    let mut overrides = OverrideBuilder::new(&spec.root);
-    for glob in &spec.file_globs {
-        overrides
-            .add(glob)
-            .map_err(|error| format!("Invalid filePattern glob '{glob}': {error}"))?;
-    }
-    let overrides = overrides.build().map_err(|error| error.to_string())?;
-    let mut builder = ignore_walk_builder(&spec.root, spec.include_hidden, spec.respect_ignore);
-    builder.overrides(overrides);
-    if spec.default_excludes {
-        // 기본 제외 디렉터리 하강 차단
-        let skips_git = spec.include_hidden;
-        builder.filter_entry(move |entry| {
-            let name = entry.file_name();
-            let heavy = name == "node_modules" || name == "target" || (skips_git && name == ".git");
-            !(heavy && entry.file_type().is_some_and(|kind| kind.is_dir()))
-        });
-    }
-    Ok(builder)
-}
-// fs-search·path-find 공통 ignore 규칙
+// fs-search 단독 구간: 흔한 패턴의 상한 검색은 이 안에 끝나 프로브·스레드 기동이 없다.
+const SOLO_LIMIT_US: u64 = 1_000;
+const SOLO_FILE_BYTES: u64 = 1024 * 1024;
+// 줄 하나(multiline은 파일)의 메모리 상한과 격리 전환 길이
+pub(super) const LINE_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+const HAND_OVER_BYTES: usize = 256 * 1024;
+// 이진·무BOM UTF-16 판정 앞부분
+const SNIFF_BYTES: u64 = 8 * 1024;
+// 결과 0건일 때 건너뛴 항목 확인 예산
+const LOOK_LIMIT_MS: u64 = 50;
+const LOOK_MATCHES: usize = 50;
+// path-find 순회 규칙 (fs-search 목록 판정의 기준)
 pub(super) fn ignore_walk_builder(
     root: &Path,
     include_hidden: bool,
@@ -166,250 +192,922 @@ fn walk_entry_probe(root: &Path, skip: ProbeSkip) -> usize {
     }
     count
 }
-// 워커 공유 수집·예산 상태
-struct SearchTally {
-    collected: Mutex<Collected>,
-    // hits 는 파일당 예산 스냅샷을 lock-free 로 읽도록 Mutex 밖 atomic 으로 분리(파일마다 lock 제거).
-    hits: AtomicUsize,
-    emitted_bytes: AtomicUsize,
+
+// 3. Ignore rules and directory listing ---------------------------------------
+// - ignore 크레이트 순회와 같은 판정 순서 (overrides, .gitignore, hidden)
+struct RepoRules {
+    matcher: Gitignore,
+    // 루트 상위 규칙 (정규 경로 기준)
+    canonical: bool,
+    parent: Option<Arc<RepoRules>>,
+}
+struct DirNode {
+    // 루트부터의 형제 순번 (사전순이 경로순)
+    key: Vec<u32>,
+    // 저장소 밖이면 없음
+    rules: Option<Arc<RepoRules>>,
+    canonical_dir: Option<PathBuf>,
+    // 하위까지 풀린 제외 규칙
+    opens: Opens,
+}
+// 트리 안 경로순 위치
+#[derive(Clone)]
+struct Place {
+    dir: Arc<DirNode>,
+    rank: u32,
+}
+impl Ord for Place {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
+        let left = self.dir.key.iter().chain(once(&self.rank));
+        left.cmp(other.dir.key.iter().chain(once(&other.rank)))
+    }
+}
+impl PartialOrd for Place {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Place {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Place {}
+// 디렉터리 하나의 규칙 추가 (저장소 표식에서 상위 규칙 차단)
+fn extend_rules(
+    parent: Option<&Arc<RepoRules>>,
+    dir: &Path,
+    starts_repo: bool,
+    canonical: bool,
+    failed: &Cell<bool>,
+) -> Option<Arc<RepoRules>> {
+    let parent = parent.filter(|_| !starts_repo).cloned();
+    if parent.is_none() && !starts_repo {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(dir);
+    let failure = builder.add(dir.join(".gitignore"));
+    if canonical && failure.is_some_and(|error| !error.is_io()) {
+        failed.set(true);
+    }
+    let matcher = builder.build().unwrap_or_else(|_| Gitignore::empty());
+    if matcher.is_empty() && !starts_repo {
+        return parent;
+    }
+    Some(Arc::new(RepoRules {
+        matcher,
+        canonical,
+        parent,
+    }))
+}
+// 검색 루트 노드 (상위 디렉터리 규칙 포함)
+fn root_node(spec: &SearchSpec, failed: &Cell<bool>) -> DirNode {
+    let canonical_dir = spec
+        .respect_ignore
+        .then(|| std::fs::canonicalize(&spec.root).ok())
+        .flatten();
+    let mut rules = None;
+    if let Some(root) = &canonical_dir {
+        let mut above: Vec<&Path> = root.ancestors().skip(1).collect();
+        above.reverse();
+        for dir in above {
+            let starts_repo = dir.join(".git").exists() || dir.join(".jj").exists();
+            rules = extend_rules(rules.as_ref(), dir, starts_repo, true, failed);
+        }
+    }
+    DirNode {
+        key: Vec::new(),
+        canonical_dir: canonical_dir.filter(|_| rules.is_some()),
+        rules,
+        opens: Opens::default(),
+    }
+}
+// 디렉터리 읽기: 제외 규칙 적용 후 경로순 작업 목록
+fn list_directory(
+    dir: &Path,
+    mut node: DirNode,
+    spec: &SearchSpec,
+    overrides: &Override,
+) -> TaskYield {
+    let mut listed = TaskYield::default();
+    let Ok(listing) = std::fs::read_dir(dir) else {
+        listed.failed.set(true);
+        listed.skips.push(Skip {
+            place: Place {
+                dir: Arc::new(node),
+                rank: 0,
+            },
+            reason: SkipReason::Unreadable,
+            path: dir.to_path_buf(),
+            is_dir: true,
+        });
+        return listed;
+    };
+    let failed = &listed.failed;
+    let opens = node.opens;
+    let include_hidden = spec.include_hidden || opens.hidden;
+    let default_excludes = spec.default_excludes && !opens.default_excludes;
+
+    // 1. 목록·규칙 파일 확인
+    let mut entries = Vec::new();
+    let mut has_gitignore = false;
+    let mut has_repo_marker = false;
+    for entry in listing {
+        let Ok(entry) = entry else {
+            failed.set(true);
+            continue;
+        };
+        let name = entry.file_name();
+        has_gitignore |= name == ".gitignore";
+        has_repo_marker |= name == ".git" || name == ".jj";
+        entries.push((name, entry));
+    }
+    if spec.respect_ignore && !opens.gitignore && (has_gitignore || has_repo_marker) {
+        let starts_repo =
+            has_repo_marker && (dir.join(".git").exists() || dir.join(".jj").exists());
+        node.rules = extend_rules(node.rules.as_ref(), dir, starts_repo, false, failed);
+    }
+
+    // 2. 제외 판정
+    let mut skipped = Vec::new();
+    entries.retain(|(name, entry)| {
+        let Ok(kind) = entry.file_type() else {
+            failed.set(true);
+            return false;
+        };
+        let path = entry.path();
+        let is_link = kind.is_symlink();
+        // 끊긴 링크는 검색 대상 없음
+        let is_dir =
+            kind.is_dir() || (is_link && std::fs::metadata(&path).is_ok_and(|to| to.is_dir()));
+        if !is_dir && !kind.is_file() && !(is_link && path.exists()) {
+            return false;
+        }
+
+        // 2-1. 사용자 glob
+        let mut chosen = false;
+        if !overrides.is_empty() {
+            let verdict = overrides.matched(&path, is_dir);
+            if verdict.is_ignore() {
+                return false;
+            }
+            chosen = verdict.is_whitelist();
+        }
+
+        // 2-2. 기본 제외·.gitignore·hidden
+        let mut blocked = Opens {
+            default_excludes: default_excludes
+                && is_dir
+                && (name == "node_modules"
+                    || name == "target"
+                    || (include_hidden && name == ".git")),
+            ..Opens::default()
+        };
+        let mut rules = node.rules.as_ref().filter(|_| !chosen);
+        while let Some(rule) = rules {
+            let verdict = match &node.canonical_dir {
+                _ if rule.matcher.is_empty() => Match::None,
+                Some(base) if rule.canonical => rule.matcher.matched(base.join(name), is_dir),
+                _ => rule.matcher.matched(&path, is_dir),
+            };
+            if !verdict.is_none() {
+                blocked.gitignore = verdict.is_ignore();
+                chosen = !blocked.gitignore;
+                break;
+            }
+            rules = rule.parent.as_ref();
+        }
+        blocked.hidden = !chosen && !include_hidden && is_hidden(name, entry);
+
+        // 2-3. 건너뛴 항목 기록 (저장소 내부 폴더는 hidden 검색 때만)
+        if blocked == Opens::default() && !is_link {
+            return true;
+        }
+        let reason = match blocked {
+            _ if is_link && !blocked.gitignore && !blocked.hidden => SkipReason::Link,
+            _ => SkipReason::Filtered(blocked),
+        };
+        let repo_store = name == ".git" || name == ".jj";
+        let quiet_link = is_link && reason != SkipReason::Link;
+        if !quiet_link && (include_hidden || !repo_store) {
+            skipped.push((reason, path, is_dir));
+        }
+        false
+    });
+
+    // 3. 경로순 순번
+    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let node = Arc::new(node);
+    listed.skips = skipped
+        .into_iter()
+        .map(|(reason, path, is_dir)| Skip {
+            place: Place {
+                dir: Arc::clone(&node),
+                rank: 0,
+            },
+            reason,
+            path,
+            is_dir,
+        })
+        .collect();
+    listed.children = (0..)
+        .zip(entries)
+        .map(|(rank, (_, entry))| WalkTask {
+            place: Place {
+                dir: Arc::clone(&node),
+                rank,
+            },
+            is_dir: entry.file_type().is_ok_and(|kind| kind.is_dir()),
+            path: entry.path(),
+        })
+        .collect();
+    listed
+}
+fn is_hidden(name: &OsStr, entry: &DirEntry) -> bool {
+    if name.as_encoded_bytes().first() == Some(&b'.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_HIDDEN
+        entry
+            .metadata()
+            .is_ok_and(|meta| meta.file_attributes() & 0x2 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        false
+    }
+}
+
+// 4. Path-ordered walk queue --------------------------------------------------
+// - 경로순 최소 작업 우선, 예산이 찬 위치 뒤는 폐기 (분기 한정)
+struct WalkTask {
+    place: Place,
+    path: PathBuf,
+    is_dir: bool,
+}
+impl Ord for WalkTask {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
+        // BinaryHeap 최소 우선
+        other.place.cmp(&self.place)
+    }
+}
+impl PartialOrd for WalkTask {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for WalkTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for WalkTask {}
+struct HitRow {
+    number: u64,
+    is_match: bool,
+    text: String,
+}
+struct FileHit {
+    path: PathBuf,
+    rows: Vec<HitRow>,
+    match_lines: usize,
+    // 헤딩·줄바꿈 포함
+    bytes: usize,
+}
+// 작업 하나의 결과
+#[derive(Default)]
+struct TaskYield {
+    children: Vec<WalkTask>,
+    hit: Option<FileHit>,
+    failed: Cell<bool>,
+    searched: bool,
+    skips: Vec<Skip>,
+}
+struct WalkQueue {
+    tasks: BinaryHeap<WalkTask>,
+    // 워커별 진행 위치
+    running: Vec<Option<Place>>,
+    idle: usize,
+    hits: BTreeMap<Place, FileHit>,
+    hit_matches: usize,
+    hit_bytes: usize,
+    // 예산이 차는 마지막 파일
+    ceiling: Option<Place>,
+    // 읽지 못한 첫 위치
+    first_failure: Option<Place>,
+    // 시간 초과로 끝내지 못한 첫 위치
+    unfinished: Option<Place>,
+    searched_files: usize,
+    skips: Vec<Skip>,
+}
+struct SearchRun<'a> {
+    spec: &'a SearchSpec,
+    overrides: &'a Override,
+    searchers: SearcherBuilder,
+    queue: Mutex<WalkQueue>,
+    wakeup: Condvar,
+    // 예산 밖으로 밀린 워커 중단
+    stops: Vec<AtomicBool>,
     timed_out: AtomicBool,
-    partial: AtomicBool,
-    done: AtomicBool,
+    handed_over: AtomicBool,
+    saw_crlf: AtomicBool,
     // 표현 불가 기한은 무기한
     deadline: Option<Instant>,
     // notifications/cancelled 로 켜지는 요청 취소 플래그(응답은 버려지므로 결과 의미는 없다)
     cancel: Option<Arc<AtomicBool>>,
 }
+// panic 뒤 대기 워커 종료
+struct PanicStop<'a>(&'a SearchRun<'a>);
+impl Drop for PanicStop<'_> {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        self.0.timed_out.store(true, Ordering::Relaxed);
+        // 확인과 대기 사이의 워커까지 깨우는 잠금
+        let _queue = self.0.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.0.wakeup.notify_all();
+    }
+}
+impl<'a> SearchRun<'a> {
+    fn new(
+        spec: &'a SearchSpec,
+        overrides: &'a Override,
+        deadline: Option<Instant>,
+        tasks: Vec<WalkTask>,
+    ) -> Self {
+        let mut searchers = SearcherBuilder::new();
+        searchers
+            .line_number(true)
+            .before_context(spec.context)
+            .after_context(spec.context)
+            .multi_line(spec.multiline)
+            .binary_detection(BinaryDetection::quit(0))
+            .encoding(spec.encoding.clone());
+        Self {
+            spec,
+            overrides,
+            searchers,
+            queue: Mutex::new(WalkQueue {
+                tasks: tasks.into(),
+                running: vec![None],
+                idle: 0,
+                hits: BTreeMap::new(),
+                hit_matches: 0,
+                hit_bytes: 0,
+                ceiling: None,
+                first_failure: None,
+                unfinished: None,
+                searched_files: 0,
+                skips: Vec::new(),
+            }),
+            wakeup: Condvar::new(),
+            stops: vec![AtomicBool::new(false)],
+            timed_out: AtomicBool::new(false),
+            handed_over: AtomicBool::new(false),
+            saw_crlf: AtomicBool::new(false),
+            deadline,
+            cancel: current_cancel_flag(),
+        }
+    }
+    // 끝난 작업 반영 후 다음 작업 (전체 종료면 없음)
+    fn advance(&self, worker: usize, finished: TaskYield) -> Option<WalkTask> {
+        let mut guard = self.queue.lock().unwrap();
+        let queue = &mut *guard;
+        let place = queue.running[worker].take();
+
+        // 1. 읽기 실패·건너뜀·파일 결과 반영
+        queue.searched_files += usize::from(finished.searched);
+        queue.skips.extend(finished.skips);
+        if finished.failed.get()
+            && queue
+                .first_failure
+                .as_ref()
+                .is_none_or(|first| place.as_ref() < Some(first))
+        {
+            queue.first_failure = place.clone();
+        }
+        if self.timed_out.load(Ordering::Relaxed) {
+            let first = queue.unfinished.take();
+            queue.unfinished = first.into_iter().chain(place.clone()).min();
+        }
+        if let (Some(place), Some(hit)) = (place, finished.hit)
+            && queue.ceiling.as_ref().is_none_or(|limit| place <= *limit)
+        {
+            queue.hit_matches += hit.match_lines;
+            queue.hit_bytes += hit.bytes;
+            queue.hits.insert(place, hit);
+            self.lower_ceiling(queue);
+        }
+
+        // 2. 하위 작업 추가
+        let woken = finished.children.len().saturating_sub(1).min(queue.idle);
+        queue.tasks.extend(finished.children);
+        for _ in 0..woken {
+            self.wakeup.notify_one();
+        }
+
+        // 3. 다음 작업 선택
+        loop {
+            let queue = &mut *guard;
+            let beyond = queue
+                .tasks
+                .peek()
+                .zip(queue.ceiling.as_ref())
+                .is_some_and(|(task, limit)| task.place > *limit);
+            if beyond {
+                queue.tasks.clear();
+            }
+            if queue.tasks.is_empty() && queue.running.iter().all(Option::is_none) {
+                self.wakeup.notify_all();
+                return None;
+            }
+            let expired = self.deadline.is_some_and(|limit| Instant::now() >= limit);
+            if expired {
+                self.timed_out.store(true, Ordering::Relaxed);
+            }
+            let cancelled = self
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed));
+            if cancelled
+                || self.timed_out.load(Ordering::Relaxed)
+                || self.handed_over.load(Ordering::Relaxed)
+            {
+                let first = queue.unfinished.take();
+                let next = queue.tasks.peek().map(|task| task.place.clone());
+                queue.unfinished = first.into_iter().chain(next).min();
+                queue.tasks.clear();
+                self.wakeup.notify_all();
+                return None;
+            }
+            if let Some(task) = queue.tasks.pop() {
+                self.stops[worker].store(false, Ordering::Relaxed);
+                queue.running[worker] = Some(task.place.clone());
+                return Some(task);
+            }
+            queue.idle += 1;
+            guard = self.wakeup.wait(guard).unwrap();
+            guard.idle -= 1;
+        }
+    }
+    // 예산을 채우는 최소 접두만 유지
+    fn lower_ceiling(&self, queue: &mut WalkQueue) {
+        let spec = self.spec;
+        let filled =
+            |matches: usize, bytes: usize| matches >= spec.max_results || bytes >= spec.byte_budget;
+        if !filled(queue.hit_matches, queue.hit_bytes) {
+            return;
+        }
+        while let Some(last) = queue.hits.last_entry() {
+            let matches = queue.hit_matches - last.get().match_lines;
+            let bytes = queue.hit_bytes - last.get().bytes;
+            if !filled(matches, bytes) {
+                queue.ceiling = Some(last.key().clone());
+                break;
+            }
+            last.remove();
+            queue.hit_matches = matches;
+            queue.hit_bytes = bytes;
+        }
+        for (place, stop) in queue.running.iter().zip(&self.stops) {
+            if place.is_some() && *place > queue.ceiling {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    // 워커 1개: 작업이 없거나 단독 구간이 끝날 때까지 목록 확장·파일 검색
+    fn work(
+        &self,
+        worker: usize,
+        mut searcher: Searcher,
+        matcher: &SearchMatcher,
+        solo_until: Option<Instant>,
+    ) {
+        let _panic_stop = PanicStop(self);
+        let mut finished = TaskYield::default();
+        while let Some(task) = self.advance(worker, mem::take(&mut finished)) {
+            let hands_over = solo_until.is_some_and(|limit| {
+                Instant::now() >= limit
+                    || (!task.is_dir
+                        && std::fs::metadata(&task.path)
+                            .is_ok_and(|meta| meta.len() > SOLO_FILE_BYTES))
+            });
+            if hands_over {
+                let mut queue = self.queue.lock().unwrap();
+                queue.running[worker] = None;
+                queue.tasks.push(task);
+                return;
+            }
+            if !task.is_dir {
+                finished = self.search_file(task, &mut searcher, matcher, &self.stops[worker]);
+                continue;
+            }
+            let parent = &task.place.dir;
+            let mut key = Vec::with_capacity(parent.key.len() + 1);
+            key.extend_from_slice(&parent.key);
+            key.push(task.place.rank);
+            let node = DirNode {
+                key,
+                rules: parent.rules.clone(),
+                canonical_dir: parent
+                    .canonical_dir
+                    .as_ref()
+                    .zip(task.path.file_name())
+                    .map(|(base, name)| base.join(name)),
+                opens: parent.opens,
+            };
+            finished = list_directory(&task.path, node, self.spec, self.overrides);
+        }
+    }
+    // 파일 1개 검색 (전체 예산까지만 수집)
+    fn search_file(
+        &self,
+        task: WalkTask,
+        searcher: &mut Searcher,
+        matcher: &SearchMatcher,
+        stop: &AtomicBool,
+    ) -> TaskYield {
+        let spec = self.spec;
+        let WalkTask { place, path, .. } = task;
+
+        // 1. 검색 (BOM 없는 UTF-16은 인코딩 지정 후 재검색)
+        let mut utf16_searcher: Option<Searcher> = None;
+        let (search, sink) = loop {
+            let mut sink = FileSink {
+                rows: Vec::new(),
+                match_lines: 0,
+                match_room: spec.max_results,
+                context: spec.context,
+                after: 0,
+                bytes: 0,
+                byte_room: spec.byte_budget,
+                max_columns: spec.max_columns,
+                matcher,
+                deadline: self.deadline,
+                timed_out: &self.timed_out,
+                tick: 0,
+                nul_at: None,
+            };
+            let search = File::open(&path).and_then(|file| {
+                let feed = TextFeed {
+                    reader: SearchReader {
+                        reader: file,
+                        deadline: self.deadline,
+                        timed_out: &self.timed_out,
+                        done: stop,
+                        cancel: self.cancel.as_deref(),
+                    },
+                    multiline: spec.multiline,
+                    line_bytes: 0,
+                    hand_over: spec.hands_over.then_some(&self.handed_over),
+                    saw_crlf: spec.multiline.then_some(&self.saw_crlf),
+                    korean: spec.korean.then(KoreanLines::default),
+                };
+                let searcher = utf16_searcher.as_mut().unwrap_or(searcher);
+                searcher.search_reader(matcher, feed, &mut sink)
+            });
+            let sniffs = utf16_searcher.is_none()
+                && spec.encoding.is_none()
+                && sink.nul_at.is_some_and(|offset| offset < SNIFF_BYTES);
+            let Some(encoding) = sniffs.then(|| sniff_utf16_file(&path)).flatten() else {
+                break (search, sink);
+            };
+            let mut searchers = self.searchers.clone();
+            utf16_searcher = Some(searchers.encoding(Some(encoding)).build());
+        };
+
+        // 2. 끝까지 읽지 못한 이유
+        let stopped = self.timed_out.load(Ordering::Relaxed)
+            || self.handed_over.load(Ordering::Relaxed)
+            || stop.load(Ordering::Relaxed);
+        let mut finished = TaskYield::default();
+        let reason = match (&search, sink.nul_at) {
+            (Err(_), _) if stopped => None,
+            (Err(error), _) if error.kind() == io::ErrorKind::FileTooLarge => {
+                Some(SkipReason::TooLarge)
+            }
+            // 잠긴 파일 등은 부분 결과로 계속 (rg 종료코드 2 대응)
+            (Err(_), _) => Some(SkipReason::Unreadable),
+            (Ok(()), Some(offset)) if offset < SNIFF_BYTES && sink.rows.is_empty() => {
+                Some(SkipReason::Binary)
+            }
+            (Ok(()), Some(_)) => Some(SkipReason::CutAtNul),
+            (Ok(()), None) => None,
+        };
+        finished.searched = reason != Some(SkipReason::Unreadable);
+        finished.failed.set(matches!(
+            reason,
+            Some(SkipReason::Unreadable | SkipReason::TooLarge)
+        ));
+        finished.skips.extend(reason.map(|reason| Skip {
+            place,
+            reason,
+            path: path.clone(),
+            is_dir: false,
+        }));
+
+        // 3. 중단 전 수집분 반영
+        if !sink.rows.is_empty() {
+            finished.hit = Some(FileHit {
+                bytes: path.as_os_str().len() + 1 + sink.bytes,
+                path,
+                rows: sink.rows,
+                match_lines: sink.match_lines,
+            });
+        }
+        finished
+    }
+    // 작업 전부 실행: 단독 구간 뒤 남은 작업만 병렬 (threads 0은 트리 크기로 결정)
+    fn drain(&mut self, matcher: &SearchMatcher, solo: Option<Duration>, threads: usize) {
+        // 1. 호출 스레드 단독 구간 (이른 종료면 스레드 기동 없음)
+        let solo_until = solo.map(|limit| Instant::now() + limit);
+        self.work(0, self.searchers.build(), matcher, solo_until);
+
+        // 2. 남은 작업 병렬 실행
+        let queue = self.queue.get_mut().unwrap();
+        if queue.tasks.is_empty() {
+            return;
+        }
+        let skip = ProbeSkip {
+            include_hidden: self.spec.include_hidden,
+            default_excludes: self.spec.default_excludes,
+        };
+        let threads = match threads {
+            0 => search_threads(&self.spec.root, skip, WalkWorkload::ContentScan),
+            fixed => fixed,
+        };
+        queue.running.resize(threads, None);
+        self.stops.resize_with(threads, || AtomicBool::new(false));
+        let run = &*self;
+        thread::scope(|scope| {
+            for worker in 1..threads {
+                let matcher = matcher.clone();
+                scope.spawn(move || run.work(worker, run.searchers.build(), &matcher, None));
+            }
+            run.work(0, run.searchers.build(), matcher, None);
+        });
+    }
+}
+fn sniff_utf16_file(path: &Path) -> Option<Encoding> {
+    let mut head = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(SNIFF_BYTES).read_to_end(&mut head))
+        .ok()?;
+    // 끝에서 잘린 상위 서로게이트 제외
+    let even = head.len() & !1;
+    let label = [even, even.saturating_sub(2)].into_iter().find_map(|len| {
+        let label = decode_bytes(head[..len].to_vec()).legacy_label();
+        label.filter(|name| name.starts_with("UTF-16"))
+    })?;
+    Encoding::new(label).ok()
+}
+
+// 5. Search run ---------------------------------------------------------------
+// filePattern은 rg --glob, excludePatterns는 fd --exclude와 같은 overrides (뒤 규칙 우선)
+fn build_overrides(spec: &SearchSpec) -> Result<Override, String> {
+    let mut globs = OverrideBuilder::new(&spec.root);
+    for glob in &spec.file_globs {
+        globs
+            .add(glob)
+            .map_err(|error| format!("Invalid filePattern glob '{glob}': {error}"))?;
+    }
+    for glob in &spec.exclude_globs {
+        globs
+            .add(&format!("!{}", glob.trim_start_matches('!')))
+            .map_err(|error| format!("Invalid excludePatterns glob '{glob}': {error}"))?;
+    }
+    globs.build().map_err(|error| error.to_string())
+}
 pub(super) fn run_native_search(
     spec: &SearchSpec,
     matcher: &SearchMatcher,
 ) -> Result<NativeOutcome, String> {
-    let tally = SearchTally {
-        collected: Mutex::new(Collected {
-            groups: Vec::new(),
-            bytes: 0,
-            match_lines: 0,
-        }),
-        hits: AtomicUsize::new(0),
-        emitted_bytes: AtomicUsize::new(0),
-        timed_out: AtomicBool::new(false),
-        partial: AtomicBool::new(false),
-        done: AtomicBool::new(false),
-        deadline: Instant::now().checked_add(Duration::from_millis(spec.timeout_ms)),
-        cancel: current_cancel_flag(),
-    };
-    let mut searchers = SearcherBuilder::new();
-    searchers
-        .line_number(true)
-        .before_context(spec.context)
-        .after_context(spec.context)
-        .multi_line(spec.multiline)
-        .binary_detection(BinaryDetection::quit(0))
-        .encoding(spec.encoding.clone());
+    let overrides = build_overrides(spec)?;
+    let deadline = Instant::now().checked_add(Duration::from_millis(spec.timeout_ms));
 
-    let mut builder = walk_builder(spec)?;
-
-    // 단일 파일 루트 직접 검색 (워커 스레드 없음)
-    let file_root = std::fs::metadata(&spec.root)
-        .map(|meta| meta.is_file())
-        .unwrap_or(false);
-    if file_root {
-        if tally.deadline.is_some_and(|limit| Instant::now() >= limit) {
-            tally.timed_out.store(true, Ordering::Relaxed);
-        } else {
-            search_file(&spec.root, &mut searchers.build(), matcher, spec, &tally);
+    // 1. 루트 작업 등록
+    let file_root = std::fs::metadata(&spec.root).is_ok_and(|meta| meta.is_file());
+    let root_failed = Cell::new(false);
+    let root = if file_root {
+        let node = DirNode {
+            key: Vec::new(),
+            rules: None,
+            canonical_dir: None,
+            opens: Opens::default(),
+        };
+        TaskYield {
+            children: vec![WalkTask {
+                place: Place {
+                    dir: Arc::new(node),
+                    rank: 0,
+                },
+                path: spec.root.clone(),
+                is_dir: false,
+            }],
+            ..TaskYield::default()
         }
     } else {
-        // 걷지 않을 디렉터리는 규모 추정 제외
-        let skip = ProbeSkip {
-            include_hidden: spec.include_hidden,
-            default_excludes: spec.default_excludes,
-        };
-        builder.threads(search_threads(&spec.root, skip, WalkWorkload::ContentScan));
-        builder.build_parallel().run(|| {
-            let mut searcher = searchers.build();
-            let matcher = matcher.clone();
-            let tally = &tally;
-            Box::new(move |entry| {
-                // 취소된 요청은 다음 엔트리에서 멈춘다(읽던 파일은 SearchReader 가 끊는다).
-                if tally.done.load(Ordering::Relaxed)
-                    || tally.timed_out.load(Ordering::Relaxed)
-                    || tally
-                        .cancel
-                        .as_ref()
-                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
-                {
-                    return WalkState::Quit;
-                }
-                if tally.deadline.is_some_and(|limit| Instant::now() >= limit) {
-                    tally.timed_out.store(true, Ordering::Relaxed);
-                    return WalkState::Quit;
-                }
-                let Ok(entry) = entry else {
-                    // 순회 오류(권한 등)는 해당 항목만 건너뛴다.
-                    tally.partial.store(true, Ordering::Relaxed);
-                    return WalkState::Continue;
-                };
-                if !entry
-                    .file_type()
-                    .map(|kind| kind.is_file())
-                    .unwrap_or(false)
-                {
-                    return WalkState::Continue;
-                }
-                search_file(entry.path(), &mut searcher, &matcher, spec, tally)
-            })
-        });
-    }
+        let node = root_node(spec, &root_failed);
+        list_directory(&spec.root, node, spec, &overrides)
+    };
+    let root_failed = root_failed.get() || root.failed.get();
 
-    let mut collected = tally
-        .collected
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let hit_cap = tally.done.into_inner();
-    collected.groups.sort_by(|left, right| left.0.cmp(&right.0));
-    let match_lines = collected.match_lines;
-    let mut lines =
-        Vec::with_capacity(collected.groups.iter().map(|group| group.1.len() + 1).sum());
-    for (path, group) in collected.groups {
+    // 2. 실행
+    let mut run = SearchRun::new(spec, &overrides, deadline, root.children);
+    let solo = (!file_root).then_some(Duration::from_micros(SOLO_LIMIT_US));
+    run.drain(matcher, solo, 0);
+
+    // 3. 경로순 예산 절단
+    let mut queue = run.queue.into_inner().unwrap();
+    // 상한 뒤 읽기 실패·건너뜀은 결과와 무관
+    let ceiling = queue.ceiling.take();
+    let partial = root_failed
+        || queue
+            .first_failure
+            .is_some_and(|failure| ceiling.as_ref().is_none_or(|limit| failure <= *limit));
+    let mut skips = root.skips;
+    skips.append(&mut queue.skips);
+    skips.retain(|skip| ceiling.as_ref().is_none_or(|limit| skip.place <= *limit));
+    let mut lines = Vec::new();
+    let mut match_lines = 0;
+    let mut limit_reached = false;
+    let mut match_room = spec.max_results;
+    let mut byte_room = spec.byte_budget;
+    for hit in queue.hits.into_values() {
+        limit_reached = hit.match_lines >= match_room || hit.bytes >= byte_room;
+        let mut used = hit.path.as_os_str().len() + 1;
+        let mut kept = 0;
+        let mut matched = 0;
+        let mut last_match = 0;
+        for row in &hit.rows {
+            used += row.text.len() + 1;
+            // 마지막 매치 뒤는 뒤쪽 컨텍스트만
+            let trails = !row.is_match && row.number - last_match <= spec.context as u64;
+            if used > byte_room || (matched == match_room && !trails) {
+                break;
+            }
+            if row.is_match {
+                matched += 1;
+                last_match = row.number;
+            }
+            kept += 1;
+        }
         // Emit the file path once per file run (rg --heading style).
-        lines.push(path.display().to_string());
-        lines.extend(group);
+        if matched > 0 {
+            lines.push(hit.path.display().to_string());
+            lines.extend(hit.rows.into_iter().take(kept).map(|row| row.text));
+        }
+        match_lines += matched;
+        if limit_reached {
+            break;
+        }
+        match_room -= matched;
+        byte_room -= hit.bytes;
     }
     Ok(NativeOutcome {
         lines,
         match_lines,
-        timed_out: tally.timed_out.into_inner() && !hit_cap,
-        partial: tally.partial.into_inner(),
-        limit_reached: hit_cap,
+        timed_out: run.timed_out.into_inner(),
+        partial,
+        limit_reached,
+        handed_over: run.handed_over.into_inner(),
+        searched_files: queue.searched_files,
+        saw_crlf: run.saw_crlf.into_inner(),
+        skips,
+        deadline,
     })
 }
-// 파일 1개 검색·예산 병합
-fn search_file(
-    path: &Path,
-    searcher: &mut Searcher,
-    matcher: &SearchMatcher,
-    spec: &SearchSpec,
-    tally: &SearchTally,
-) -> WalkState {
-    // 남은 전역 예산 스냅샷(lock-free): 파일 안에서는 이 한도까지만 수집하고 병합 시 재절단한다.
-    let budget = {
-        let current = tally.hits.load(Ordering::Relaxed);
-        if current >= spec.max_results {
-            tally.done.store(true, Ordering::Relaxed);
-            return WalkState::Quit;
-        }
-        spec.max_results - current
-    };
-    let byte_room = spec
-        .byte_budget
-        .saturating_sub(tally.emitted_bytes.load(Ordering::Relaxed));
-    if byte_room == 0 {
-        tally.done.store(true, Ordering::Relaxed);
-        return WalkState::Quit;
-    }
-    let mut sink = FileSink {
-        lines: Vec::new(),
-        hits: 0,
-        match_lines: 0,
-        budget,
-        bytes: 0,
-        byte_room,
-        max_columns: spec.max_columns,
-        matcher,
-        deadline: tally.deadline,
-        timed_out: &tally.timed_out,
-        tick: 0,
-    };
-    let search = std::fs::File::open(path).and_then(|file| {
-        let reader = SearchReader {
-            reader: file,
-            deadline: tally.deadline,
-            timed_out: &tally.timed_out,
-            done: &tally.done,
-            cancel: tally.cancel.as_deref(),
-        };
-        searcher.search_reader(matcher, reader, &mut sink)
-    });
-    let stopped = tally.timed_out.load(Ordering::Relaxed) || tally.done.load(Ordering::Relaxed);
-    if search.is_err() && !stopped {
-        // 읽기 실패(잠긴 파일 등)는 부분 결과로 계속한다(rg 종료코드 2 대응).
-        tally.partial.store(true, Ordering::Relaxed);
-        return WalkState::Continue;
-    }
-    // 타임아웃 중이던 파일의 수집분도 병합 후 종료
-    if sink.lines.is_empty() {
-        return if stopped {
-            WalkState::Quit
-        } else {
-            WalkState::Continue
-        };
-    }
-    let mut collected = tally.collected.lock().unwrap();
-    // hits 읽기·갱신을 lock 구간 안에서 수행해 정확한 max_results 컷 유지(예산 스냅샷만 lock-free).
-    let current = tally.hits.load(Ordering::Relaxed);
-    let remaining = spec.max_results.saturating_sub(current);
-    if remaining == 0 || collected.bytes >= spec.byte_budget {
-        tally.done.store(true, Ordering::Relaxed);
-        return WalkState::Quit;
-    }
-    let available = sink.lines.len();
-    let mut lines = std::mem::take(&mut sink.lines);
-    lines.truncate(remaining);
-    // 파일 단위 잔여 바이트 예산 채움
-    let heading_bytes = path.as_os_str().len() + 1;
-    let room = spec.byte_budget - collected.bytes;
-    let mut used = heading_bytes;
-    let fit = lines
-        .iter()
-        .position(|line| {
-            used += line.len() + 1;
-            used > room
-        })
-        .unwrap_or(lines.len());
-    lines.truncate(fit);
-    let kept = lines.len();
-    // 절단된 매치 줄 제외
-    let kept_match_lines = if kept < available {
-        lines
-            .iter()
-            .filter(|entry| {
-                let digits = entry
-                    .bytes()
-                    .take_while(|byte| byte.is_ascii_digit())
-                    .count();
-                entry.as_bytes().get(digits) == Some(&b':')
-            })
-            .count()
-    } else {
-        sink.match_lines
-    };
-    if kept > 0 {
-        let used = heading_bytes + lines.iter().map(|line| line.len() + 1).sum::<usize>();
-        collected.groups.push((path.to_path_buf(), lines));
-        collected.bytes += used;
-        collected.match_lines += kept_match_lines;
-        tally
-            .emitted_bytes
-            .store(collected.bytes, Ordering::Relaxed);
-    }
-    tally.hits.store(current + kept, Ordering::Relaxed);
-    if tally.timed_out.load(Ordering::Relaxed) {
-        return WalkState::Quit;
-    }
-    // 예산 소진·부분 수집 시 종료
-    let sink_clipped = sink.hits >= sink.budget || sink.bytes >= sink.byte_room;
-    if current + kept >= spec.max_results
-        || collected.bytes >= spec.byte_budget
-        || kept < available
-        || sink_clipped
-    {
-        tally.done.store(true, Ordering::Relaxed);
-        return WalkState::Quit;
-    }
-    WalkState::Continue
+
+// 5-1. Skip report ------------------------------------------------------------
+pub(super) struct SkipGroup {
+    pub(super) reason: SkipReason,
+    pub(super) count: usize,
+    // 루트 기준 앞 2개
+    pub(super) names: Vec<String>,
+    // 다시 확인해 찾은 매치 줄과 항목
+    pub(super) found: usize,
+    pub(super) found_in: Vec<String>,
+    // 걸러낸 항목을 끝까지 확인
+    pub(super) complete: bool,
 }
-// 3. Reader cancellation and line sink ----------------------------------------
+// - looks: 결과 0건이면 걸러낸 항목만 짧은 예산으로 검색
+pub(super) fn report_skips(
+    spec: &SearchSpec,
+    matcher: &SearchMatcher,
+    outcome: NativeOutcome,
+    looks: bool,
+) -> Result<Vec<SkipGroup>, String> {
+    let mut skips = outcome.skips;
+    skips.sort_by(|left, right| {
+        let order = left.reason.cmp(&right.reason);
+        order.then_with(|| left.path.cmp(&right.path))
+    });
+    let name_skip = |skip: &Skip| {
+        let relative = skip.path.strip_prefix(&spec.root).unwrap_or(&skip.path);
+        let shown = if relative.as_os_str().is_empty() {
+            Path::new(skip.path.file_name().unwrap_or(skip.path.as_os_str()))
+        } else {
+            relative
+        };
+        shown.to_string_lossy().replace('\\', "/")
+    };
+
+    // 1. 이유별 묶음
+    let mut groups: Vec<SkipGroup> = Vec::new();
+    for skip in &skips {
+        if groups
+            .last()
+            .is_none_or(|group| group.reason != skip.reason)
+        {
+            groups.push(SkipGroup {
+                reason: skip.reason,
+                count: 0,
+                names: Vec::new(),
+                found: 0,
+                found_in: Vec::new(),
+                complete: false,
+            });
+        }
+        let Some(group) = groups.last_mut() else {
+            continue;
+        };
+        group.count += 1;
+        if group.names.len() < 2 {
+            group.names.push(name_skip(skip));
+        }
+    }
+
+    // 2. 걸러낸 항목 검색 (옵션이 적게 필요한 것부터)
+    let seeds: Vec<WalkTask> = (0..)
+        .zip(&skips)
+        .filter_map(|(rank, skip)| {
+            let SkipReason::Filtered(opens) = skip.reason else {
+                return None;
+            };
+            let parent = &skip.place.dir;
+            let node = DirNode {
+                key: Vec::new(),
+                rules: parent.rules.clone().filter(|_| !opens.gitignore),
+                canonical_dir: parent.canonical_dir.clone().filter(|_| !opens.gitignore),
+                opens,
+            };
+            Some(WalkTask {
+                place: Place {
+                    dir: Arc::new(node),
+                    rank,
+                },
+                path: skip.path.clone(),
+                is_dir: skip.is_dir,
+            })
+        })
+        .collect();
+    if !looks || seeds.is_empty() {
+        return Ok(groups);
+    }
+    let look = SearchSpec {
+        context: 0,
+        max_results: LOOK_MATCHES,
+        byte_budget: usize::MAX,
+        hands_over: false,
+        ..spec.clone()
+    };
+    let overrides = build_overrides(spec)?;
+    let limit = Instant::now() + Duration::from_millis(LOOK_LIMIT_MS);
+    let deadline = outcome.deadline.map_or(limit, |end| end.min(limit));
+    let mut run = SearchRun::new(&look, &overrides, Some(deadline), seeds);
+    let threads = available_parallelism().clamp(2, 12);
+    run.drain(matcher, Some(Duration::from_micros(SOLO_LIMIT_US)), threads);
+
+    // 3. 찾은 곳 집계
+    let queue = run.queue.into_inner().unwrap();
+    let seed_of = |place: &Place| *place.dir.key.first().unwrap_or(&place.rank) as usize;
+    let cuts = [queue.unfinished, queue.ceiling, queue.first_failure];
+    let checked = cuts.iter().flatten().map(seed_of).min();
+    let mut end = 0;
+    for group in &mut groups {
+        end += group.count;
+        group.complete = checked.is_none_or(|limit| end <= limit);
+    }
+    for (place, hit) in queue.hits {
+        let skip = &skips[seed_of(&place)];
+        let Some(group) = groups.iter_mut().find(|group| group.reason == skip.reason) else {
+            continue;
+        };
+        group.found += hit.match_lines;
+        let name = name_skip(skip);
+        if !group.found_in.contains(&name) {
+            group.found_in.push(name);
+        }
+    }
+    Ok(groups)
+}
+
+// 6. Reader cancellation and line sink ----------------------------------------
 // Search read cancellation
 struct SearchReader<'a, R> {
     reader: R,
@@ -448,12 +1146,138 @@ impl<R: Read> Read for SearchReader<'_, R> {
         Ok(read_bytes)
     }
 }
+// 검색 본문 공급: 줄 길이 상한, CRLF 감지, EUC-KR 변환
+struct TextFeed<'a, R> {
+    reader: R,
+    multiline: bool,
+    // 끝나지 않은 줄 길이 (multiline은 파일)
+    line_bytes: usize,
+    hand_over: Option<&'a AtomicBool>,
+    saw_crlf: Option<&'a AtomicBool>,
+    korean: Option<KoreanLines>,
+}
+impl<R: Read> Read for TextFeed<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let filled = match &mut self.korean {
+            Some(lines) => lines.fill(&mut self.reader, buffer)?,
+            None => self.reader.read(buffer)?,
+        };
+        let fresh = &buffer[..filled];
+        if let Some(flag) = self.saw_crlf
+            && !flag.load(Ordering::Relaxed)
+            && memchr::memmem::find(fresh, b"\r\n").is_some()
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.line_bytes = match memchr::memrchr(b'\n', fresh) {
+            Some(last) if !self.multiline => filled - last - 1,
+            _ => self.line_bytes + filled,
+        };
+
+        // 격리 전환
+        if let Some(flag) = self.hand_over
+            && self.line_bytes > HAND_OVER_BYTES
+        {
+            flag.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("search moves to the isolated worker"));
+        }
+
+        // 메모리 상한
+        if self.line_bytes > LINE_LIMIT_BYTES {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(filled)
+    }
+}
+// EUC-KR 줄만 UTF-8로 변환 (표시와 같은 줄 단위 판정)
+#[derive(Default)]
+struct KoreanLines {
+    ready: Vec<u8>,
+    taken: usize,
+    // 줄이나 글자가 끝나지 않은 뒷부분
+    held: Vec<u8>,
+    // UTF-16·이진은 원문 그대로
+    raw: bool,
+}
+impl KoreanLines {
+    fn fill<R: Read>(&mut self, reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.taken == self.ready.len() {
+            if self.raw {
+                return reader.read(buffer);
+            }
+
+            // 1. 유효 UTF-8은 복사 없이 통과
+            if self.held.is_empty() {
+                let filled = reader.read(buffer)?;
+                let valid = match std::str::from_utf8(&buffer[..filled]) {
+                    Ok(_) => filled,
+                    Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                    Err(_) => 0,
+                };
+                self.held.extend_from_slice(&buffer[valid..filled]);
+                if valid > 0 || filled == 0 {
+                    return Ok(valid);
+                }
+            }
+
+            // 2. 다음 조각
+            self.taken = 0;
+            self.ready.clear();
+            mem::swap(&mut self.ready, &mut self.held);
+            let start = self.ready.len();
+            self.ready.resize(start + 64 * 1024, 0);
+            let read_bytes = reader.read(&mut self.ready[start..])?;
+            self.ready.truncate(start + read_bytes);
+            let ends = read_bytes == 0;
+            if self.ready.is_empty() {
+                return Ok(0);
+            }
+            if has_utf16_bom(&self.ready) || memchr::memchr(0, &self.ready).is_some() {
+                self.raw = true;
+                break;
+            }
+
+            // 3. 이어 붙인 뒤 유효 UTF-8 (끝에서 잘린 글자는 보류)
+            let Err(error) = std::str::from_utf8(&self.ready) else {
+                break;
+            };
+            if error.error_len().is_none() && !ends {
+                self.held = self.ready.split_off(error.valid_up_to());
+                continue;
+            }
+
+            // 4. 줄 단위 변환 (끝나지 않은 줄은 1MB까지 보류)
+            let cut = match memchr::memrchr(b'\n', &self.ready) {
+                _ if ends => self.ready.len(),
+                Some(last) => last + 1,
+                None if self.ready.len() < 1024 * 1024 => 0,
+                None => self.ready.len(),
+            };
+            self.held = self.ready.split_off(cut);
+            let mut text = Vec::with_capacity(self.ready.len() * 3 / 2);
+            for line in self.ready.split_inclusive(|byte| *byte == b'\n') {
+                match decode_line(line) {
+                    (decoded, true) => text.extend_from_slice(decoded.as_bytes()),
+                    _ => text.extend_from_slice(line),
+                }
+            }
+            self.ready = text;
+        }
+        let ready = &self.ready[self.taken..];
+        let filled = ready.len().min(buffer.len());
+        buffer[..filled].copy_from_slice(&ready[..filled]);
+        self.taken += filled;
+        Ok(filled)
+    }
+}
 // 파일 1개 분량의 매치/컨텍스트를 "N:text" / "N-text"로 수집하는 sink.
 struct FileSink<'a> {
-    lines: Vec<String>,
-    hits: usize,
+    rows: Vec<HitRow>,
     match_lines: usize,
-    budget: usize,
+    match_room: usize,
+    context: usize,
+    // 직전 매치 이후 컨텍스트 줄 수
+    after: usize,
     bytes: usize,
     byte_room: usize,
     max_columns: usize,
@@ -461,12 +1285,14 @@ struct FileSink<'a> {
     deadline: Option<Instant>,
     timed_out: &'a AtomicBool,
     tick: u32,
+    // 검색이 멈춘 NUL 위치
+    nul_at: Option<u64>,
 }
 impl FileSink<'_> {
     fn push_line(
         &mut self,
         number: Option<u64>,
-        sep: char,
+        is_match: bool,
         bytes: &[u8],
     ) -> Result<bool, std::io::Error> {
         // 시계 호출은 64회에 1회만: 핫루프에서 Instant::now()가 줄당 비용을 지배하지 않게.
@@ -477,29 +1303,46 @@ impl FileSink<'_> {
         }
         // 비UTF-8 줄 EUC-KR 디코딩
         let (text, _) = decode_line(bytes);
-        let text = text.trim_end_matches(['\r', '\n']);
+        let text = text.strip_suffix('\n').unwrap_or(&text);
         // multiline 매치는 한 SinkMatch에 여러 줄이 실려 온다: 줄별로 실제 줄번호를 잇는다.
-        for (number, line) in (number.unwrap_or(0)..).zip(text.split('\n')) {
-            let line = line.trim_end_matches('\r');
-            let line = clip_line(line, sep == ':', self.matcher, self.max_columns);
-            let entry = format!("{number}{sep}{line}");
-            self.bytes += entry.len() + 1;
-            self.lines.push(entry);
-            self.hits += 1;
-            if sep == ':' {
-                self.match_lines += 1;
+        for (number, searched) in (number.unwrap_or(0)..).zip(text.split('\n')) {
+            // 상한 뒤 매치는 뒤쪽 컨텍스트도 종료
+            if is_match && self.match_lines >= self.match_room {
+                return Ok(false);
             }
-            if self.hits >= self.budget || self.bytes >= self.byte_room {
+            let line = searched.trim_end_matches('\r');
+            // 응답을 혼자 채우는 줄은 기본 폭으로 절단
+            let width = if line.len() > self.byte_room / 2 {
+                self.max_columns.min(super::DEFAULT_MAX_COLUMNS)
+            } else {
+                self.max_columns
+            };
+            let line = clip_line(line, is_match.then_some(searched), self.matcher, width);
+            let sep = if is_match { ':' } else { '-' };
+            let text = format!("{number}{sep}{line}");
+            self.bytes += text.len() + 1;
+            self.rows.push(HitRow {
+                number,
+                is_match,
+                text,
+            });
+            if is_match {
+                self.match_lines += 1;
+                self.after = 0;
+            } else {
+                self.after += 1;
+            }
+            if self.bytes >= self.byte_room {
                 return Ok(false);
             }
         }
-        Ok(true)
+        Ok(self.match_lines < self.match_room || self.after < self.context)
     }
 }
 // 긴 줄 매치 주변 절단
 fn clip_line<'a>(
     line: &'a str,
-    is_match: bool,
+    searched: Option<&str>,
     matcher: &SearchMatcher,
     max_columns: usize,
 ) -> Cow<'a, str> {
@@ -510,15 +1353,9 @@ fn clip_line<'a>(
     if total_chars <= max_columns {
         return Cow::Borrowed(line);
     }
-    let match_byte = if is_match {
-        matcher
-            .find_at(line.as_bytes(), 0)
-            .ok()
-            .flatten()
-            .map_or(0, |found| found.start())
-    } else {
-        0
-    };
+    let match_byte = searched
+        .and_then(|text| matcher.find_at(text.as_bytes(), 0).ok().flatten())
+        .map_or(0, |found| found.start());
     let match_char = line
         .char_indices()
         .take_while(|(index, _)| *index < match_byte)
@@ -544,14 +1381,22 @@ impl Sink for FileSink<'_> {
         _searcher: &Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, std::io::Error> {
-        self.push_line(mat.line_number(), ':', mat.bytes())
+        self.push_line(mat.line_number(), true, mat.bytes())
     }
     fn context(
         &mut self,
         _searcher: &Searcher,
         ctx: &SinkContext<'_>,
     ) -> Result<bool, std::io::Error> {
-        self.push_line(ctx.line_number(), '-', ctx.bytes())
+        // 다음 매치의 앞쪽 컨텍스트
+        if self.match_lines >= self.match_room && *ctx.kind() == SinkContextKind::Before {
+            return Ok(false);
+        }
+        self.push_line(ctx.line_number(), false, ctx.bytes())
+    }
+    fn finish(&mut self, _searcher: &Searcher, end: &SinkFinish) -> Result<(), std::io::Error> {
+        self.nul_at = end.binary_byte_offset();
+        Ok(())
     }
 }
 
@@ -647,7 +1492,7 @@ mod tests {
         }
         let matcher = SearchMatcher::Linear(RegexAdapter {
             regex: regex::bytes::Regex::new("needle").unwrap(),
-            trims_cr: true,
+            hides_cr: true,
             line_bound: false,
         });
         let timed_out = AtomicBool::new(false);
@@ -661,10 +1506,11 @@ mod tests {
             cancel: None,
         };
         let mut sink = FileSink {
-            lines: Vec::new(),
-            hits: 0,
+            rows: Vec::new(),
             match_lines: 0,
-            budget: 10,
+            match_room: 10,
+            context: 0,
+            after: 0,
             bytes: 0,
             byte_room: usize::MAX,
             max_columns: DEFAULT_MAX_COLUMNS,
@@ -672,6 +1518,7 @@ mod tests {
             deadline,
             timed_out: &timed_out,
             tick: 0,
+            nul_at: None,
         };
         let failure = SearcherBuilder::new()
             .build()
@@ -679,14 +1526,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
         assert!(timed_out.load(Ordering::Relaxed));
-        assert!(sink.lines.is_empty());
+        assert!(sink.rows.is_empty());
     }
 
     #[test]
     fn unrepresentable_deadline_searches_without_time_limit() {
         let matcher = SearchMatcher::Linear(RegexAdapter {
             regex: regex::bytes::Regex::new("needle").unwrap(),
-            trims_cr: true,
+            hides_cr: true,
             line_bound: false,
         });
         let timed_out = AtomicBool::new(false);
@@ -701,10 +1548,11 @@ mod tests {
             cancel: None,
         };
         let mut sink = FileSink {
-            lines: Vec::new(),
-            hits: 0,
+            rows: Vec::new(),
             match_lines: 0,
-            budget: 10,
+            match_room: 10,
+            context: 0,
+            after: 0,
             bytes: 0,
             byte_room: usize::MAX,
             max_columns: DEFAULT_MAX_COLUMNS,
@@ -712,6 +1560,7 @@ mod tests {
             deadline,
             timed_out: &timed_out,
             tick: 0,
+            nul_at: None,
         };
         SearcherBuilder::new()
             .line_number(true)
@@ -719,7 +1568,75 @@ mod tests {
             .search_reader(&matcher, reader, &mut sink)
             .unwrap();
         assert!(!timed_out.load(Ordering::Relaxed));
-        assert_eq!(sink.lines, ["201:needle"]);
+        let rows: Vec<&str> = sink.rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(rows, ["201:needle"]);
+    }
+
+    // panic한 워커가 남긴 대기 워커
+    #[test]
+    fn panicking_worker_releases_the_waiting_ones() {
+        let spec: &'static SearchSpec = Box::leak(Box::new(SearchSpec {
+            root: std::env::temp_dir(),
+            include_hidden: false,
+            respect_ignore: false,
+            file_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            default_excludes: true,
+            context: 0,
+            max_results: 10,
+            max_columns: DEFAULT_MAX_COLUMNS,
+            byte_budget: usize::MAX,
+            timeout_ms: 60_000,
+            multiline: false,
+            encoding: None,
+            korean: false,
+            hands_over: false,
+        }));
+        let overrides: &'static Override = Box::leak(Box::new(Override::empty()));
+        let node = DirNode {
+            key: Vec::new(),
+            rules: None,
+            canonical_dir: None,
+            opens: Opens::default(),
+        };
+        let place = Place {
+            dir: Arc::new(node),
+            rank: 0,
+        };
+        let task = WalkTask {
+            place,
+            path: std::env::temp_dir(),
+            is_dir: true,
+        };
+        let mut run = SearchRun::new(spec, overrides, None, vec![task]);
+        run.queue.get_mut().unwrap().running.resize(2, None);
+        run.stops.push(AtomicBool::new(false));
+        let run: &'static SearchRun<'static> = Box::leak(Box::new(run));
+        let start_worker = |worker: usize| {
+            std::thread::spawn(move || {
+                let matcher = SearchMatcher::Linear(RegexAdapter {
+                    regex: regex::bytes::Regex::new("needle").unwrap(),
+                    hides_cr: true,
+                    line_bound: false,
+                });
+                run.work(worker, run.searchers.build(), &matcher, None);
+            })
+        };
+
+        // 1. 워커 0 작업 중 워커 1 대기
+        assert!(run.advance(0, TaskYield::default()).is_some());
+        let waiting = start_worker(1);
+        while run.queue.lock().unwrap().idle == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // 2. 잠금을 쥔 워커의 panic
+        assert!(start_worker(9).join().is_err());
+        let started = Instant::now();
+        while !waiting.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(5), "worker hangs");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -753,5 +1670,27 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(reader.read(&mut [0u8; 16]).unwrap(), 0);
         assert!(!timed_out.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn endless_line_stops_at_the_memory_limit() {
+        let mut feed = TextFeed {
+            reader: io::repeat(b'x'),
+            multiline: false,
+            line_bytes: 0,
+            hand_over: None,
+            saw_crlf: None,
+            korean: None,
+        };
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut total = 0;
+        let failure = loop {
+            match feed.read(&mut buffer) {
+                Ok(filled) => total += filled,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(failure.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(total, LINE_LIMIT_BYTES);
     }
 }

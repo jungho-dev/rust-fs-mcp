@@ -8,13 +8,13 @@
 
 use super::shared::{OpenFailure, open_regular_file};
 use crate::core::batch::{READ_PLAN, create_batch_response, run_batch_parallel};
-use crate::core::config::ensure_path_allowed;
+use crate::core::config::{describe_nearby, ensure_path_allowed};
 use crate::core::diff::{
     DiffAlgorithm, DiffSpec, MAX_DIFF_CONTEXT, line_ending_style, render_unified_diff,
 };
-use crate::core::encoding::{DecodedText, decode_bytes};
+use crate::core::encoding::{DecodedText, decode_bytes, looks_utf16};
 use crate::core::response::{RawResult, max_output_bytes};
-use crate::tools::args::common::{bool_field, item_content};
+use crate::tools::args::common::{bool_field, item_content, readable_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
@@ -39,7 +39,7 @@ fn file_diff_item(item: &Value) -> RawResult {
     let Some(path) = item.get("path").and_then(Value::as_str) else {
         return RawResult::error("path must be a string");
     };
-    let path = match ensure_path_allowed(path) {
+    let path = match readable_path(path) {
         Ok(path) => path,
         Err(error) => return RawResult::error(error),
     };
@@ -82,7 +82,7 @@ fn file_diff_item(item: &Value) -> RawResult {
     let left_label = path.display().to_string();
     let mut right_encoding = None;
     let (right_text, right_label) = if let Some(other) = other_path {
-        let other = match ensure_path_allowed(other) {
+        let other = match readable_path(other) {
             Ok(other) => other,
             Err(error) => return RawResult::error(error),
         };
@@ -116,6 +116,9 @@ fn file_diff_item(item: &Value) -> RawResult {
                 "content is {} bytes; file-diff compares at most {MAX_SIDE_BYTES} bytes per side",
                 content.len()
             ));
+        }
+        if content.contains('\0') {
+            return RawResult::error("content holds a NUL byte; refusing to diff binary content");
         }
         (content, INLINE_LABEL.to_string())
     };
@@ -180,7 +183,11 @@ fn read_diff_side(path: &Path) -> Result<DecodedText, String> {
     let (mut file, metadata) = match open_regular_file(path) {
         Ok(opened) => opened,
         Err(OpenFailure::Missing) => {
-            return Err(format!("Path does not exist: {}", path.display()));
+            return Err(format!(
+                "Path does not exist: {}{}",
+                path.display(),
+                describe_nearby(path)
+            ));
         }
         Err(OpenFailure::Directory) => {
             return Err(format!("Path is a directory: {}", path.display()));
@@ -199,8 +206,9 @@ fn read_diff_side(path: &Path) -> Result<DecodedText, String> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let is_binary = bytes.contains(&0) && !looks_utf16(&bytes);
     let decoded = decode_bytes(bytes);
-    if decoded.lossy {
+    if is_binary || decoded.lossy {
         return Err(format!(
             "{} is not valid UTF-8, UTF-16, or EUC-KR text; refusing to diff binary content",
             path.display()
@@ -211,10 +219,35 @@ fn read_diff_side(path: &Path) -> Result<DecodedText, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::plant_missing_paths;
     use crate::tools::fs::make_temp_dir;
 
     fn diff_text(result: &RawResult) -> &str {
         result.content[0]["text"].as_str().unwrap()
+    }
+    #[test]
+    fn missing_side_names_the_likely_place() {
+        let dir = make_temp_dir("rust-fs-mcp-diff-missing");
+        let cases = plant_missing_paths(&dir);
+        let known = dir.join("report-final.md").display().to_string();
+        for (missing, hint) in cases {
+            let missing = missing.display().to_string();
+            let start = format!(
+                "Error: Path does not exist: {missing}; nearest existing folder: {}",
+                dir.display()
+            );
+            for item in [
+                json!({ "path": missing, "otherPath": known }),
+                json!({ "path": known, "otherPath": missing }),
+                json!({ "path": known, "content_path": missing }),
+            ] {
+                let result = file_diff_item(&item);
+                let text = diff_text(&result);
+                assert!(result.is_error, "{text}");
+                assert!(text.starts_with(&start) && text.contains(&hint), "{text}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn diffs_two_files_with_counts_and_labels() {
@@ -373,6 +406,45 @@ mod tests {
         let directory =
             file_diff_item(&json!({ "path": dir.display().to_string(), "content": "" }));
         assert!(diff_text(&directory).starts_with("Error: Path is a directory"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn nul_bytes_are_binary_and_utf16_stays_text() {
+        let dir = make_temp_dir("rust-fs-mcp-diff-nul");
+        let text_file = dir.join("a.txt");
+        let nul_file = dir.join("nul.txt");
+        std::fs::write(&text_file, "key=1\nkey2=2\n").unwrap();
+        std::fs::write(&nul_file, b"key=1\0\nkey2=2\n").unwrap();
+        let path = text_file.display().to_string();
+        let nul = nul_file.display().to_string();
+        for item in [
+            json!({ "path": nul, "otherPath": path }),
+            json!({ "path": path, "otherPath": nul }),
+            json!({ "path": path, "content": "key=1\0\n" }),
+            json!({ "path": path, "content_path": nul }),
+        ] {
+            let refused = file_diff_item(&item);
+            assert!(refused.is_error, "{item}: {refused:?}");
+            assert!(
+                diff_text(&refused).contains("refusing to diff binary content"),
+                "{refused:?}"
+            );
+        }
+
+        // BOM 유무와 무관한 UTF-16
+        for (name, bom) in [("bom.txt", &[0xFF_u8, 0xFE][..]), ("plain.txt", &[][..])] {
+            let units = "key=1\nkey2=3\n".encode_utf16().flat_map(u16::to_le_bytes);
+            let bytes: Vec<u8> = bom.iter().copied().chain(units).collect();
+            let wide = dir.join(name);
+            std::fs::write(&wide, bytes).unwrap();
+            let diffed =
+                file_diff_item(&json!({ "path": path, "otherPath": wide.display().to_string() }));
+            assert!(!diffed.is_error, "{name}: {diffed:?}");
+            assert!(
+                diff_text(&diffed).contains("-key2=2\n+key2=3"),
+                "{diffed:?}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

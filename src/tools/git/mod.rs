@@ -3,12 +3,15 @@
 //!
 //! Collection of git tool handlers that invoke the git CLI resolved from PATH.
 //! cwd / status / add / commit / amend / diff / show all preserve the structuredContent key contract.
-//! Submodules: repo (runner, toplevel cache), worktree, commit, inspect.
+//! Submodules: repo (runner, toplevel), scope (requested folder, path names), content (file text in git output),
+//! worktree, commit, inspect.
 //!
 
 mod commit;
+mod content;
 mod inspect;
 mod repo;
+mod scope;
 mod worktree;
 
 pub use commit::{handle_git_amend, handle_git_commit};

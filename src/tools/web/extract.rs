@@ -2,13 +2,15 @@
 //! tools::web::extract
 //!
 //! web-extract handler: offline HTML -> text / markdown / links / readability conversion.
+//! Files are decoded by BOM, declared charset, or detection; binary and empty input is an error.
 //!
 
 use super::opt_str;
 use crate::core::batch::{create_batch_response, parallel_plan, run_batch, run_batch_parallel};
 use crate::core::config::existing_path;
 use crate::core::response::RawResult;
-use crate::core::web::{parse_dump, render_html};
+use crate::core::web::{binary_body, decode_body, empty_render_reason, parse_dump, render_html};
+use crate::tools::args::common::readable_path;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -54,16 +56,21 @@ fn extract_one(item: &Value) -> RawResult {
     let (label, html) = if let Some(html) = opt_str(item, "html") {
         ("inline".to_string(), html.to_string())
     } else if let Some(path) = opt_str(item, "path") {
-        let resolved = match existing_path(path) {
+        let resolved = match readable_path(path).and_then(existing_path) {
             Ok(resolved) => resolved,
             Err(error) => return RawResult::error(error),
         };
-        match fs::read_to_string(&resolved) {
-            Ok(text) => (resolved.display().to_string(), text),
-            Err(error) => {
-                return RawResult::error(format!("Failed to read {}: {error}", resolved.display()));
-            }
+        let shown = resolved.display().to_string();
+        let bytes = match fs::read(&resolved) {
+            Ok(bytes) => bytes,
+            Err(error) => return RawResult::error(format!("Failed to read {shown}: {error}")),
+        };
+        if let Some(kind) = binary_body("", &bytes) {
+            return RawResult::error(format!(
+                "{shown} is {kind}, not HTML; open it with file-read"
+            ));
         }
+        (shown, decode_body("text/html", &bytes))
     } else {
         return RawResult::error("html or path is required");
     };
@@ -72,6 +79,9 @@ fn extract_one(item: &Value) -> RawResult {
         Ok(rendered) => rendered,
         Err(error) => return RawResult::error(error),
     };
+    if let Some(reason) = empty_render_reason(mode, &html, &rendered, base) {
+        return RawResult::error(format!("Nothing to extract from {label}: {reason}"));
+    }
     // chars는 rune 수(go utf8.RuneCountInString 대응). ASCII면 len으로 스캔을 생략.
     let chars = if rendered.is_ascii() {
         rendered.len()
@@ -96,6 +106,22 @@ mod tests {
         assert!(!result.is_error);
         let text = result.content[0]["text"].as_str().unwrap_or_default();
         assert!(text.contains("# Hi"), "got: {text}");
+    }
+    #[test]
+    fn web_extract_markdown_links_use_the_base() {
+        let html = "<a href=\"b\">b</a> <img src=\"/i.png\" alt=\"i\">";
+        for (base, expected) in [
+            (
+                json!("https://ex.com/a/c"),
+                "[b](https://ex.com/a/b) ![i](https://ex.com/i.png)",
+            ),
+            (json!(null), "[b](b) ![i](/i.png)"),
+        ] {
+            let result =
+                handle_web_extract(&json!({ "items": [{ "html": html, "baseUrl": base }] }));
+            let text = result.content[0]["text"].as_str().unwrap_or_default();
+            assert!(text.contains(expected), "{base}: {text}");
+        }
     }
 
     #[test]

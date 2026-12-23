@@ -9,7 +9,7 @@ mod connection;
 mod digest;
 mod error;
 #[cfg(test)]
-mod fake_server;
+pub(crate) mod fake_server;
 mod handshake;
 mod packet;
 pub mod password;

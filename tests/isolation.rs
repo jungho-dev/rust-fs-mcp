@@ -14,6 +14,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use stopwatch::{Lap, Stopwatch};
+
+#[path = "../src/core/call/budget/stopwatch.rs"]
+mod stopwatch;
 
 // 폭주 패턴 (룩어라운드 본문 O(n) 재실행)
 const RUNAWAY_PATTERN: &str = "(?=.*NOPE)a";
@@ -21,6 +25,10 @@ const RUNAWAY_BYTES: usize = 400_000;
 // 스팬 기록 약 400 KB (축소 응답 상한 초과)
 const MANY_LINES: usize = 50_000;
 const SMALL_REPLY_CAP: u64 = 64 * 1024;
+// 결국 일어나야 하는 일의 대기 한도
+const WAIT: Duration = Duration::from_secs(60);
+// 끝나지 않는 폭주 작업과 구분되는 상한
+const CEILING: Duration = Duration::from_secs(20);
 
 // 1. Stdio server -------------------------------------------------------------
 struct Server {
@@ -32,6 +40,7 @@ struct Server {
 impl Server {
     fn start() -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rust-fs-mcp"))
+            .env("RUST_FS_MCP_CONFIG", "none")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -63,7 +72,7 @@ impl Server {
                 "capabilities": {},
                 "clientInfo": { "name": "isolation-test", "version": "1" }
             }),
-            Duration::from_secs(10),
+            WAIT,
         );
         assert!(init.is_some(), "initialize did not answer");
         server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
@@ -110,7 +119,7 @@ impl Server {
     }
     // 같은 서버 응답성 확인
     fn assert_responsive(&mut self) {
-        let listed = self.request("tools/list", json!({}), Duration::from_secs(5));
+        let listed = self.request("tools/list", json!({}), WAIT);
         let tools = listed
             .as_ref()
             .and_then(|message| message["result"]["tools"].as_array())
@@ -170,6 +179,28 @@ fn write_runaway_file(dir: &Path) -> PathBuf {
     path
 }
 
+// 같은 순간 서버 실행 파일을 한 번 띄우는 시간 (CPU 대조에 보이지 않는 디스크 정체)
+fn start_spawn_control() -> thread::JoinHandle<Duration> {
+    thread::spawn(|| {
+        let started = Instant::now();
+        let status = Command::new(env!("CARGO_BIN_EXE_rust-fs-mcp"))
+            .env("RUST_FS_MCP_CONFIG", "none")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn control");
+        assert!(status.success());
+        started.elapsed()
+    })
+}
+#[track_caller]
+fn check_kill(lap: Lap, spawn_control: thread::JoinHandle<Duration>, limit: Duration) {
+    const NORMAL_SPAWN: Duration = Duration::from_millis(500);
+    let stall = spawn_control.join().unwrap().saturating_sub(NORMAL_SPAWN);
+    lap.check(lap.took, (limit + stall * 3).min(CEILING), CEILING);
+}
+
 // 4. Runaway fancy-regex file-replace -----------------------------------------
 #[test]
 fn runaway_fancy_replace_is_killed_and_server_survives() {
@@ -177,7 +208,8 @@ fn runaway_fancy_replace_is_killed_and_server_survives() {
     let file = write_runaway_file(&dir);
     let before = std::fs::read(&file).unwrap();
     let mut server = Server::start();
-    let started = Instant::now();
+    let watch = Stopwatch::start();
+    let spawn_control = start_spawn_control();
     let response = server.call(
         "file-replace",
         json!({ "items": [{
@@ -186,15 +218,15 @@ fn runaway_fancy_replace_is_killed_and_server_survives() {
             "replacement": "b",
             "timeout_ms": 1500
         }] }),
-        Duration::from_secs(4),
+        WAIT,
     );
-    let elapsed = started.elapsed();
-    let response = response.unwrap_or_else(|| panic!("no file-replace answer within 4 s"));
+    let lap = watch.stop();
+    let response = response.expect("no file-replace answer");
     assert!(is_error(&response), "{response}");
     let text = batch_text(&response);
     assert!(text.contains("1500 ms timeout_ms budget"), "{text}");
     assert!(text.contains("isolated worker was killed"), "{text}");
-    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    check_kill(lap, spawn_control, Duration::from_secs(4));
     assert_eq!(std::fs::read(&file).unwrap(), before);
     server.assert_responsive();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -206,7 +238,8 @@ fn runaway_fancy_search_is_killed_and_server_survives() {
     let dir = temp_dir("rust-fs-mcp-isolation-search");
     write_runaway_file(&dir);
     let mut server = Server::start();
-    let started = Instant::now();
+    let watch = Stopwatch::start();
+    let spawn_control = start_spawn_control();
     let response = server.call(
         "fs-search",
         json!({ "items": [{
@@ -215,15 +248,15 @@ fn runaway_fancy_search_is_killed_and_server_survives() {
             "multiline": true,
             "timeout_ms": 1500
         }] }),
-        Duration::from_millis(4500),
+        WAIT,
     );
-    let elapsed = started.elapsed();
-    let response = response.unwrap_or_else(|| panic!("no fs-search answer within 4.5 s"));
+    let lap = watch.stop();
+    let response = response.expect("no fs-search answer");
     assert!(is_error(&response), "{response}");
     let text = batch_text(&response);
     assert!(text.contains("fancy-regex search stopped"), "{text}");
     assert!(text.contains("timeout_ms 1500 ms"), "{text}");
-    assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
+    check_kill(lap, spawn_control, Duration::from_millis(4_500));
     server.assert_responsive();
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -269,12 +302,11 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
 
     // 2. 서버 워커 결과 동일성
     let mut server = Server::start();
-    let wait = Duration::from_secs(10);
     let search_served = server
-        .call("fs-search", fancy_search.clone(), wait)
+        .call("fs-search", fancy_search.clone(), WAIT)
         .unwrap();
     let replace_served = server
-        .call("file-replace", fancy_replace.clone(), wait)
+        .call("file-replace", fancy_replace.clone(), WAIT)
         .unwrap();
     for (served, local) in [
         (&search_served, &search_local),
@@ -291,7 +323,7 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
     }
     let mut applied = fancy_replace.clone();
     applied["items"][0]["dryRun"] = json!(false);
-    let written = server.call("file-replace", applied, wait).unwrap();
+    let written = server.call("file-replace", applied, WAIT).unwrap();
     assert!(!is_error(&written), "{written}");
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
@@ -362,7 +394,7 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
 
     // 5. 예열 워커 인수 작업 (결과 동일)
     let served = isolate::count_standby_jobs();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT;
     while isolate::count_standby_jobs() == served {
         assert!(Instant::now() < deadline, "no standby worker served a job");
         thread::sleep(Duration::from_millis(20));
@@ -418,21 +450,20 @@ fn worker_exits_when_its_parent_goes_away_or_its_budget_passes() {
     let mut orphan = start_worker(600_000);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(orphan.try_wait().expect("try_wait"), None);
-    let started = Instant::now();
+    let watch = Stopwatch::start();
     drop(orphan.stdin.take());
-    assert_eq!(wait_exit(&mut orphan, Duration::from_secs(5)), Some(5));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    assert_eq!(wait_exit(&mut orphan, WAIT), Some(5));
+    let lap = watch.stop();
+    lap.check(lap.took, Duration::from_secs(2), CEILING);
 
     // 2. 예산 + 2초 유예 (stdin 유지)
-    let started = Instant::now();
+    let watch = Stopwatch::start();
+    let spawn_control = start_spawn_control();
     let mut late = start_worker(200);
-    assert_eq!(wait_exit(&mut late, Duration::from_secs(6)), Some(3));
-    let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(2200), "{elapsed:?}");
+    assert_eq!(wait_exit(&mut late, WAIT), Some(3));
+    let lap = watch.stop();
+    assert!(lap.took >= Duration::from_millis(2_200), "{lap:?}");
+    check_kill(lap, spawn_control, Duration::from_secs(6));
     drop(late.stdin.take());
 }
 
@@ -468,11 +499,11 @@ fn crashed_worker_fails_the_item_and_server_survives() {
     for (tool, item) in [
         (
             "fs-search",
-            json!({ "path": dir.display().to_string(), "pattern": RUNAWAY_PATTERN, "multiline": true, "timeout_ms": 60_000 }),
+            json!({ "path": dir.display().to_string(), "pattern": RUNAWAY_PATTERN, "multiline": true, "timeout_ms": 600_000 }),
         ),
         (
             "file-replace",
-            json!({ "file_path": file.display().to_string(), "pattern": RUNAWAY_PATTERN, "replacement": "b", "timeout_ms": 60_000 }),
+            json!({ "file_path": file.display().to_string(), "pattern": RUNAWAY_PATTERN, "replacement": "b", "timeout_ms": 600_000 }),
         ),
     ] {
         let id = server.send_request(
@@ -481,7 +512,7 @@ fn crashed_worker_fails_the_item_and_server_survives() {
         );
 
         // 1. 응답까지 워커 강제 종료 (예열 워커 포함)
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + WAIT;
         let response = loop {
             assert!(
                 Instant::now() < deadline,
@@ -534,7 +565,7 @@ fn list_workers(server_pid: u32) -> Vec<u32> {
 }
 // 예열 워커 1개 대기 (이전 pid 제외)
 fn wait_standby(server_pid: u32, previous: Option<u32>) -> u32 {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + WAIT;
     loop {
         let workers = list_workers(server_pid);
         if let [worker] = workers[..]
@@ -575,18 +606,17 @@ fn standby_worker_serves_the_next_job_and_exits_with_the_server() {
         json!({ "items": [{ "path": dir.display().to_string(), "pattern": "foo(?=bar)" }] });
     let mut server = Server::start();
     let server_pid = server.child.id();
-    let wait = Duration::from_secs(10);
 
     // 1. 첫 작업 뒤 예열 기동
     let early = list_workers(server_pid);
     assert!(early.is_empty(), "worker before the first job: {early:?}");
-    let first = server.call("fs-search", search.clone(), wait).unwrap();
+    let first = server.call("fs-search", search.clone(), WAIT).unwrap();
     assert!(!is_error(&first), "{first}");
     assert!(batch_text(&first).contains("1:foobar foobaz"), "{first}");
     let standby = wait_standby(server_pid, None);
 
     // 2. 다음 작업의 예열 워커 인수
-    let second = server.call("fs-search", search, wait).unwrap();
+    let second = server.call("fs-search", search, WAIT).unwrap();
     assert_eq!(batch_text(&second), batch_text(&first));
     assert_eq!(item_data(&second), item_data(&first));
     assert_eq!(item_data(&second)["isolated"], json!(true), "{second}");
@@ -598,7 +628,7 @@ fn standby_worker_serves_the_next_job_and_exits_with_the_server() {
 
     // 3. 서버 종료와 예열 워커 종료
     drop(server);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     while check_process_alive(replacement) {
         assert!(
             Instant::now() < deadline,
@@ -623,15 +653,15 @@ fn timed_out_standby_job_is_killed_and_the_next_job_works() {
         json!({ "items": [{ "path": calm.display().to_string(), "pattern": "foo(?=bar)" }] });
     let mut server = Server::start();
     let server_pid = server.child.id();
-    let wait = Duration::from_secs(10);
 
     // 1. 예열 워커 준비
-    let first = server.call("fs-search", search.clone(), wait).unwrap();
+    let first = server.call("fs-search", search.clone(), WAIT).unwrap();
     assert!(!is_error(&first), "{first}");
     let standby = wait_standby(server_pid, None);
 
     // 2. 예열 워커 폭주 작업 kill
-    let started = Instant::now();
+    let watch = Stopwatch::start();
+    let spawn_control = start_spawn_control();
     let response = server.call(
         "fs-search",
         json!({ "items": [{
@@ -640,18 +670,18 @@ fn timed_out_standby_job_is_killed_and_the_next_job_works() {
             "multiline": true,
             "timeout_ms": 1500
         }] }),
-        Duration::from_millis(4500),
+        WAIT,
     );
-    let elapsed = started.elapsed();
-    let response = response.unwrap_or_else(|| panic!("no fs-search answer within 4.5 s"));
+    let lap = watch.stop();
+    let response = response.expect("no fs-search answer");
     assert!(is_error(&response), "{response}");
     let text = batch_text(&response);
     assert!(text.contains("fancy-regex search stopped"), "{text}");
-    assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
+    check_kill(lap, spawn_control, Duration::from_millis(4_500));
     assert!(!check_process_alive(standby), "standby {standby} survived");
 
     // 3. 다음 작업 정상
-    let third = server.call("fs-search", search, wait).unwrap();
+    let third = server.call("fs-search", search, WAIT).unwrap();
     assert_eq!(batch_text(&third), batch_text(&first));
     assert_eq!(item_data(&third), item_data(&first));
     server.assert_responsive();

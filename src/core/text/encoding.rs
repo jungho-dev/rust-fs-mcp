@@ -112,8 +112,8 @@ fn looks_korean(text: &str) -> bool {
     }
     korean > 0 && korean * 2 >= non_ascii
 }
-// 0x00 위치 다수결(75%) 후 전체 디코드, NUL·제어 문자 없을 때만 채택
-// (U+xx00 한글 음절은 반대쪽 자리에 0x00 을 두므로 90% 는 실제 UTF-16 을 놓침)
+// 양쪽 바이트 순서로 읽어 친숙한 문자(ASCII·한글)가 75% 이상이고 더 많은 쪽, 없으면 0x00 위치 다수결(75%)
+// (가 U+AC00, 저 U+C800, 였 U+C600 은 반대쪽 자리에 0x00 을 두어 다수결만으로는 순서가 뒤집힘)
 fn sniff_utf16(bytes: &[u8]) -> Option<(&'static Encoding, String)> {
     if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
         return None;
@@ -132,26 +132,46 @@ fn sniff_utf16(bytes: &[u8]) -> Option<(&'static Encoding, String)> {
     if total_zeros * 5 < bytes.len() * 2 && std::str::from_utf8(bytes).is_ok() {
         return None;
     }
-    let encoding = if total_zeros == 0 {
+    if total_zeros == 0 {
         return None;
-    } else if even_zeros * 4 >= total_zeros * 3 {
-        UTF_16BE
-    } else if odd_zeros * 4 >= total_zeros * 3 {
-        UTF_16LE
+    }
+    let little = familiar_share(bytes, true);
+    let big = familiar_share(bytes, false);
+    let is_little = if little != big && little.max(big) >= Some(75) {
+        little > big
+    } else if big.is_some() && even_zeros * 4 >= total_zeros * 3 {
+        false
+    } else if little.is_some() && odd_zeros * 4 >= total_zeros * 3 {
+        true
     } else {
         return None;
     };
+    let encoding = if is_little { UTF_16LE } else { UTF_16BE };
     let (text, had_errors) = encoding.decode_without_bom_handling(bytes);
-    if had_errors {
-        return None;
+    (!had_errors).then(|| (encoding, text.into_owned()))
+}
+// ASCII·한글 비율(%), 깨진 서로게이트나 제어 문자가 있으면 None
+fn familiar_share(bytes: &[u8], little: bool) -> Option<usize> {
+    let units = bytes.as_chunks::<2>().0.iter().map(|&pair| {
+        if little {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    let mut familiar = 0usize;
+    let mut total = 0usize;
+    for decoded in char::decode_utf16(units) {
+        let ch = decoded.ok()?;
+        if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r' | '\x0C') {
+            return None;
+        }
+        total += 1;
+        familiar += usize::from(
+            ch.is_ascii() || matches!(ch, '\u{AC00}'..='\u{D7A3}' | '\u{3130}'..='\u{318F}'),
+        );
     }
-    let has_control = text
-        .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r' | '\x0C'));
-    if has_control {
-        return None;
-    }
-    Some((encoding, text.into_owned()))
+    (familiar * 100).checked_div(total)
 }
 // 4. Re-encode for writes -----------------------------------------------------
 // UTF-16 직접 직렬화 (라이브러리 미지원)
@@ -238,6 +258,42 @@ mod tests {
             let encoded = encode_text(&decoded.text, decoded.encoding, decoded.bom).unwrap();
             assert_eq!(encoded.as_ref(), bytes.as_slice());
         }
+    }
+    #[test]
+    fn sniffs_bomless_utf16_when_u_xx00_syllables_dominate() {
+        let samples = [
+            "가가가가\r\n",
+            "가\n",
+            "저가",
+            "였가 저가 a",
+            "가a",
+            "plain ascii",
+            "가격: 100원 (저가)\n",
+        ];
+        for text in samples {
+            for big_endian in [false, true] {
+                let bytes: Vec<u8> = text
+                    .encode_utf16()
+                    .flat_map(|unit| {
+                        if big_endian {
+                            unit.to_be_bytes()
+                        } else {
+                            unit.to_le_bytes()
+                        }
+                    })
+                    .collect();
+                let decoded = decode_bytes(bytes.clone());
+                assert_eq!(decoded.text, text, "big_endian={big_endian}");
+                let encoded = encode_text(&decoded.text, decoded.encoding, decoded.bom).unwrap();
+                assert_eq!(encoded.as_ref(), bytes.as_slice());
+            }
+        }
+        // 한글이 아닌 글은 0x00 다수결 유지 (京 U+4EAC 는 뒤집으면 한글 U+AC4E)
+        let chinese: Vec<u8> = "京都 is 京都, 東京 is 東京\n"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert_eq!(decode_bytes(chinese).encoding, UTF_16BE);
     }
     #[test]
     fn binary_with_nul_is_not_utf16() {

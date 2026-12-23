@@ -1,7 +1,7 @@
 //! mod.rs
 //! tools::web::mod
 //!
-//! Web tier handlers: web-search (Google, DuckDuckGo fallback), web-fetch (native HTTPS),
+//! Web tier handlers: web-search (Google, DuckDuckGo, Yandex, Seznam), web-fetch (native HTTPS),
 //! web-extract (offline HTML -> text/markdown/links/readability), and download-to-file.
 //! All URL paths go through the core::web SSRF boundary, body-size cap, and sandboxed writes.
 //!

@@ -6,10 +6,10 @@
 
 use super::shared::{OpenFailure, open_regular_file, read_items, usize_field};
 use crate::core::batch::{READ_PLAN, create_batch_response, run_batch_parallel};
-use crate::core::config::ensure_path_allowed;
+use crate::core::config::describe_nearby;
 use crate::core::encoding::{decode_bytes, decode_line, looks_utf16_prefix};
 use crate::core::response::RawResult;
-use crate::tools::args::common::bool_field;
+use crate::tools::args::common::{bool_field, readable_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -35,7 +35,7 @@ pub(super) fn lines_item(item: &Value, allow_missing: bool) -> RawResult {
         return RawResult::error("path must be a string");
     };
 
-    let path = match ensure_path_allowed(path) {
+    let path = match readable_path(path) {
         Ok(path) => path,
         Err(error) => return RawResult::error(error),
     };
@@ -48,7 +48,11 @@ pub(super) fn lines_item(item: &Value, allow_missing: bool) -> RawResult {
             );
         }
         Err(OpenFailure::Missing) => {
-            return RawResult::error(format!("Path does not exist: {}", path.display()));
+            return RawResult::error(format!(
+                "Path does not exist: {}{}",
+                path.display(),
+                describe_nearby(&path)
+            ));
         }
         Err(OpenFailure::Directory) => {
             return RawResult::error(format!("Path is a directory: {}", path.display()));
@@ -90,12 +94,21 @@ pub(super) fn lines_item(item: &Value, allow_missing: bool) -> RawResult {
         (Some(tail), Some(total)) => (total.saturating_sub(tail) + 1, Some(tail)),
         _ => (start_line, line_count),
     };
-    let (body, returned, encoding) = match read_lines_native(file, &path, start_line, line_count) {
-        Ok(read) => read,
-        Err(error) => {
-            return RawResult::error(error);
-        }
-    };
+    let (mut body, returned, encoding) =
+        match read_lines_native(file, &path, start_line, line_count) {
+            Ok(read) => read,
+            Err(error) => {
+                return RawResult::error(error);
+            }
+        };
+
+    if returned == 0 {
+        let total = match total_lines.map_or_else(|| count_total_lines(&path), Ok) {
+            Ok(total) => total,
+            Err(error) => return RawResult::error(error),
+        };
+        body.push_str(&describe_no_lines(start_line, total));
+    }
 
     let mut result = lines_result(&path, body, returned, Some("native-rust"));
     if let (Some(label), Some(structured)) = (encoding, result.structured.as_mut()) {
@@ -106,6 +119,14 @@ pub(super) fn lines_item(item: &Value, allow_missing: bool) -> RawResult {
         structured["startLine"] = json!(start_line);
     }
     result
+}
+// 빈 본문의 사유 (파일의 줄 수)
+fn describe_no_lines(start_line: usize, total: usize) -> String {
+    if total == 0 {
+        return "[the file is empty: 0 lines]".to_string();
+    }
+    let noun = if total == 1 { "line" } else { "lines" };
+    format!("[no line {start_line}: the file has {total} {noun}]")
 }
 fn lines_result(path: &Path, body: String, returned: usize, backend: Option<&str>) -> RawResult {
     // The numbered body ships in text once; the previous structured.lines array re-sent every
@@ -274,8 +295,33 @@ fn push_usize(buf: &mut String, value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::plant_missing_paths;
     use crate::tools::fs::make_temp_dir;
 
+    #[test]
+    fn missing_file_names_the_likely_place() {
+        let dir = make_temp_dir("rust-fs-mcp-lines-missing");
+        for (missing, hint) in plant_missing_paths(&dir) {
+            let item = json!({ "path": missing.display().to_string() });
+            let result = lines_item(&item, false);
+            let text = result.content[0]["text"].as_str().unwrap();
+            let start = format!(
+                "Error: Path does not exist: {}; nearest existing folder: {}",
+                missing.display(),
+                dir.display()
+            );
+            assert!(result.is_error);
+            assert!(text.starts_with(&start) && text.contains(&hint), "{text}");
+
+            // allowMissing 은 안내 없음
+            let allowed = lines_item(&item, true);
+            assert_eq!(
+                allowed.content[0]["text"],
+                format!("Missing path: {}", missing.display())
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn read_line_windows_across_buffer_boundaries() {
         let dir = make_temp_dir("rust-fs-mcp-line-windows");
@@ -300,6 +346,55 @@ mod tests {
         let (body, returned, _) = read_lines_native(file, &path, 4, None).unwrap();
         assert_eq!(body, format!("{}:\n4: 마지막 줄", path.display()));
         assert_eq!(returned, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn empty_window_says_how_many_lines_the_file_has() {
+        let dir = make_temp_dir("rust-fs-mcp-lines-past-end");
+        let utf16: Vec<u8> = "\u{FEFF}a\r\nb\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let three = "[no line 9: the file has 3 lines]";
+        let cases: [(&str, &[u8], Value, &str); 6] = [
+            ("three.txt", b"a\nb\nc", json!({ "start_line": 9 }), three),
+            (
+                "ended.txt",
+                b"a\r\nb\r\nc\r\n",
+                json!({ "start_line": 9, "line_count": 2 }),
+                three,
+            ),
+            (
+                "one.txt",
+                b"a\n",
+                json!({ "start_line": 2 }),
+                "[no line 2: the file has 1 line]",
+            ),
+            (
+                "wide.txt",
+                &utf16,
+                json!({ "start_line": 3 }),
+                "[no line 3: the file has 2 lines]",
+            ),
+            ("empty.txt", b"", json!({}), "[the file is empty: 0 lines]"),
+            (
+                "tail.txt",
+                b"",
+                json!({ "tail_lines": 3 }),
+                "[the file is empty: 0 lines]",
+            ),
+        ];
+        for (name, bytes, mut item, note) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            item["path"] = json!(path.display().to_string());
+            let read = lines_item(&item, false);
+            assert!(!read.is_error, "{read:?}");
+            assert_eq!(
+                read.content[0]["text"],
+                format!("{}:\n{note}", path.display())
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

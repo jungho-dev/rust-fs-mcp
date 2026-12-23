@@ -15,21 +15,22 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error as StdError;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use wreq::header::{HeaderMap, HeaderValue};
+use futures_util::future::{Either, select};
+use wreq::header::HeaderValue;
 use wreq::redirect::Policy as RedirectPolicy;
 use wreq::retry::Policy as RetryPolicy;
 use wreq::{Client, NoProxy, Proxy};
 use wreq_util::{Emulation as UtilEmulation, Platform};
 
-use super::challenge::detect_challenge;
 use super::http::{
-    FetchMeta, FetchOptions, FetchedPage, MAX_ALLOWED_BYTES, MAX_RESET_RETRIES, UrlParts,
-    agent_cache_key, body_limit_error, classify_detail, resolve_and_check, resolve_url,
-    sanitize_detail,
+    BodySink, FetchMeta, FetchOptions, FetchWatch, FetchedPage, LoopbackScope, MAX_ALLOWED_BYTES,
+    MAX_RESET_RETRIES, UrlParts, agent_cache_key, body_limit_error, classify_detail,
+    redirect_target, remaining_budget, resolve_and_check, sanitize_detail,
 };
 use super::profile::{HeaderSource, Profile, ResolvedHeaders, profile_headers, resolve_headers};
 
@@ -73,6 +74,7 @@ fn shared_cookie_jar() -> Arc<wreq::cookie::Jar> {
 
 // 2. Client cache -------------------------------------------------------------
 static CLIENT_CACHE: OnceLock<Mutex<ClientCache>> = OnceLock::new();
+const FIRST_TLS_WAIT: Duration = Duration::from_secs(3);
 const MAX_CACHED_CLIENTS: usize = 32;
 #[derive(Default)]
 struct ClientCache {
@@ -174,7 +176,10 @@ pub(super) fn http_fetch(
     allow_private: bool,
 ) -> Result<FetchedPage, String> {
     let config = TransportConfig::from_settings();
-    runtime().block_on(fetch_page(url, opts, allow_private, &config))
+    run_watched(
+        opts.timeout_ms,
+        fetch_page(url, opts, allow_private, &config),
+    )
 }
 pub(super) fn http_post_form(
     url: &str,
@@ -184,14 +189,10 @@ pub(super) fn http_post_form(
     allow_private: bool,
 ) -> Result<FetchedPage, String> {
     let config = TransportConfig::from_settings();
-    runtime().block_on(post_form_page(
-        url,
-        form,
-        referer,
-        opts,
-        allow_private,
-        &config,
-    ))
+    run_watched(
+        opts.timeout_ms,
+        post_form_page(url, form, referer, opts, allow_private, &config),
+    )
 }
 pub(super) fn http_fetch_to_writer(
     url: &str,
@@ -200,31 +201,36 @@ pub(super) fn http_fetch_to_writer(
     writer: &mut dyn io::Write,
 ) -> Result<FetchMeta, String> {
     let config = TransportConfig::from_settings();
-    runtime().block_on(fetch_to_writer_page(
-        url,
-        opts,
-        allow_private,
-        &config,
-        writer,
-    ))
+    run_watched(
+        opts.timeout_ms,
+        fetch_to_writer_page(url, opts, allow_private, &config, writer),
+    )
+}
+// 취소·만료 시 future 를 버려 요청을 중단한다.
+fn run_watched<T>(
+    timeout_ms: u64,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let watch = FetchWatch::start(timeout_ms);
+    runtime().block_on(async {
+        let expiry = async {
+            loop {
+                match watch.wait_slice() {
+                    Ok(slice) => tokio::time::sleep(slice).await,
+                    Err(error) => return error,
+                }
+            }
+        };
+        match select(std::pin::pin!(work), std::pin::pin!(expiry)).await {
+            Either::Left((Ok(value), _)) => Ok(value),
+            // 만료와 겹친 하위 오류는 제한 시간 오류로 통일
+            Either::Left((Err(error), _)) => watch.wait_slice().and(Err(error)),
+            Either::Right((error, _)) => Err(error),
+        }
+    })
 }
 
 // 4. Fetch pipeline -----------------------------------------------------------
-fn remaining_budget(
-    deadline: Option<Instant>,
-    timeout_ms: u64,
-) -> Result<Option<Duration>, String> {
-    match deadline {
-        Some(deadline) => {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(format!("Fetch exceeded total timeout of {timeout_ms}ms"));
-            }
-            Ok(Some(remaining))
-        }
-        None => Ok(None),
-    }
-}
 async fn fetch_page(
     url: &str,
     opts: &FetchOptions,
@@ -258,8 +264,7 @@ async fn fetch_page_once(
 ) -> Result<FetchedPage, String> {
     let (response, final_url) =
         fetch_final(url, opts, allow_private, config, resolved, deadline).await?;
-    let buffered = read_buffered(response, opts.max_bytes).await?;
-    Ok(page_from(buffered, final_url))
+    read_page(response, final_url, opts.max_bytes).await
 }
 async fn post_form_page(
     url: &str,
@@ -269,7 +274,7 @@ async fn post_form_page(
     allow_private: bool,
     config: &TransportConfig,
 ) -> Result<FetchedPage, String> {
-    let (parts, addrs) = resolve_and_check(url, allow_private)?;
+    let (parts, addrs) = resolve_off_thread(url, allow_private).await?;
     let resolved = resolve_headers(config.profile, Some(opts.user_agent.as_str()))?;
     let client = cached_client(config, resolved.profile, &parts, &addrs)?;
     let mut headers = resolved.headers.clone();
@@ -290,12 +295,10 @@ async fn post_form_page(
     if let Some(remaining) = remaining {
         builder = builder.timeout(remaining);
     }
-    let response = builder
-        .send()
+    let response = send_after_first_tls(builder)
         .await
         .map_err(|error| classify_wreq_error(url, &error))?;
-    let buffered = read_buffered(response, opts.max_bytes).await?;
-    Ok(page_from(buffered, url.to_string()))
+    read_page(response, url.to_string(), opts.max_bytes).await
 }
 async fn fetch_final(
     url: &str,
@@ -308,6 +311,7 @@ async fn fetch_final(
     let mut current = url.trim().to_string();
     let mut redirects = 0u32;
     let mut visited: HashSet<String> = HashSet::new();
+    let mut scope = LoopbackScope::default();
     loop {
         if !visited.insert(current.clone()) {
             return Err(format!(
@@ -315,28 +319,63 @@ async fn fetch_final(
                 opts.max_redirects
             ));
         }
-        let response = fetch_hop(&current, opts, allow_private, config, resolved, deadline).await?;
-        let status = response.status().as_u16();
-        if (300..400).contains(&status) && status != 304 {
-            let location = response
-                .headers()
-                .get("location")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string);
-            if let Some(location) = location {
-                if redirects >= opts.max_redirects {
-                    return Err(format!(
-                        "Too many HTTP redirects (> {})",
-                        opts.max_redirects
-                    ));
-                }
-                current = resolve_url(&current, &location);
-                redirects += 1;
-                continue;
-            }
+        let response = fetch_hop(
+            &current,
+            opts,
+            allow_private,
+            config,
+            resolved,
+            deadline,
+            &mut scope,
+        )
+        .await?;
+        let Some(target) =
+            redirect_target(&current, response.status().as_u16(), response.headers())
+        else {
+            return Ok((response, current));
+        };
+        if redirects >= opts.max_redirects {
+            return Err(format!(
+                "Too many HTTP redirects (> {})",
+                opts.max_redirects
+            ));
         }
-        return Ok((response, current));
+        // 쿠키가 바뀐 뒤의 재방문은 반복이 아님
+        if response.headers().contains_key("set-cookie") {
+            visited.clear();
+        }
+        current = target;
+        redirects += 1;
     }
+}
+// 블로킹 DNS 조회를 분리해 제한 시간·취소가 바로 먹게 한다.
+async fn resolve_off_thread(
+    url: &str,
+    allow_private: bool,
+) -> Result<(UrlParts, Vec<SocketAddr>), String> {
+    let url = url.to_string();
+    tokio::task::spawn_blocking(move || resolve_and_check(&url, allow_private))
+        .await
+        .map_err(|error| format!("Failed to resolve the host: {error}"))?
+}
+// BoringSSL의 정적 잠금(winpthreads)은 첫 사용이 여러 스레드에서 겹치면 abort로 서버 전체를 끝낸다.
+// 첫 연결 하나가 끝날 때까지 나머지는 기다리되, 응답 없는 첫 호스트에 묶이지 않게 상한을 둔다.
+async fn send_after_first_tls(
+    builder: wreq::RequestBuilder,
+) -> Result<wreq::Response, wreq::Error> {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static READY: AtomicBool = AtomicBool::new(false);
+    if READY.load(Ordering::Acquire) {
+        return builder.send().await;
+    }
+    let turn = tokio::time::timeout(FIRST_TLS_WAIT, TURN.lock()).await;
+    if READY.load(Ordering::Acquire) {
+        drop(turn);
+        return builder.send().await;
+    }
+    let outcome = builder.send().await;
+    READY.store(true, Ordering::Release);
+    outcome
 }
 async fn fetch_hop(
     current: &str,
@@ -345,8 +384,10 @@ async fn fetch_hop(
     config: &TransportConfig,
     resolved: &ResolvedHeaders,
     deadline: Option<Instant>,
+    scope: &mut LoopbackScope,
 ) -> Result<wreq::Response, String> {
-    let (parts, addrs) = resolve_and_check(current, allow_private)?;
+    let (parts, addrs) = resolve_off_thread(current, allow_private).await?;
+    scope.admit(&parts.host, &addrs)?;
     let client = cached_client(config, resolved.profile, &parts, &addrs)?;
     let mut resets = 0u32;
     loop {
@@ -358,7 +399,7 @@ async fn fetch_hop(
         if let Some(remaining) = remaining {
             builder = builder.timeout(remaining);
         }
-        let outcome = builder.send().await;
+        let outcome = send_after_first_tls(builder).await;
         match outcome {
             Err(error) if is_reset_error(&error) => {
                 if resets < MAX_RESET_RETRIES {
@@ -386,97 +427,45 @@ async fn fetch_to_writer_page(
     let resolved = resolve_headers(config.profile, Some(opts.user_agent.as_str()))?;
     let (response, final_url) =
         fetch_final(url, opts, allow_private, config, &resolved, deadline).await?;
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    let content_type = content_type_of(&headers);
-    let max_bytes = opts.max_bytes.min(MAX_ALLOWED_BYTES);
-    if let Some(length) = response.content_length()
-        && length > max_bytes
-    {
-        return Err(body_limit_error(max_bytes, "body exceeds limit"));
-    }
-    let mut total = 0u64;
-    let mut stream = std::pin::pin!(response.bytes_stream());
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|error| body_limit_error(max_bytes, &sanitize_detail(&error.to_string())))?;
-        let Some(next_total) = total.checked_add(chunk.len() as u64) else {
-            return Err(body_limit_error(max_bytes, "body exceeds limit"));
-        };
-        if next_total > max_bytes {
-            return Err(body_limit_error(max_bytes, "body exceeds limit"));
-        }
-        writer.write_all(chunk.as_ref()).map_err(|error| {
-            format!("Failed to read response body (limit {max_bytes} bytes): {error}")
-        })?;
-        total = next_total;
-    }
-    Ok(FetchMeta {
-        status,
-        content_type,
-        final_url,
-        bytes: total,
-    })
+    stream_body(response, final_url, opts.max_bytes, writer).await
 }
 
 // 5. Response reading / classification ----------------------------------------
-struct BufferedResponse {
-    status: u16,
-    content_type: String,
-    headers: HeaderMap,
-    body: Vec<u8>,
-}
-async fn read_buffered(
+async fn stream_body(
     response: wreq::Response,
-    raw_max_bytes: u64,
-) -> Result<BufferedResponse, String> {
+    final_url: String,
+    max_bytes: u64,
+    writer: &mut dyn io::Write,
+) -> Result<FetchMeta, String> {
     let status = response.status().as_u16();
     let headers = response.headers().clone();
-    let content_type = content_type_of(&headers);
-    let max_bytes = raw_max_bytes.min(MAX_ALLOWED_BYTES);
-    if let Some(length) = response.content_length()
-        && length > max_bytes
-    {
-        return Err(body_limit_error(max_bytes, "body exceeds limit"));
-    }
-    let mut body = Vec::new();
-    let mut total = 0u64;
+    let mut sink = BodySink::open(writer, max_bytes, &headers)?;
     let mut stream = std::pin::pin!(response.bytes_stream());
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|error| body_limit_error(max_bytes, &sanitize_detail(&error.to_string())))?;
-        let Some(next_total) = total.checked_add(chunk.len() as u64) else {
-            return Err(body_limit_error(max_bytes, "body exceeds limit"));
-        };
-        if next_total > max_bytes {
-            return Err(body_limit_error(max_bytes, "body exceeds limit"));
-        }
-        body.extend_from_slice(chunk.as_ref());
-        total = next_total;
+        let chunk = chunk.map_err(|error| {
+            body_limit_error(
+                max_bytes.min(MAX_ALLOWED_BYTES),
+                &sanitize_detail(&error.to_string()),
+            )
+        })?;
+        sink.push(chunk.as_ref())?;
     }
-    Ok(BufferedResponse {
-        status,
-        content_type,
-        headers,
+    Ok(sink.finish(status, &headers, final_url))
+}
+async fn read_page(
+    response: wreq::Response,
+    final_url: String,
+    max_bytes: u64,
+) -> Result<FetchedPage, String> {
+    let mut body = Vec::new();
+    let meta = stream_body(response, final_url, max_bytes, &mut body).await?;
+    Ok(FetchedPage {
+        status: meta.status,
+        content_type: meta.content_type,
         body,
+        final_url: meta.final_url,
+        challenge: meta.challenge,
     })
-}
-fn content_type_of(headers: &HeaderMap) -> String {
-    headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string()
-}
-fn page_from(buffered: BufferedResponse, final_url: String) -> FetchedPage {
-    let challenge = detect_challenge(buffered.status, &buffered.headers, &buffered.body);
-    FetchedPage {
-        status: buffered.status,
-        content_type: buffered.content_type,
-        body: buffered.body,
-        final_url,
-        challenge,
-    }
 }
 fn classify_wreq_error(url: &str, error: &wreq::Error) -> String {
     let hint = error.is_timeout() || error.is_connect() || error.is_dns();
@@ -921,7 +910,7 @@ mod tests {
         let target_addr = target.local_addr().unwrap();
         let config = test_config(false);
         for url in [
-            "http://192.168.1.115:63224\\@example.com/".to_string(),
+            "http://192.168.1.1:8080\\@example.com/".to_string(),
             format!("http://{target_addr}\\@example.com/"),
             format!("http://LOCALHOST:{}\\@example.com/", target_addr.port()),
             format!("http://LOCALHOST:{}/a b", target_addr.port()),
@@ -1535,22 +1524,23 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed = listener.local_addr().unwrap();
         drop(listener);
-        let url = format!("http://user:dummy-secretpass@{closed}/");
+        // 주소에 로그인 정보가 든 글자를 소스에 남기지 않는다
+        let login = "dummy:dummy";
+        let url = format!("http://{login}@{closed}/");
         let opts = FetchOptions {
-            user_agent: "SecretAgent/9.9".into(),
+            user_agent: "DummyAgent/9.9".into(),
             ..FetchOptions::default()
         };
         let error = runtime()
             .block_on(fetch_page(&url, &opts, false, &test_config(false)))
             .unwrap_err();
-        assert!(!error.contains("secretpass"), "{error}");
-        assert!(!error.contains("user:dummy"), "{error}");
-        assert!(!error.contains("SecretAgent"), "{error}");
+        assert!(!error.contains(login), "{error}");
+        assert!(!error.contains("DummyAgent"), "{error}");
         assert!(error.contains("http://***@"), "{error}");
 
         let (url, server) = serve(2, |index, _| {
             match index {
-            0 => b"HTTP/1.1 200 OK\r\nSet-Cookie: s4leak=secretcookie; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            0 => b"HTTP/1.1 200 OK\r\nSet-Cookie: s4leak=dummycookie; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
             _ => {
                 let body = "z".repeat(2048);
                 text_response("200 OK", "text/plain", &body)
@@ -1563,7 +1553,7 @@ mod tests {
             .unwrap();
         let opts = FetchOptions {
             max_bytes: 1024,
-            user_agent: "SecretAgent/9.9".into(),
+            user_agent: "DummyAgent/9.9".into(),
             ..FetchOptions::default()
         };
         let error = runtime()
@@ -1571,16 +1561,18 @@ mod tests {
             .unwrap_err();
         server.join().unwrap();
         assert!(error.contains("maxBytes"), "{error}");
-        assert!(!error.contains("secretcookie"), "{error}");
-        assert!(!error.contains("SecretAgent"), "{error}");
+        assert!(!error.contains("dummycookie"), "{error}");
+        assert!(!error.contains("DummyAgent"), "{error}");
         assert_eq!(
-            sanitize_detail("proxy connect error: http://proxyuser:dummy-proxypass@127.0.0.1:8080"),
+            sanitize_detail(&format!(
+                "proxy connect error: http://{login}@127.0.0.1:8080"
+            )),
             "proxy connect error: http://***@127.0.0.1:8080"
         );
 
         let bad_proxy = TransportConfig {
             profile: Profile::Chrome149,
-            proxy: Some("http://proxyuser:dummy-proxypass@[bad".into()),
+            proxy: Some(format!("http://{login}@[bad")),
             identity_retry: false,
         };
         let error = runtime()
@@ -1592,8 +1584,7 @@ mod tests {
             ))
             .unwrap_err();
         assert!(error.contains("Invalid web proxy URL"), "{error}");
-        assert!(!error.contains("proxypass"), "{error}");
-        assert!(!error.contains("proxyuser"), "{error}");
+        assert!(!error.contains(login), "{error}");
     }
 
     #[test]

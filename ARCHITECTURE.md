@@ -5,65 +5,74 @@
 ```markdown
 rust-fs-mcp/
 ├── src/
-│   ├── main.rs : binary entry, starts the stdio server or the --isolated-worker job runner
+│   ├── main.rs : binary entry, starts the stdio server or an --isolated-worker process
 │   ├── lib.rs : public facade for the core, protocol, and tools modules
 │   ├── protocol/
 │   │   ├── mod.rs : protocol module gateway, protocol::server re-export
 │   │   ├── jsonrpc/
 │   │   │   ├── mod.rs : JSON-RPC transport gateway
-│   │   │   └── server.rs : JSON-RPC line loop, version negotiation, ping, concurrent tools/call dispatch, notifications/cancelled
+│   │   │   ├── server.rs : JSON-RPC line loop, version negotiation, ping, concurrent tools/call dispatch with a bounded waiting queue, an error reply for a panicking tool, notifications/cancelled, exit after stdin closes
+│   │   │   ├── panic_tests.rs : a panicking tool gets an error reply, the server keeps running, the release profile unwinds
+│   │   │   └── stdio_tests.rs : exit after stdin closes, array calls, and memory of large lines
 │   │   └── catalog/
 │   │       ├── mod.rs : tool catalog gateway
-│   │       └── tools.rs : tool names, titles, input schemas, annotations, always-load set, proc-list on Windows only, sqlite-query always listed, mysql-query and redis-command listed only when configured
+│   │       └── tools.rs : tool names, titles, input schemas, published schemas without rarely sent keys, annotations, always-load set minus [tools] defer, proc-list on Windows only, sqlite-query always listed, mysql-query and redis-command listed only when configured
 │   ├── tools/
 │   │   ├── mod.rs : tool-name dispatcher, legacy module aliases
 │   │   ├── args/
 │   │   │   ├── mod.rs : argument domain gateway
-│   │   │   ├── arg_shape.rs : argument-shape absorption before dispatch
+│   │   │   ├── arg_shape.rs : argument-shape repair and schema check of every call before dispatch
+│   │   │   ├── arg_check.rs : field checks against the input schema, closest-key hints, value conversion
+│   │   │   ├── dispatch_tests.rs : wrong keys, types, and shapes for every catalog tool
 │   │   │   └── common.rs : argument readers and path rules shared by all domains
 │   │   ├── fs/
 │   │   │   ├── mod.rs : fs domain gateway, cross-handler tests
 │   │   │   ├── read.rs : file-read, encodings, images (converted and downscaled through convert.rs), PDF text, isUrl reads
 │   │   │   ├── lines.rs : file-read-line-range
-│   │   │   ├── write.rs : file-write, atomic temp-file writer
-│   │   │   ├── dir.rs : dir-create, dir-list, exclude patterns
-│   │   │   ├── path_ops.rs : path-copy, path-move, path-remove, path-stat
+│   │   │   ├── write.rs : file-write, atomic commit that keeps links, permissions, and attributes, changed-on-disk check
+│   │   │   ├── dir.rs : dir-create, dir-list, links shown but not entered, exclude patterns
+│   │   │   ├── path_ops.rs : path-copy, path-move with staged moves across volumes that keep read-only items, path-remove, path-stat
 │   │   │   ├── edit.rs : file-edit, file-edit-lines, dryRun previews
+│   │   │   ├── edit_hint.rs : nearest-text hint and ready retry when old_string is not found
 │   │   │   ├── replace.rs : file-replace, sd-style regex, literal, and ast rewrites, all-or-nothing writes, edit spans for large-file diffs
 │   │   │   ├── compare.rs : file-diff, git-free unified diff
 │   │   │   ├── convert.rs : PDF text through pdftotext and non-web images to WebP through magick, no shell
-│   │   │   └── shared.rs : item readers, touched-path extractors, per-path write locks
+│   │   │   └── shared.rs : item readers, touched-path extractors, write locks per real file across servers
 │   │   ├── search/
-│   │   │   ├── mod.rs : fs-search handler, engine choice, match-line totalCount
+│   │   │   ├── mod.rs : fs-search handler, engine choice, match-line totalCount, notes on what was not searched
 │   │   │   ├── matcher.rs : regex and fancy-regex matchers, smart-case
-│   │   │   ├── walk.rs : parallel walk, grep sink, budgets, match-line count
-│   │   │   ├── find.rs : path-find, fd-style name, type, size, and time filters
-│   │   │   ├── ast.rs : ast-grep CLI rewrite edits for file-replace mode "ast"
+│   │   │   ├── walk.rs : parallel walk in path order, grep sink, budgets, match-line count, record of skipped items
+│   │   │   ├── find.rs : path-find, fd-style name, type, size, and time filters, glob reading of patterns, second look at the skipped entries when nothing matched
+│   │   │   ├── passed.rs : path-find walk filter, record of the hidden and default-excluded entries it passed over
+│   │   │   ├── ast.rs : ast-grep CLI rewrite edits for file-replace mode "ast", lang for any extension
 │   │   │   └── tests.rs : fs-search end-to-end tests
 │   │   ├── git/
 │   │   │   ├── mod.rs : git domain gateway
-│   │   │   ├── repo.rs : git CLI runner, ancestor-walk toplevel resolution, cache
+│   │   │   ├── repo.rs : git CLI runner, ancestor-walk toplevel resolution with rev-parse fallback, detached work trees read-only
+│   │   │   ├── scope.rs : names read from the requested folder, pathspecs
 │   │   │   ├── worktree.rs : git-status, git-add
-│   │   │   ├── commit.rs : git-commit, git-amend, message checks
+│   │   │   ├── commit.rs : git-commit, git-amend, message checks, messagePath without its BOM
+│   │   │   ├── content.rs : git output that carries file contents, UTF-8 or EUC-KR/CP949 decoding per file
 │   │   │   └── inspect.rs : git-diff, git-show
 │   │   ├── web/
 │   │   │   ├── mod.rs : web domain gateway, shared field readers
-│   │   │   ├── search.rs : web-search
-│   │   │   ├── fetch.rs : web-fetch
+│   │   │   ├── search.rs : web-search, engine choice, page reads for fetchTop
+│   │   │   ├── fetch.rs : web-fetch, fallback and page completion, notes on nearly empty pages, cached text for offset
 │   │   │   ├── extract.rs : web-extract
-│   │   │   └── download.rs : download-to-file
+│   │   │   └── download.rs : download-to-file, removal of temporary files a killed server left
 │   │   ├── sys/
 │   │   │   ├── mod.rs : system tool domain gateway
-│   │   │   └── proc.rs : proc-list, fixed System32 tasklist.exe, name and PID filters, Windows only
+│   │   │   └── proc.rs : proc-list, in-process process table through wtsapi32, name and PID filters, first line with the listed and matching counts, Windows only
 │   │   ├── sql/
 │   │   │   ├── mod.rs : sql domain gateway
 │   │   │   ├── query.rs : mysql-query handler, row and time limits capped by the config
-│   │   │   ├── gate.rs : read-only statement gate
-│   │   │   ├── session.rs : one cached connection, READ ONLY transaction, time limit, KILL QUERY on timeout
+│   │   │   ├── gate.rs : read-only statement gate, blocked functions that wait, lock, or change server state
+│   │   │   ├── session.rs : one cached connection, READ ONLY transaction, one deadline per call, KILL QUERY on timeout or cancel
 │   │   │   └── render.rs : result rows as JSON objects
 │   │   ├── sqlite/
 │   │   │   ├── mod.rs : sqlite domain gateway
 │   │   │   ├── query.rs : sqlite-query handler on bundled SQLite (rusqlite, compiled from C), connection per call, interrupt watchdog for time limit and cancel, optional transaction wrap, row and time limits
+│   │   │   ├── guard.rs : lock waits that end at the deadline or on cancel, refusal of read-only VACUUM and process-wide PRAGMA values
 │   │   │   ├── params.rs : params and namedParams binding
 │   │   │   └── render.rs : result rows as JSON objects, BLOB as hex
 │   │   └── redis/
@@ -78,18 +87,21 @@ rust-fs-mcp/
 │       │   ├── mod.rs : tool-call plumbing gateway
 │       │   ├── args_ref.rs : args_path argument indirection
 │       │   ├── batch.rs : batch runners, worker pool, batch result format
+│       │   ├── budget.rs : one deadline and cancel flag for database waits
 │       │   ├── cancel.rs : tools/call cancel registry, per-thread cancel scope
 │       │   └── response.rs : RawResult, response envelope, per-host output budget
 │       ├── config/
 │       │   ├── mod.rs : config gateway
 │       │   ├── paths.rs : home expansion, path normalization
-│       │   ├── settings.rs : config.toml loader ([output], [web], [mysql], [redis])
+│       │   ├── nearby.rs : nearest folder and closest names for a path that does not exist, shared by all file, search, and git tools
+│       │   ├── settings.rs : config.toml loader ([output], [web], [tools], [mysql], [redis])
 │       │   ├── redis.rs : [redis] and [redis.<name>] targets, key defaults, name rules
 │       │   └── client.rs : MCP host detection, per-host result policy
 │       ├── process/
 │       │   ├── mod.rs : child-process gateway
-│       │   ├── external.rs : git, ast-grep, tasklist, pdftotext, and magick spawn with timeouts, binary resolution, raw-byte output
-│       │   └── isolate.rs : kill-able worker process for fancy-regex jobs, one idle standby worker
+│       │   ├── external.rs : git, ast-grep, pdftotext, and magick runs with timeouts and cancel, binary resolution, raw-byte output
+│       │   ├── tree.rs : one external tool with everything it starts, Job Object on Windows and process group elsewhere, git stops without lock files
+│       │   └── isolate.rs : kill-able worker process for fancy-regex jobs, one idle standby worker, guard process that ends a tool when the server is killed
 │       ├── redis/
 │       │   ├── mod.rs : RESP2 client gateway
 │       │   ├── connection.rs : plain TCP connection, AUTH, SELECT, one command per round trip, redirects returned
@@ -114,17 +126,32 @@ rust-fs-mcp/
 │       │   └── encoding.rs : UTF-16 and EUC-KR/CP949 decode and re-encode
 │       └── web/
 │           ├── mod.rs : web layer gateway
-│           ├── challenge.rs : bot-challenge detection from response headers and challenge bodies
-│           ├── fallback.rs : Wayback Machine snapshot fallback for challenged pages
+│           ├── browser.rs : short headless run of an installed Chromium-based browser with an empty profile
+│           ├── challenge.rs : detection of bot challenges, CAPTCHA pages, JavaScript checks, and login pages a redirect leads to
+│           ├── devtools.rs : small Chrome DevTools Protocol client over one loopback WebSocket
+│           ├── fallback.rs : steps for refused or script-only pages, second client identity, installed browser when [web] browser is on, Wayback Machine snapshot
+│           ├── gate.rs : loopback filter proxy that applies the SSRF check to a started browser
+│           ├── host_memory.rs : five-minute memory of the step that worked per host and the refusals per page
 │           ├── http.rs : HTTP client, SSRF guard, RFC 3986 URL resolution
 │           ├── profile.rs : Chrome 148/149 profiles (emulation, Windows header set, custom User-Agent matching, CR/LF/NUL rejection)
 │           ├── wreq_transport.rs : default wreq transport (browser emulation, coherent headers, cookie jar, decompression, streaming body cap, proxy, identity retry, sanitized errors)
-│           ├── search.rs : Google Programmable Search element client, DuckDuckGo HTML fallback
-│           └── html.rs : HTML tree builder, text, markdown, links, and readability converters
+│           ├── search/
+│           │   ├── mod.rs : engine order, time split, pauses for refusing or unreachable engines
+│           │   ├── google.rs : Google Programmable Search element client
+│           │   ├── duckduckgo.rs : DuckDuckGo HTML page through a form POST
+│           │   ├── yandex.rs : Yandex site-search page in whole-web mode, main search page second
+│           │   └── seznam.rs : Seznam result page
+│           ├── html.rs : text, markdown, links, and readability converters
+│           ├── dom.rs : HTML tree builder, streamed template parts moved to their place
+│           └── entities.rs : HTML character references
 ├── tests/
-│   ├── tool_matrix.rs : calls every catalog tool through dispatch
+│   ├── tool_matrix.rs : calls every always-listed catalog tool through dispatch
 │   ├── isolation.rs : runaway fancy-regex kill and worker crash checks against the real binary
-│   └── performance.rs : ignored local timing workload
+│   ├── process_cleanup.rs : no process or git lock file left after a cancelled call, a closed stdin, or a killed server
+│   ├── web_runtime.rs : web tools of the real binary against loopback servers, profile headers, SSRF rejection, unreadable and login pages, failed downloads
+│   ├── sqlite_query.rs : sqlite-query against real database files, transactions, lock waits, cancel, read-only and row limits
+│   ├── performance.rs : ignored local timing workload
+│   └── fixtures/web-search/ : saved Yandex and Seznam result pages for the parser tests
 ├── bench/
 │   └── results/ : benchmark result snapshots
 ├── docs/
@@ -132,18 +159,22 @@ rust-fs-mcp/
 │   ├── codex/FS.md : Codex routing guide
 │   ├── copilot/FS.md : GitHub Copilot routing guide
 │   ├── gemini/FS.md : Gemini CLI routing guide
-│   └── opencode/FS.md : OpenCode routing guide
+│   ├── opencode/FS.md : OpenCode routing guide
+│   └── config.example.toml : annotated config.toml template with every key
 ├── .github/workflows/
 │   ├── ci.yml : fmt, clippy, build, test per target, no-default-features check, MSRV 1.98 check
 │   └── release.yml : per-target release archives and checksums
 ├── .cargo/config.toml : vendor source replacement, local linker, build environment (libclang, CMake/Ninja, C++ runtime), test environment isolation
 ├── .cmd/
-│   ├── build.cmd : Windows release deploy, Authenticode signing
+│   ├── build.cmd : Windows release deploy, build and Authenticode signing in staging, then swap of the live binary
 │   ├── publish.cmd : crates.io publish
+│   ├── fp-report.cmd : launcher for fp-report.ps1
+│   ├── fp-report.ps1 : antivirus false-positive evidence bundle for the release exe
 │   └── sign.ps1 : release exe signing (company or local cert)
 ├── assets/icon/ : app icon (rust-fs-mcp.webp and -small.webp masters, build_icon.py, generated rust-fs-mcp.ico)
-├── build.rs : Windows icon, VERSIONINFO and manifest, libunwind.dll copy for gnullvm
-├── Cargo.toml : package metadata, dependencies, features (default web-wreq: wreq with stream, wreq-util, tokio, futures-util)
-├── README.md : usage guide
+├── build.rs : Windows icon, VERSIONINFO and manifest, static C++ runtime for gnullvm so the exe needs no extra DLL
+├── Cargo.toml : package metadata, dependencies, features (default web-wreq: wreq with stream, wreq-util, tokio, futures-util), release profile that unwinds on a panic
+├── README.md : usage guide (Korean: README-ko.md)
+├── ARCHITECTURE.md : source tree (Korean: ARCHITECTURE-ko.md)
 └── LICENSE.md : Apache-2.0
 ```

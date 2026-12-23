@@ -2,23 +2,25 @@
 //! tools::fs::path_ops
 //!
 //! path-copy / path-move / path-remove / path-stat handlers.
-//! path-move falls back to copy + remove-source when rename cannot cross volumes.
+//! path-move never replaces a destination without force, and across volumes it stages a full copy before the source goes.
+//! Links are handled as links: removing one keeps its target, and a skipped or refused link is always named.
+//! Shares and FAT volumes refuse to delete read-only entries, so a refusal is retried with read-only lifted.
 //!
 
 use super::shared::{ensure_parent_dir, path_touched, transfer_touched};
 use crate::core::batch::{
     STAT_PLAN, create_batch_response, run_batch_mutation, run_batch_parallel,
 };
-use crate::core::config::{ensure_path_allowed, target_path};
+use crate::core::config::{describe_nearby, ensure_path_allowed, target_path};
 use crate::core::encoding::{decode_bytes, has_utf16_bom, looks_utf16_prefix};
 use crate::core::response::RawResult;
 use crate::core::sql::Sha256;
-use crate::tools::args::common::bool_field;
+use crate::tools::args::common::{bool_field, readable_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // 0-1. Content scan -----------------------------------------------------------
 // path-stat lines/hash: 64 KiB 청크 한 번 스트리밍, 첨 8 KiB NUL 이면 바이너리
@@ -102,6 +104,24 @@ impl NewlineCounter {
     }
 }
 
+// 0-2. Tree listing -----------------------------------------------------------
+// 경로가 없다는 뜻의 오류 종류
+const ABSENT_KINDS: [std::io::ErrorKind; 3] = [
+    std::io::ErrorKind::NotFound,
+    std::io::ErrorKind::NotADirectory,
+    std::io::ErrorKind::InvalidFilename,
+];
+const NAMED_LINKS_MAX: usize = 20;
+const DESTINATION_EXISTS: &str = "destination exists; set force: true to replace it";
+
+// 복사 전 트리 목록 (루트 기준 상대 경로, 링크는 따라가지 않음)
+#[derive(Default, PartialEq)]
+struct TreeListing {
+    dirs: Vec<PathBuf>,
+    files: Vec<(PathBuf, u64, Option<SystemTime>)>,
+    links: Vec<PathBuf>,
+}
+
 // 1. Path tools ---------------------------------------------------------------
 pub fn handle_path_copy(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
@@ -166,57 +186,63 @@ fn copy_item(item: &Value) -> RawResult {
         return RawResult::error("destination must be a string");
     };
 
-    let source = match ensure_path_allowed(source) {
+    let source = match readable_path(source) {
         Ok(path) => path,
         Err(error) => return RawResult::error(error),
     };
-    let Ok(source_meta) = fs::metadata(&source) else {
-        return RawResult::error(format!("Path does not exist: {}", source.display()));
+    let from = literal_path(&source);
+    let source_meta = match fs::metadata(&from) {
+        Ok(metadata) => metadata,
+        Err(error) => return RawResult::error(describe_unreachable(&source, &error)),
     };
     let destination = match target_path(destination) {
         Ok(path) => path,
         Err(error) => return RawResult::error(error),
     };
+    let to = literal_path(&destination);
     let recursive = bool_field(item, "recursive", false);
     let force = bool_field(item, "force", false);
-    if destination.exists() && !force {
+    let occupied = fs::symlink_metadata(&to).is_ok();
+    if occupied && !force {
         return RawResult::error(format!("Destination exists: {}", destination.display()));
     }
-    let result = if source_meta.is_dir() {
-        if !recursive {
-            return RawResult::error("recursive must be true to copy a directory");
-        }
-        // 자기 하위 복사 차단 (무한 재귀)
-        let source_root = fs::canonicalize(&source).unwrap_or_else(|_| source.clone());
-        let nests_in_source = destination
+    if source_meta.is_dir() && !recursive {
+        return RawResult::error("recursive must be true to copy a directory");
+    }
+    // 자기 자신·하위 복사 차단
+    let source_root = fs::canonicalize(&from).unwrap_or_else(|_| from.clone());
+    let nests_in_source = (source_meta.is_dir() || occupied)
+        && to
             .ancestors()
             .find_map(|ancestor| fs::canonicalize(ancestor).ok())
             .is_some_and(|existing| existing.starts_with(&source_root));
-        if nests_in_source {
-            return RawResult::error(format!(
-                "Cannot copy a directory into itself: {} -> {}",
-                source.display(),
-                destination.display()
-            ));
-        }
-        copy_dir_recursive(&source, &destination)
-    } else {
-        if let Err(error) = ensure_parent_dir(&destination) {
-            return RawResult::error(error);
-        }
-        fs::copy(&source, &destination)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    };
+    if nests_in_source {
+        return RawResult::error(format!(
+            "Cannot copy a path into itself: {} -> {}",
+            source.display(),
+            destination.display()
+        ));
+    }
+    if let Err(error) = ensure_parent_dir(&destination) {
+        return RawResult::error(error);
+    }
 
+    let result = list_tree(&source_root)
+        .and_then(|listing| copy_tree(&source_root, &to, &listing).map(|()| listing.links));
     match result {
-        Ok(()) => RawResult::structured(
-            format!("Copied {} -> {}", source.display(), destination.display()),
-            json!({
+        Ok(links) => {
+            let mut text = format!("Copied {} -> {}", source.display(), destination.display());
+            let mut structured = json!({
                 "source": source.display().to_string(),
                 "destination": destination.display().to_string()
-            }),
-        ),
+            });
+            // 복사하지 않은 링크
+            if !links.is_empty() {
+                text.push_str(&format!("; links not copied: {}", name_links(&links)));
+                structured["skippedLinks"] = json!(links.len());
+            }
+            RawResult::structured(text, structured)
+        }
         Err(error) => RawResult::error(format!("Failed to copy: {error}")),
     }
 }
@@ -232,8 +258,9 @@ fn move_item(item: &Value) -> RawResult {
         Ok(path) => path,
         Err(error) => return RawResult::error(error),
     };
-    if fs::metadata(&source).is_err() {
-        return RawResult::error(format!("Path does not exist: {}", source.display()));
+    let from = literal_path(&source);
+    if let Err(error) = fs::symlink_metadata(&from) {
+        return RawResult::error(describe_unreachable(&source, &error));
     }
     let destination = match target_path(destination) {
         Ok(path) => path,
@@ -242,11 +269,19 @@ fn move_item(item: &Value) -> RawResult {
     if let Err(error) = ensure_parent_dir(&destination) {
         return RawResult::error(error);
     }
-    let moved = match fs::rename(&source, &destination) {
+    let to = literal_path(&destination);
+    let force = bool_field(item, "force", false);
+    let moved = match rename_without_replace(&from, &to) {
         Ok(()) => Ok(()),
         // rename cannot cross volumes (C: -> D: fails with NOT_SAME_DEVICE / EXDEV),
         // so fall back to copy + remove-source for cross-device moves.
-        Err(error) if is_cross_device(&error) => copy_then_remove(&source, &destination),
+        Err(error) if is_cross_device(&error) => copy_then_remove(&from, &to, force),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && force => {
+            fs::rename(&from, &to).map_err(|error| error.to_string())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(DESTINATION_EXISTS.to_string())
+        }
         Err(error) => Err(error.to_string()),
     };
     match moved {
@@ -257,7 +292,11 @@ fn move_item(item: &Value) -> RawResult {
                 "destination": destination.display().to_string()
             }),
         ),
-        Err(error) => RawResult::error(format!("Failed to move: {error}")),
+        Err(error) => RawResult::error(format!(
+            "Failed to move {} -> {}: {error}",
+            source.display(),
+            destination.display()
+        )),
     }
 }
 fn remove_item(item: &Value) -> RawResult {
@@ -270,22 +309,39 @@ fn remove_item(item: &Value) -> RawResult {
         Err(error) => return RawResult::error(error),
     };
     let force = bool_field(item, "force", false);
-    let Ok(metadata) = fs::metadata(&path) else {
-        if force {
+    let target = literal_path(&path);
+    let file_type = match fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata.file_type(),
+        Err(error) if force && ABSENT_KINDS.contains(&error.kind()) => {
             return RawResult::structured(
                 format!("Already absent: {}", path.display()),
                 json!({ "path": path.display().to_string(), "removed": false }),
             );
         }
-        return RawResult::error(format!("Path does not exist: {}", path.display()));
+        Err(error) => return RawResult::error(describe_unreachable(&path, &error)),
     };
-    let result = if metadata.is_dir() {
-        if !bool_field(item, "recursive", false) {
-            return RawResult::error("recursive must be true to remove a directory");
-        }
-        fs::remove_dir_all(&path)
+    // 폴더 링크는 링크만 제거 (대상 유지)
+    #[cfg(windows)]
+    let is_dir_link = std::os::windows::fs::FileTypeExt::is_symlink_dir(&file_type);
+    #[cfg(not(windows))]
+    let is_dir_link = false;
+    if file_type.is_dir() && !bool_field(item, "recursive", false) {
+        return RawResult::error("recursive must be true to remove a directory");
+    }
+    let before = file_type.is_dir().then(|| list_tree(&target));
+    let result = if file_type.is_dir() {
+        fs::remove_dir_all(&target)
+    } else if is_dir_link {
+        fs::remove_dir(&target)
     } else {
-        fs::remove_file(&path)
+        fs::remove_file(&target)
+    };
+    // 공유와 FAT 계열의 읽기 전용 거부
+    let result = match result {
+        Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
+            list_tree(&target).and_then(|listing| remove_listed(&target, &listing))
+        }
+        result => result.map_err(|error| error.to_string()),
     };
 
     match result {
@@ -293,28 +349,84 @@ fn remove_item(item: &Value) -> RawResult {
             format!("Removed {}", path.display()),
             json!({ "path": path.display().to_string(), "removed": true }),
         ),
-        Err(error) => RawResult::error(format!("Failed to remove {}: {error}", path.display())),
+        Err(error) => {
+            let removed = before.map(|before| describe_removed(&target, before));
+            RawResult::error(format!(
+                "Failed to remove {}: {error}{}",
+                path.display(),
+                removed.unwrap_or_default()
+            ))
+        }
     }
+}
+// 멈춘 폴더 제거가 이미 지운 항목 수 (없으면 빈 문구)
+fn describe_removed(root: &Path, before: Result<TreeListing, String>) -> String {
+    let Ok(before) = before else {
+        return "; part of the tree may already be removed".to_string();
+    };
+    let files = before.files.iter().map(|(relative, _, _)| relative);
+    let entries = files.chain(&before.links).chain(&before.dirs);
+    let total = before.files.len() + before.links.len() + before.dirs.len();
+    let removed = entries
+        .filter(|relative| {
+            fs::symlink_metadata(root.join(relative))
+                .is_err_and(|error| ABSENT_KINDS.contains(&error.kind()))
+        })
+        .count();
+    if removed == 0 {
+        return String::new();
+    }
+    format!(
+        "; {removed} of {total} entries were removed, {} are left",
+        total - removed
+    )
 }
 fn info_item(item: &Value, allow_missing: bool, probe: ContentProbe) -> RawResult {
     let Some(path) = item.get("path").and_then(Value::as_str) else {
         return RawResult::error("path must be a string");
     };
-    let path = match ensure_path_allowed(path) {
+    let path = match readable_path(path) {
         Ok(path) => path,
         Err(error) => return RawResult::error(error),
     };
 
-    let metadata = match fs::metadata(&path) {
+    let target = literal_path(&path);
+    let own_metadata = match fs::symlink_metadata(&target) {
         Ok(metadata) => metadata,
-        Err(_) if allow_missing => {
+        Err(error) if allow_missing && ABSENT_KINDS.contains(&error.kind()) => {
             return RawResult::structured(
                 format!("Missing path: {}", path.display()),
                 json!({ "path": path.display().to_string(), "missing": true }),
             );
         }
-        Err(_) => {
-            return RawResult::error(format!("Path does not exist: {}", path.display()));
+        Err(error) => return RawResult::error(describe_unreachable(&path, &error)),
+    };
+    let followed = if own_metadata.is_symlink() {
+        fs::metadata(&target)
+    } else {
+        Ok(own_metadata)
+    };
+    let metadata = match followed {
+        Ok(metadata) => metadata,
+        // 대상에 닿지 않는 링크
+        Err(error) => {
+            let link_target = fs::read_link(&target)
+                .map(|link| link.display().to_string())
+                .unwrap_or_default();
+            return RawResult::structured(
+                format!(
+                    "{}: link to {link_target}, target unreachable: {error}",
+                    path.display()
+                ),
+                json!({
+                    "path": path.display().to_string(),
+                    "isDirectory": false,
+                    "isFile": false,
+                    "isSymlink": true,
+                    "linkTarget": link_target,
+                    "targetError": error.to_string()
+                }),
+            );
         }
     };
 
@@ -334,9 +446,11 @@ fn info_item(item: &Value, allow_missing: bool, probe: ContentProbe) -> RawResul
     }
 
     // 내용 통계 (일반 파일만)
-    let stats = match scan_content(&path, probe) {
+    let stats = match scan_content(&target, probe) {
         Ok(stats) => stats,
-        Err(error) => return RawResult::error(error),
+        Err((step, error)) => {
+            return RawResult::error(format!("Failed to {step} {}: {error}", target.display()));
+        }
     };
     match (&stats.text, probe.lines) {
         (Some(lines), true) => {
@@ -369,31 +483,31 @@ fn info_item(item: &Value, allow_missing: bool, probe: ContentProbe) -> RawResul
     }
     RawResult::structured(text, structured)
 }
-// path-find lines: 텍스트 파일 줄 수 (바이너리·읽기 실패는 None)
-pub(crate) fn text_line_count(path: &Path) -> Option<u64> {
+// path-find lines: 텍스트 파일 줄 수 (바이너리는 None)
+pub(crate) fn text_line_count(path: &Path) -> std::io::Result<Option<u64>> {
     let probe = ContentProbe {
         lines: true,
         hash: false,
     };
-    scan_content(path, probe)
-        .ok()?
-        .text
-        .map(|text| text.line_count)
+    match scan_content(path, probe) {
+        Ok(stats) => Ok(stats.text.map(|text| text.line_count)),
+        Err((_, error)) => Err(error),
+    }
 }
-// path-stat 내용 스트리밍: 해시와 줄 통계를 한 번에 계산
-fn scan_content(path: &Path, probe: ContentProbe) -> Result<ContentStats, String> {
+// path-stat 내용 스트리밍: 해시와 줄 통계를 한 번에 계산 (오류는 실패한 단계와 함께)
+fn scan_content(
+    path: &Path,
+    probe: ContentProbe,
+) -> Result<ContentStats, (&'static str, std::io::Error)> {
     // 1. 청크 스트리밍
-    let mut file = fs::File::open(path)
-        .map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
+    let mut file = fs::File::open(path).map_err(|error| ("open", error))?;
     let mut buffer = vec![0u8; SCAN_CHUNK_BYTES];
     let mut hasher = probe.hash.then(Sha256::new);
     let mut counter = NewlineCounter::default();
     let mut sample: Vec<u8> = Vec::new();
     let mut sample_truncated = false;
     loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+        let read = file.read(&mut buffer).map_err(|error| ("read", error))?;
         if read == 0 {
             break;
         }
@@ -479,47 +593,326 @@ fn is_cross_device(error: &std::io::Error) -> bool {
         _ => false,
     }
 }
-fn copy_then_remove(source: &Path, destination: &Path) -> Result<(), String> {
-    if source.is_dir() {
-        copy_dir_recursive(source, destination)?;
-        fs::remove_dir_all(source).map_err(|error| {
-            format!(
-                "copied but failed to remove source {}: {error}",
-                source.display()
-            )
-        })
-    } else {
-        fs::copy(source, destination)
-            .map(|_| ())
-            .map_err(|error| error.to_string())?;
-        fs::remove_file(source).map_err(|error| {
-            format!(
-                "copied but failed to remove source {}: {error}",
-                source.display()
-            )
-        })
+fn copy_then_remove(source: &Path, destination: &Path, force: bool) -> Result<(), String> {
+    // 1. 옮길 수 없는 경우 거부
+    let occupied = fs::symlink_metadata(destination).is_ok();
+    if occupied && !force {
+        return Err(DESTINATION_EXISTS.to_string());
     }
-}
-fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::create_dir_all(destination).map_err(|error| error.to_string())?;
-    for entry in fs::read_dir(source).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let source_path = entry.path();
-        let destination_path = destination.join(entry.file_name());
-        // 심링크/정션은 따라가지 않음(조상 가리키는 링크의 순환 재귀로 인한 무한 복사·스택오버플로 방지).
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if file_type.is_symlink() {
-            continue;
+    let listing = list_tree(source)?;
+    if !listing.links.is_empty() {
+        return Err(format!(
+            "nothing was moved, links cannot cross volumes: {}; remove them or move their parts separately",
+            name_links(&listing.links)
+        ));
+    }
+
+    // 2. 대상 옆 임시 이름으로 복사
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let stage_name = format!(".rust-fs-mcp-move-{}-{stamp}.tmp", std::process::id());
+    let stage = destination.with_file_name(&stage_name);
+    let committed = copy_tree(source, &stage, &listing).and_then(|()| {
+        // 복사 중 바뀐 원본, 원본 안쪽 대상
+        if list_tree(source)? != listing {
+            return Err(
+                "the source changed during the copy, or the destination is inside it".to_string(),
+            );
         }
-        if file_type.is_dir() {
-            copy_dir_recursive(&source_path, &destination_path)?;
+        // 다른 표기의 같은 폴더 (원본을 덮어쓴 뒤 지우는 경우)
+        if occupied && fs::symlink_metadata(source.with_file_name(&stage_name)).is_ok() {
+            return Err(
+                "both paths name the same folder; write them with the same prefix".to_string(),
+            );
+        }
+        let renamed = if force {
+            fs::rename(&stage, destination)
         } else {
-            fs::copy(&source_path, &destination_path)
-                .map(|_| ())
-                .map_err(|error| error.to_string())?;
+            rename_without_replace(&stage, destination)
+        };
+        renamed.map_err(|error| error.to_string())
+    });
+    if let Err(error) = committed {
+        // 만들다 만 사본에 실제로 있는 항목
+        let cleaned = match fs::symlink_metadata(&stage) {
+            Ok(_) => list_tree(&stage).and_then(|staged| remove_listed(&stage, &staged)),
+            Err(_) => Ok(()),
+        };
+        let leftover = cleaned
+            .err()
+            .map(|left| format!("; its partial copy could not be removed: {left}"))
+            .unwrap_or_default();
+        return Err(format!("nothing was moved: {error}{leftover}"));
+    }
+
+    // 3. 원본 제거
+    remove_listed(source, &listing).map_err(|error| {
+        format!("copied in full, but the source could not be removed completely: {error}")
+    })
+}
+// 목록에 있는 항목만 제거 (목록 뒤 생긴 파일은 유지, 링크는 링크만)
+fn remove_listed(root: &Path, listing: &TreeListing) -> Result<(), String> {
+    let files = listing.files.iter().map(|(relative, _, _)| relative);
+    // 하위 폴더 먼저
+    for relative in files.chain(&listing.links).chain(listing.dirs.iter().rev()) {
+        // 루트가 파일이면 이어 붙이지 않음
+        let path = if relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(relative)
+        };
+        // 폴더 링크도 폴더 제거 호출
+        #[cfg(windows)]
+        let is_dir_link = fs::symlink_metadata(&path).is_ok_and(|metadata| {
+            std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type())
+        });
+        #[cfg(not(windows))]
+        let is_dir_link = false;
+        let is_dir = is_dir_link || listing.dirs.binary_search(relative).is_ok();
+        let removed = if is_dir {
+            fs::remove_dir(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        // 공유와 FAT 계열의 읽기 전용 거부
+        #[cfg(windows)]
+        let removed = match removed {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                remove_read_only(&path, is_dir, error)
+            }
+            removed => removed,
+        };
+        match removed {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                // 루트 이름은 호출자의 문구에 있음
+                if relative.as_os_str().is_empty() {
+                    return Err(error.to_string());
+                }
+                return Err(format!("{}: {error}", path.display()));
+            }
+            _ => {}
         }
     }
     Ok(())
+}
+// 읽기 전용을 잠시 풀고 제거 (실패한 항목과 같은 파일의 다른 이름은 읽기 전용 복원)
+#[cfg(windows)]
+fn remove_read_only(path: &Path, is_dir: bool, refusal: std::io::Error) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    }
+
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.permissions().readonly() {
+        return Err(refusal);
+    }
+
+    // 1. 이름이 사라진 뒤에도 쓰는 복원용 핸들
+    let handle = fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+
+    // 2. 해제
+    let writable = match metadata.file_attributes() & !FILE_ATTRIBUTE_READONLY {
+        0 => FILE_ATTRIBUTE_NORMAL,
+        attributes => attributes,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL 로 끝나는 버퍼는 호출 동안 유효
+    if unsafe { SetFileAttributesW(wide.as_ptr(), writable) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // 3. 제거와 복원
+    let removed = if is_dir {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    };
+    let restored = handle.set_permissions(metadata.permissions());
+    removed.and(restored)
+}
+// 기존 대상을 덮지 않는 이름 변경 (대소문자만 바꾸는 변경은 허용)
+#[cfg(windows)]
+fn rename_without_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    let [from, to] = [source, destination].map(|path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>()
+    });
+    // SAFETY: NUL 로 끝나는 두 버퍼는 호출 동안 유효
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn rename_without_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(destination).is_err() {
+        return fs::rename(source, destination);
+    }
+    // 대소문자 무시 볼륨에서 같은 항목이면 접은 이름이 하나뿐
+    let [from, to] = [source, destination].map(|path| {
+        (
+            path.parent()
+                .and_then(|parent| fs::canonicalize(parent).ok()),
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase()),
+        )
+    });
+    let twins = match &to.0 {
+        Some(parent) if from == to => fs::read_dir(parent)?
+            .flatten()
+            .filter(|entry| Some(entry.file_name().to_string_lossy().to_lowercase()) == to.1)
+            .count(),
+        _ => 0,
+    };
+    if twins != 1 {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(source, destination)
+}
+// 트리 목록 (디렉터리는 부모 먼저, 루트의 상대 경로는 빈 값)
+fn list_tree(root: &Path) -> Result<TreeListing, String> {
+    let mut listing = TreeListing::default();
+    let root_metadata = fs::symlink_metadata(root).map_err(|error| error.to_string())?;
+    let mut pending = vec![(PathBuf::new(), root_metadata)];
+    while let Some((relative, metadata)) = pending.pop() {
+        if metadata.is_symlink() {
+            listing.links.push(relative);
+            continue;
+        }
+        if !metadata.is_dir() {
+            let modified = metadata.modified().ok();
+            listing.files.push((relative, metadata.len(), modified));
+            continue;
+        }
+        let folder = root.join(&relative);
+        let entries =
+            fs::read_dir(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("{}: {error}", folder.display()))?;
+            let child = relative.join(entry.file_name());
+            let metadata = entry
+                .metadata()
+                .map_err(|error| format!("{}: {error}", child.display()))?;
+            pending.push((child, metadata));
+        }
+        listing.dirs.push(relative);
+    }
+    listing.dirs.sort();
+    listing.files.sort();
+    listing.links.sort();
+    Ok(listing)
+}
+// 목록에 있는 디렉터리와 파일만 복사
+fn copy_tree(source: &Path, destination: &Path, listing: &TreeListing) -> Result<(), String> {
+    for relative in &listing.dirs {
+        let folder = destination.join(relative);
+        fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    }
+    for (relative, _, _) in &listing.files {
+        // 루트가 파일이면 이어 붙이지 않음
+        let [from, to] = [source, destination].map(|root| {
+            if relative.as_os_str().is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(relative)
+            }
+        });
+        fs::copy(&from, &to).map_err(|error| format!("{}: {error}", from.display()))?;
+    }
+    // 읽기 전용 폴더 (Windows 는 폴더 안 쓰기를 막지 않음)
+    #[cfg(windows)]
+    for relative in &listing.dirs {
+        let [from, to] = [source, destination].map(|root| root.join(relative));
+        let permissions = fs::metadata(&from)
+            .map_err(|error| format!("{}: {error}", from.display()))?
+            .permissions();
+        if permissions.readonly() {
+            fs::set_permissions(&to, permissions)
+                .map_err(|error| format!("{}: {error}", to.display()))?;
+        }
+    }
+    Ok(())
+}
+// 링크 이름 나열 (상한 초과분은 개수)
+fn name_links(links: &[PathBuf]) -> String {
+    let mut names = links
+        .iter()
+        .take(NAMED_LINKS_MAX)
+        .map(|link| {
+            if link.as_os_str().is_empty() {
+                "the path itself".to_string()
+            } else {
+                link.display().to_string()
+            }
+        })
+        .collect::<Vec<_>>();
+    if links.len() > NAMED_LINKS_MAX {
+        names.push(format!("and {} more", links.len() - NAMED_LINKS_MAX));
+    }
+    names.join(", ")
+}
+// 없는 경로, 끊긴 링크, 그 밖의 접근 오류 구분
+fn describe_unreachable(path: &Path, error: &std::io::Error) -> String {
+    if !ABSENT_KINDS.contains(&error.kind()) {
+        return format!("Cannot access {}: {error}", path.display());
+    }
+    if fs::symlink_metadata(literal_path(path)).is_ok() {
+        return format!("Link target does not exist: {}", path.display());
+    }
+    format!(
+        "Path does not exist: {}{}",
+        path.display(),
+        describe_nearby(path)
+    )
+}
+// Win32 이름 해석을 건너뛰는 경로 (nul 같은 예약 이름의 실제 파일)
+fn literal_path(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    // 1. 끝의 점·공백 정리, 장치로 바뀌는 이름은 원문
+    let is_device = |path: &Path| matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::DeviceNS(_)));
+    let full = std::path::absolute(path)
+        .ok()
+        .filter(|full| !is_device(full))
+        .unwrap_or_else(|| path.to_path_buf());
+
+    // 2. \\?\ 접두사
+    let mut components = full.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return full;
+    };
+    let mut literal = match prefix.kind() {
+        Prefix::Disk(drive) => std::ffi::OsString::from(format!(r"\\?\{}:", char::from(drive))),
+        Prefix::UNC(server, share) => {
+            let mut root = std::ffi::OsString::from(r"\\?\UNC\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+            root
+        }
+        _ => return full,
+    };
+    literal.push(components.as_path());
+    PathBuf::from(literal)
 }
 fn timestamp(value: Option<std::time::SystemTime>) -> Option<u64> {
     value
@@ -530,6 +923,9 @@ fn timestamp(value: Option<std::time::SystemTime>) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::tools::fs::make_temp_dir;
+
+    #[cfg(windows)]
+    const FILE_SHARE_READ: u32 = 1;
 
     fn stat_one(path: &Path, extra: Value) -> Value {
         let mut args = json!({ "paths": [path.display().to_string()] });
@@ -655,18 +1051,569 @@ mod tests {
         let src_file = dir.join("a.txt");
         std::fs::write(&src_file, "payload").unwrap();
         let dst_file = dir.join("b.txt");
-        copy_then_remove(&src_file, &dst_file).unwrap();
+        copy_then_remove(&src_file, &dst_file, false).unwrap();
         assert!(!src_file.exists());
+        assert_eq!(std::fs::read_to_string(&dst_file).unwrap(), "payload");
+        assert!(copy_then_remove(&dst_file, &dir.join("none").join("c.txt"), false).is_err());
         assert_eq!(std::fs::read_to_string(&dst_file).unwrap(), "payload");
         let src_dir = dir.join("srcdir");
         std::fs::create_dir_all(src_dir.join("inner")).unwrap();
         std::fs::write(src_dir.join("inner").join("f.txt"), "x").unwrap();
         let dst_dir = dir.join("dstdir");
-        copy_then_remove(&src_dir, &dst_dir).unwrap();
+        copy_then_remove(&src_dir, &dst_dir, false).unwrap();
         assert!(!src_dir.exists());
         assert_eq!(
             std::fs::read_to_string(dst_dir.join("inner").join("f.txt")).unwrap(),
             "x"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // 폴더 링크 (Windows 정션, 그 밖 심링크)
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    fn move_one(source: &Path, destination: &Path, force: bool) -> RawResult {
+        move_item(&json!({
+            "source": source.display().to_string(),
+            "destination": destination.display().to_string(),
+            "force": force
+        }))
+    }
+    fn first_text(result: &RawResult) -> String {
+        result.content[0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn move_keeps_an_existing_destination_without_force() {
+        let dir = make_temp_dir("rust-fs-mcp-move-exists");
+        let (source, kept) = (dir.join("src.txt"), dir.join("dst.txt"));
+        std::fs::write(&source, "new").unwrap();
+        std::fs::write(&kept, "important").unwrap();
+        let refused = move_one(&source, &kept, false);
+        assert!(refused.is_error, "{refused:?}");
+        assert!(first_text(&refused).contains("force: true"), "{refused:?}");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "important");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "new");
+
+        // 폴더와 끊긴 링크도 기존 대상
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        assert!(move_one(&source, &dir.join("folder"), false).is_error);
+        std::fs::create_dir(dir.join("gone")).unwrap();
+        link_dir(&dir.join("gone"), &dir.join("dangling"));
+        std::fs::remove_dir(dir.join("gone")).unwrap();
+        assert!(move_one(&source, &dir.join("dangling"), false).is_error);
+        assert!(std::fs::symlink_metadata(dir.join("dangling")).is_ok());
+
+        // force 교체
+        let forced = move_one(&source, &kept, true);
+        assert!(!forced.is_error, "{forced:?}");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "new");
+        assert!(!source.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn move_renames_letter_case_only() {
+        let dir = make_temp_dir("rust-fs-mcp-move-case");
+        std::fs::write(dir.join("name.txt"), "x").unwrap();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        for (from, to) in [("name.txt", "Name.TXT"), ("folder", "Folder")] {
+            let renamed = move_one(&dir.join(from), &dir.join(to), false);
+            assert!(!renamed.is_error, "{renamed:?}");
+            let names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            assert!(names.iter().any(|name| name == to), "{names:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn cross_volume_move_refuses_links_and_keeps_the_source() {
+        let dir = make_temp_dir("rust-fs-mcp-xdev-links");
+        let (real, source) = (dir.join("real"), dir.join("source"));
+        std::fs::create_dir_all(source.join("inner")).unwrap();
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("keep.txt"), "keep").unwrap();
+        std::fs::write(source.join("f.txt"), "f").unwrap();
+        link_dir(&real, &source.join("inner").join("link"));
+        let error = copy_then_remove(&source, &dir.join("moved"), false).unwrap_err();
+        assert!(error.contains("link"), "{error}");
+        // 링크 자체의 이동
+        let top = dir.join("top");
+        link_dir(&real, &top);
+        assert!(copy_then_remove(&top, &dir.join("moved"), false).is_err());
+        assert!(std::fs::symlink_metadata(&top).is_ok());
+
+        assert!(std::fs::symlink_metadata(dir.join("moved")).is_err());
+        assert!(source.join("f.txt").exists());
+        assert!(std::fs::symlink_metadata(source.join("inner").join("link")).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(real.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        // 기존 대상과 임시 사본
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("b.txt"), "b").unwrap();
+        assert!(copy_then_remove(&dir.join("a.txt"), &dir.join("b.txt"), false).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b");
+        assert!(copy_then_remove(&source.join("f.txt"), &dir.join("b.txt"), true).is_ok());
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "f");
+        let staged = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(staged, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // 관리 공유로 만든 실제 볼륨 간 이동 (공유가 없으면 생략)
+    #[cfg(windows)]
+    #[test]
+    fn share_alias_moves_never_lose_the_source() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = make_temp_dir("rust-fs-mcp-share-move");
+        let text = dir.display().to_string();
+        let share = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+        std::fs::write(dir.join("a.txt"), "only copy").unwrap();
+        if !share.join("a.txt").exists() {
+            eprintln!("skipped: no administrative share for {text}");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        // 같은 파일의 두 표기
+        for force in [false, true] {
+            let result = move_one(&share.join("a.txt"), &dir.join("a.txt"), force);
+            assert!(result.is_error, "{result:?}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+                "only copy"
+            );
+        }
+        // 원본 안쪽 대상
+        let tree = dir.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("f.txt"), "f").unwrap();
+        let nested = move_one(&share.join("tree"), &tree.join("inside"), false);
+        assert!(nested.is_error, "{nested:?}");
+        assert_eq!(std::fs::read_to_string(tree.join("f.txt")).unwrap(), "f");
+        assert!(!tree.join("inside").exists());
+        // 링크가 든 폴더
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("keep.txt"), "keep").unwrap();
+        link_dir(&real, &tree.join("link"));
+        let linked = move_one(&share.join("tree"), &dir.join("moved"), false);
+        assert!(linked.is_error, "{linked:?}");
+        assert!(std::fs::symlink_metadata(tree.join("link")).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(real.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        // 복사 도중 실패 (공유 서버는 예약 이름을 열지 못함)
+        std::fs::remove_dir(tree.join("link")).unwrap();
+        let reserved = literal_path(&tree.join("nul"));
+        std::fs::write(&reserved, "device name").unwrap();
+        let broken = move_one(&share.join("tree"), &dir.join("moved"), false);
+        assert!(broken.is_error, "{broken:?}");
+        assert!(
+            first_text(&broken).contains("nothing was moved"),
+            "{broken:?}"
+        );
+        assert_eq!(std::fs::read_to_string(tree.join("f.txt")).unwrap(), "f");
+        assert_eq!(std::fs::read_to_string(&reserved).unwrap(), "device name");
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["a.txt", "real", "tree"]);
+        // 정상 이동
+        std::fs::remove_file(&reserved).unwrap();
+        let moved = move_one(&share.join("tree"), &dir.join("moved"), false);
+        assert!(!moved.is_error, "{moved:?}");
+        assert!(!tree.exists());
+        let arrived = dir.join("moved").join("f.txt");
+        assert_eq!(std::fs::read_to_string(&arrived).unwrap(), "f");
+        // 복사는 끝났지만 원본을 지울 수 없음 (삭제 공유 없이 열린 파일)
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&arrived)
+            .unwrap();
+        let kept = move_one(&share.join("moved"), &dir.join("again"), false);
+        assert!(kept.is_error, "{kept:?}");
+        assert!(first_text(&kept).contains("copied in full"), "{kept:?}");
+        for folder in ["moved", "again"] {
+            let file = dir.join(folder).join("f.txt");
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "f");
+        }
+        drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // 공유와 FAT 계열은 읽기 전용 항목을 지우지 않음 (git 객체)
+    #[cfg(windows)]
+    #[test]
+    fn read_only_trees_move_across_volumes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = make_temp_dir("rust-fs-mcp-share-readonly");
+        let text = dir.display().to_string();
+        let share = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+        let objects = dir.join("repo").join("objects").join("ab");
+        std::fs::create_dir_all(&objects).unwrap();
+        if !share.join("repo").exists() {
+            eprintln!("skipped: no administrative share for {text}");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let set_readonly = |path: &Path| {
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).unwrap();
+        };
+        let is_readonly = |path: &Path| std::fs::metadata(path).unwrap().permissions().readonly();
+
+        // 1. 읽기 전용 파일·폴더와 같은 파일의 다른 이름
+        let (object, twin) = (objects.join("cdef"), dir.join("twin"));
+        std::fs::write(&object, "blob").unwrap();
+        std::fs::write(objects.join("plain"), "plain").unwrap();
+        std::fs::hard_link(&object, &twin).unwrap();
+        set_readonly(&object);
+        set_readonly(&objects);
+        let moved = move_one(&share.join("repo"), &dir.join("moved"), false);
+        assert!(!moved.is_error, "{moved:?}");
+        assert!(!dir.join("repo").exists());
+        let arrived = dir.join("moved").join("objects").join("ab");
+        assert_eq!(
+            std::fs::read_to_string(arrived.join("cdef")).unwrap(),
+            "blob"
+        );
+        assert!(is_readonly(&arrived.join("cdef")) && is_readonly(&arrived));
+        assert!(!is_readonly(&arrived.join("plain")));
+        assert!(is_readonly(&twin));
+
+        // 2. 파일 하나
+        let single = move_one(&share.join("twin"), &dir.join("single"), false);
+        assert!(!single.is_error, "{single:?}");
+        assert!(!twin.exists() && is_readonly(&dir.join("single")));
+
+        // 3. 지울 수 없는 원본은 읽기 전용 그대로
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(arrived.join("cdef"))
+            .unwrap();
+        let kept = move_one(&share.join("moved"), &dir.join("again"), false);
+        assert!(first_text(&kept).contains("copied in full"), "{kept:?}");
+        assert!(first_text(&kept).contains("cdef"), "{kept:?}");
+        for folder in ["moved", "again"] {
+            let file = dir.join(folder).join("objects").join("ab").join("cdef");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "blob");
+            assert!(is_readonly(&file), "{folder}");
+        }
+        drop(held);
+
+        // 4. 도중에 실패한 이동은 읽기 전용 임시 사본도 남기지 않음
+        let reserved = literal_path(&arrived.join("nul"));
+        std::fs::write(&reserved, "device name").unwrap();
+        let broken = move_one(&dir.join("moved"), &share.join("target"), false);
+        assert!(
+            first_text(&broken).contains("nothing was moved"),
+            "{broken:?}"
+        );
+        assert!(!first_text(&broken).contains("partial copy"), "{broken:?}");
+        assert_eq!(
+            std::fs::read_to_string(arrived.join("cdef")).unwrap(),
+            "blob"
+        );
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["again", "moved", "single"]);
+        std::fs::remove_file(&reserved).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_stopped_tree_removal_says_how_much_is_gone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = make_temp_dir("rust-fs-mcp-remove-partial");
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("a")).unwrap();
+        std::fs::create_dir_all(tree.join("b")).unwrap();
+        for index in 0..20 {
+            std::fs::write(tree.join("a").join(format!("{index}.txt")), "x").unwrap();
+        }
+        let held = tree.join("b").join("held.txt");
+        std::fs::write(&held, "x").unwrap();
+        let remove = || {
+            let path = tree.display().to_string();
+            remove_item(&json!({ "path": path, "recursive": true, "force": true }))
+        };
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&held)
+            .unwrap();
+
+        // 1. 일부만 지워진 뒤 (루트, a, b, 파일 21개)
+        let stopped = remove();
+        assert!(stopped.is_error, "{stopped:?}");
+        let text = stopped.content[0]["text"].as_str().unwrap();
+        let left = list_tree(&tree).unwrap();
+        let left = left.dirs.len() + left.files.len();
+        assert!(left < 24, "{left}");
+        let gone = format!(
+            "; {} of 24 entries were removed, {left} are left",
+            24 - left
+        );
+        assert!(text.contains(&gone), "{text}");
+
+        // 2. 아무것도 지우지 못한 호출
+        assert!(remove().is_error);
+        let idle = remove();
+        assert!(idle.is_error && held.exists(), "{idle:?}");
+        let text = idle.content[0]["text"].as_str().unwrap();
+        assert!(!text.contains("were removed"), "{text}");
+        drop(holder);
+        assert!(!remove().is_error);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // 읽기 전용은 force 없이 제거 (로컬 NTFS 와 같은 결과)
+    #[cfg(windows)]
+    #[test]
+    fn read_only_entries_are_removed_from_shares() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = make_temp_dir("rust-fs-mcp-share-remove");
+        let text = dir.display().to_string();
+        let share = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+        if !share.exists() {
+            eprintln!("skipped: no administrative share for {text}");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let set_readonly = |path: &Path| {
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).unwrap();
+        };
+        let remove = |path: &Path| {
+            remove_item(&json!({ "path": path.display().to_string(), "recursive": true }))
+        };
+
+        // 1. 파일 하나 (로컬과 공유)
+        for root in [&dir, &share] {
+            let file = dir.join("one.txt");
+            std::fs::write(&file, "one").unwrap();
+            set_readonly(&file);
+            let removed = remove(&root.join("one.txt"));
+            assert!(!removed.is_error, "{removed:?}");
+            assert!(!file.exists());
+        }
+
+        // 2. 읽기 전용 폴더와 링크가 든 트리 (링크 대상과 옆 파일 유지)
+        let (outside, tree) = (dir.join("outside"), dir.join("tree"));
+        let objects = tree.join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+        std::fs::write(objects.join("blob"), "blob").unwrap();
+        std::fs::write(objects.join("plain"), "plain").unwrap();
+        link_dir(&outside, &tree.join("link"));
+        for path in [&objects.join("blob"), &objects, &outside.join("keep.txt")] {
+            set_readonly(path);
+        }
+
+        // 3. 열려 있어 남는 파일은 읽기 전용 그대로
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(objects.join("blob"))
+            .unwrap();
+        let kept = remove(&share.join("tree"));
+        assert!(kept.is_error, "{kept:?}");
+        let blob = std::fs::metadata(objects.join("blob")).unwrap();
+        assert!(blob.permissions().readonly());
+        drop(held);
+
+        // 4. 풀린 뒤 전체 제거
+        let removed = remove(&share.join("tree"));
+        assert!(!removed.is_error, "{removed:?}");
+        assert!(!tree.exists());
+        let kept = std::fs::metadata(outside.join("keep.txt")).unwrap();
+        assert!(kept.permissions().readonly());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn missing_paths_name_the_nearest_entries() {
+        let dir = make_temp_dir("rust-fs-mcp-missing-hint");
+        std::fs::write(dir.join("report-final.md"), "x").unwrap();
+        let missing = dir.join("report-fnal.md").display().to_string();
+        let target = dir.join("other").display().to_string();
+        let probe = ContentProbe {
+            lines: false,
+            hash: false,
+        };
+        for result in [
+            copy_item(&json!({ "source": missing, "destination": target })),
+            move_item(&json!({ "source": missing, "destination": target })),
+            remove_item(&json!({ "path": missing })),
+            info_item(&json!({ "path": missing }), false, probe),
+        ] {
+            let text = first_text(&result);
+            assert!(
+                text.contains(&format!("Path does not exist: {missing}; nearest existing"))
+                    && text.ends_with("closest entries: report-final.md"),
+                "{text}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn source_files_created_after_the_copy_are_kept() {
+        let dir = make_temp_dir("rust-fs-mcp-move-late");
+        let source = dir.join("source");
+        let late = source.join("inner").join("late.txt");
+        std::fs::create_dir_all(source.join("inner")).unwrap();
+        std::fs::write(source.join("inner").join("a.txt"), "a").unwrap();
+        let listing = list_tree(&source).unwrap();
+
+        std::fs::write(&late, "late").unwrap();
+        let error = remove_listed(&source, &listing).unwrap_err();
+        assert!(error.contains("inner"), "{error}");
+        assert_eq!(std::fs::read_to_string(&late).unwrap(), "late");
+
+        // 이미 없는 항목은 통과
+        std::fs::remove_file(&late).unwrap();
+        remove_listed(&source, &listing).unwrap();
+        assert!(!source.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn dangling_links_are_seen_moved_and_removed() {
+        let dir = make_temp_dir("rust-fs-mcp-dangling");
+        let (gone, link, moved) = (dir.join("gone"), dir.join("link"), dir.join("moved"));
+        std::fs::create_dir(&gone).unwrap();
+        link_dir(&gone, &link);
+        std::fs::remove_dir(&gone).unwrap();
+
+        let stat = stat_one(&link, json!({}));
+        assert_eq!(stat["isSymlink"], true, "{stat}");
+        assert!(
+            stat["linkTarget"].as_str().unwrap().ends_with("gone"),
+            "{stat}"
+        );
+        let copied = copy_item(&json!({
+            "source": link.display().to_string(),
+            "destination": dir.join("copy").display().to_string(),
+            "recursive": true
+        }));
+        assert!(first_text(&copied).contains("Link target does not exist"));
+        let renamed = move_one(&link, &moved, false);
+        assert!(!renamed.is_error, "{renamed:?}");
+        assert!(std::fs::symlink_metadata(&link).is_err());
+
+        let removal = json!({ "path": moved.display().to_string(), "force": true });
+        let removed = remove_item(&removal).structured.unwrap();
+        assert_eq!(removed["removed"], true);
+        assert!(std::fs::symlink_metadata(&moved).is_err());
+        let absent = remove_item(&removal).structured.unwrap();
+        assert_eq!(absent["removed"], false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn removing_a_link_keeps_its_target() {
+        let dir = make_temp_dir("rust-fs-mcp-remove-link");
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("keep.txt"), "keep").unwrap();
+        let holder = dir.join("holder");
+        std::fs::create_dir(&holder).unwrap();
+        for recursive in [false, true] {
+            link_dir(&real, &dir.join("link"));
+            let removed = remove_item(&json!({
+                "path": dir.join("link").display().to_string(),
+                "recursive": recursive
+            }));
+            assert!(!removed.is_error, "{removed:?}");
+            assert!(std::fs::symlink_metadata(dir.join("link")).is_err());
+        }
+        link_dir(&real, &holder.join("link"));
+        let removed = remove_item(&json!({
+            "path": holder.display().to_string(),
+            "recursive": true
+        }));
+        assert!(!removed.is_error, "{removed:?}");
+        assert!(!holder.exists());
+        assert_eq!(
+            std::fs::read_to_string(real.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn reserved_name_files_are_seen_and_removed() {
+        let dir = make_temp_dir("rust-fs-mcp-reserved");
+        let path = dir.join("nul");
+        let on_disk = PathBuf::from(format!(r"\\?\{}", path.display()));
+        std::fs::write(&on_disk, "abc").unwrap();
+        assert_eq!(stat_one(&path, json!({}))["len"], 3);
+        let removed = remove_item(&json!({ "path": path.display().to_string(), "force": true }));
+        assert_eq!(
+            removed.structured.as_ref().unwrap()["removed"],
+            true,
+            "{removed:?}"
+        );
+        assert!(std::fs::symlink_metadata(&on_disk).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn copy_names_the_links_it_skips() {
+        let dir = make_temp_dir("rust-fs-mcp-copy-links");
+        let (real, source) = (dir.join("real"), dir.join("source"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(real.join("keep.txt"), "keep").unwrap();
+        std::fs::write(source.join("f.txt"), "f").unwrap();
+        link_dir(&real, &source.join("linked"));
+        let copied = copy_item(&json!({
+            "source": source.display().to_string(),
+            "destination": dir.join("copy").display().to_string(),
+            "recursive": true
+        }));
+        assert!(!copied.is_error, "{copied:?}");
+        assert!(first_text(&copied).contains("linked"), "{copied:?}");
+        assert_eq!(copied.structured.unwrap()["skippedLinks"], 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("copy").join("f.txt")).unwrap(),
+            "f"
+        );
+        assert!(std::fs::symlink_metadata(dir.join("copy").join("linked")).is_err());
+
+        // 자기 자신 덮어쓰기
+        let file = source.join("f.txt").display().to_string();
+        let onto = copy_item(&json!({ "source": file, "destination": file, "force": true }));
+        assert!(onto.is_error);
+        assert_eq!(std::fs::read_to_string(source.join("f.txt")).unwrap(), "f");
+        assert_eq!(
+            std::fs::read_to_string(real.join("keep.txt")).unwrap(),
+            "keep"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

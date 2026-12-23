@@ -4,7 +4,8 @@
 //! Single source of truth for the public tool catalog (name, title, annotation, JSON input schema) exposed by tools/list.
 //! Caches the fixed full catalog in OnceLock.
 //! Marks the fixed always-load tool set with _meta {"anthropic/alwaysLoad": true} so
-//! schema-deferring hosts expose those tools upfront.
+//! schema-deferring hosts expose those tools upfront; config.toml `[tools] defer` takes names out of that set.
+//! Lists a shorter schema than the one that checks calls: rarely sent keys stay accepted without being listed.
 //! Declares _meta {"anthropic/maxResultSizeChars"} from the server output budget so the host
 //! keeps results inline instead of saving them to a file.
 //!
@@ -13,10 +14,12 @@ use crate::core::client::ClientHost;
 use crate::core::response::host_output_bytes;
 use crate::core::settings::settings;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 static FULL_TOOL_CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 static WIRE_TOOLS_JSON: OnceLock<String> = OnceLock::new();
+static INPUT_SCHEMAS: OnceLock<HashMap<String, Value>> = OnceLock::new();
 // Claude Code 허용 상한
 const MAX_RESULT_SIZE_CHARS: usize = 500_000;
 const ALWAYS_LOAD: &[&str] = &[
@@ -42,6 +45,38 @@ const ALWAYS_LOAD: &[&str] = &[
     "download-to-file",
     "proc-list",
 ];
+// 받기만 하고 목록에는 없는 키: 인자 파일 참조, 참조 파일 구간
+const UNLISTED_KEYS: &[&str] = &[
+    "args_path",
+    "args_offset",
+    "args_length",
+    "content_offset",
+    "content_length",
+    "old_string_offset",
+    "old_string_length",
+    "new_string_offset",
+    "new_string_length",
+    "replacement_offset",
+    "replacement_length",
+    "pattern_offset",
+    "pattern_length",
+    "messageOffset",
+    "messageLength",
+];
+// 최상위에 같은 옵션이 있는 항목 키, 전용 도구가 있는 옵션
+const UNLISTED_ITEM_KEYS: &[(&str, &[&str])] = &[
+    ("file-read", &["isUrl", "allowMissing"]),
+    ("file-read-line-range", &["allowMissing"]),
+    (
+        "web-search",
+        &["engine", "lang", "fetchTop", "fetchChars", "timeoutMs"],
+    ),
+    (
+        "web-fetch",
+        &["timeoutMs", "maxBytes", "userAgent", "fallback"],
+    ),
+    ("download-to-file", &["maxBytes", "timeoutMs"]),
+];
 
 // 1. Tool catalog -------------------------------------------------------------
 pub fn tool_catalog() -> Vec<Value> {
@@ -64,8 +99,22 @@ pub fn wire_tools_json() -> &'static str {
 }
 fn full_tool_catalog_ref() -> &'static Vec<Value> {
     FULL_TOOL_CATALOG.get_or_init(|| {
-        build_tool_catalog(settings().mysql.is_some(), !settings().redis.is_empty())
+        let tools = build_tool_catalog(settings().mysql.is_some(), !settings().redis.is_empty());
+        publish_catalog(tools, &settings().deferred_tools)
     })
+}
+// 인자 검사용 (미설정 mysql-query, redis-command 포함)
+pub fn input_schema(tool_name: &str) -> Option<&'static Value> {
+    let schemas = INPUT_SCHEMAS.get_or_init(|| {
+        build_tool_catalog(true, true)
+            .into_iter()
+            .filter_map(|mut tool| {
+                let name = tool["name"].as_str()?.to_string();
+                Some((name, tool["inputSchema"].take()))
+            })
+            .collect()
+    });
+    schemas.get(tool_name)
 }
 // mysql-query는 [mysql], redis-command는 [redis] 설정 시에만 노출
 fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
@@ -325,6 +374,54 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
     }
     tools
 }
+// 1a. Published view ----------------------------------------------------------
+fn publish_catalog(mut tools: Vec<Value>, deferred: &[String]) -> Vec<Value> {
+    for tool in &mut tools {
+        let name = tool["name"].as_str().unwrap_or_default().to_string();
+        let item_keys = UNLISTED_ITEM_KEYS
+            .iter()
+            .find(|(tool_name, _)| *tool_name == name)
+            .map_or(&[][..], |(_, keys)| *keys);
+        let schema = &mut tool["inputSchema"];
+        let item_rules = schema.pointer_mut("/properties/items/items/properties");
+        if let Some(rules) = item_rules.and_then(Value::as_object_mut) {
+            rules.retain(|key, _| !item_keys.contains(&key.as_str()));
+        }
+        trim_schema(schema);
+        if deferred.contains(&name)
+            && let Some(meta) = tool["_meta"].as_object_mut()
+        {
+            meta.remove("anthropic/alwaysLoad");
+        }
+    }
+    let is_listed = |name: &String| tools.iter().any(|tool| tool["name"] == name.as_str());
+    for name in deferred.iter().filter(|name| !is_listed(name)) {
+        eprintln!("rust-fs-mcp: tools.defer: `{name}` is not a listed tool");
+    }
+    tools
+}
+// 목록에서 빼도 뜻이 같은 선언 (꺼짐과 빈 배열 기본값, 최소 한 항목)
+fn trim_schema(schema: &mut Value) {
+    let Some(rule) = schema.as_object_mut() else {
+        return;
+    };
+    let states_nothing = rule.get("default").is_some_and(|default| {
+        *default == json!(false) || default.as_array().is_some_and(Vec::is_empty)
+    });
+    if states_nothing {
+        rule.remove("default");
+    }
+    if rule.get("type").is_some_and(|kind| kind == "array") {
+        rule.remove("minItems");
+    }
+    if let Some(items) = rule.get_mut("items") {
+        trim_schema(items);
+    }
+    if let Some(properties) = rule.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.retain(|key, _| !UNLISTED_KEYS.contains(&key.as_str()));
+        properties.values_mut().for_each(trim_schema);
+    }
+}
 // 2. Tool entry ---------------------------------------------------------------
 fn tool(
     name: &str,
@@ -351,18 +448,18 @@ fn tool(
     })
 }
 // 3. Schema helpers -----------------------------------------------------------
+// - additionalProperties 미선언: false면 opencode가 모르는 키를 조용히 지움
 fn object_schema(properties: Map<String, Value>, required: Vec<&str>) -> Value {
     let mut props = properties;
     props.insert("args_path".to_string(), string());
-    props.insert("args_offset".to_string(), number_default(0));
-    props.insert("args_length".to_string(), number());
+    props.insert("args_offset".to_string(), integer_default(0));
+    props.insert("args_length".to_string(), integer());
     let mut schema = Map::new();
     schema.insert("type".to_string(), json!("object"));
     schema.insert("properties".to_string(), Value::Object(props));
     if !required.is_empty() {
         schema.insert("required".to_string(), json!(required));
     }
-    schema.insert("additionalProperties".to_string(), json!(false));
     Value::Object(schema)
 }
 fn item_object(properties: Map<String, Value>, required: Vec<&str>) -> Value {
@@ -372,7 +469,6 @@ fn item_object(properties: Map<String, Value>, required: Vec<&str>) -> Value {
     if !required.is_empty() {
         schema.insert("required".to_string(), json!(required));
     }
-    schema.insert("additionalProperties".to_string(), json!(false));
     Value::Object(schema)
 }
 fn array_of(item: Value) -> Value {
@@ -389,6 +485,12 @@ fn string() -> Value {
 }
 fn number() -> Value {
     json!({"type": "number"})
+}
+fn integer() -> Value {
+    json!({"type": "integer"})
+}
+fn integer_default(value: i64) -> Value {
+    json!({"type": "integer", "default": value})
 }
 fn integer_min(value: i64) -> Value {
     json!({"type": "integer", "minimum": value})
@@ -423,9 +525,10 @@ fn read_item_schema() -> Value {
         prop(vec![
             ("path", string()),
             ("isUrl", boolean_default(false)),
-            ("offset", number_default(0)),
-            ("length", number()),
+            ("offset", integer_default(0)),
+            ("length", integer()),
             ("pages", string()),
+            ("allowMissing", boolean()),
         ]),
         vec!["path"],
     )
@@ -450,6 +553,7 @@ fn line_range_item_schema() -> Value {
             ),
             ("line_count", integer_min(1)),
             ("tail_lines", integer_min(1)),
+            ("allowMissing", boolean()),
         ]),
         vec!["path"],
     )
@@ -470,27 +574,24 @@ fn write_item_schema() -> Value {
             ("path", string()),
             ("content_path", string()),
             ("content", string()),
-            ("content_offset", number_default(0)),
-            ("content_length", number()),
+            ("content_offset", integer_default(0)),
+            ("content_length", integer()),
             ("mode", enum_str(&["rewrite", "append"], Some("rewrite"))),
         ]),
         vec!["path"],
     )
 }
 fn write_schema() -> Value {
-    object_schema(
-        prop(vec![("items", array_of(write_item_schema()))]),
-        vec!["items"],
-    )
+    object_schema(prop(vec![("items", array_of(write_item_schema()))]), vec![])
 }
 fn dir_create_schema() -> Value {
-    object_schema(prop(vec![("paths", string_array_min())]), vec!["paths"])
+    object_schema(prop(vec![("paths", string_array_min())]), vec![])
 }
 fn dir_item_schema() -> Value {
     item_object(
         prop(vec![
             ("path", string()),
-            ("depth", number_default(2)),
+            ("depth", integer_default(2)),
             ("maxEntries", integer_min(1)),
             (
                 "excludePatterns",
@@ -508,7 +609,7 @@ fn dir_list_schema() -> Value {
             ("allowMissing", boolean_default(false)),
             ("items", array_of(dir_item_schema())),
         ]),
-        vec!["items"],
+        vec![],
     )
 }
 fn copy_schema() -> Value {
@@ -525,7 +626,7 @@ fn copy_schema() -> Value {
                 vec!["source", "destination"],
             )),
         )]),
-        vec!["items"],
+        vec![],
     )
 }
 fn move_schema() -> Value {
@@ -533,11 +634,15 @@ fn move_schema() -> Value {
         prop(vec![(
             "items",
             array_of(item_object(
-                prop(vec![("source", string()), ("destination", string())]),
+                prop(vec![
+                    ("source", string()),
+                    ("destination", string()),
+                    ("force", boolean_default(false)),
+                ]),
                 vec!["source", "destination"],
             )),
         )]),
-        vec!["items"],
+        vec![],
     )
 }
 fn remove_schema() -> Value {
@@ -568,9 +673,13 @@ fn search_regex_item_schema() -> Value {
             ("path", string()),
             ("pattern", string()),
             ("pattern_path", string()),
-            ("pattern_offset", number_default(0)),
-            ("pattern_length", number()),
+            ("pattern_offset", integer_default(0)),
+            ("pattern_length", integer()),
             ("filePattern", string()),
+            (
+                "excludePatterns",
+                json!({"type": "array", "items": {"type": "string"}, "default": []}),
+            ),
             ("ignoreCase", boolean()),
             ("respectGitignore", boolean_default(true)),
             (
@@ -581,10 +690,10 @@ fn search_regex_item_schema() -> Value {
             ("literal", boolean_default(false)),
             ("wordMatch", boolean_default(false)),
             ("multiline", boolean_default(false)),
-            ("maxResults", number()),
+            ("maxResults", integer_min(1)),
             ("includeHidden", boolean_default(false)),
             ("noDefaultExcludes", boolean_default(false)),
-            ("contextLines", number_default(2)),
+            ("contextLines", integer_default(2)),
             ("timeout_ms", number_default(25000)),
         ]),
         vec!["path"],
@@ -593,7 +702,7 @@ fn search_regex_item_schema() -> Value {
 fn search_regex_schema() -> Value {
     object_schema(
         prop(vec![("items", array_of(search_regex_item_schema()))]),
-        vec!["items"],
+        vec![],
     )
 }
 fn infos_schema() -> Value {
@@ -604,7 +713,7 @@ fn infos_schema() -> Value {
             ("lines", boolean_default(false)),
             ("hash", enum_str(&["sha256"], None)),
         ]),
-        vec!["paths"],
+        vec![],
     )
 }
 fn proc_list_schema() -> Value {
@@ -634,16 +743,16 @@ fn edit_lines_schema() -> Value {
                     ("end_line", integer_min(1)),
                     ("replacement", string()),
                     ("replacement_path", string()),
-                    ("replacement_offset", number_default(0)),
-                    ("replacement_length", number()),
+                    ("replacement_offset", integer_default(0)),
+                    ("replacement_length", integer()),
                     ("after", boolean_default(false)),
-                    ("expected_lines", number()),
+                    ("expected_lines", integer()),
                     ("dryRun", boolean_default(false)),
                 ]),
                 vec!["file_path", "start_line"],
             )),
         )]),
-        vec!["items"],
+        vec![],
     )
 }
 fn edit_schema() -> Value {
@@ -656,12 +765,12 @@ fn edit_schema() -> Value {
                     ("file_path", string()),
                     ("old_string", string()),
                     ("old_string_path", string()),
-                    ("old_string_offset", number_default(0)),
-                    ("old_string_length", number()),
+                    ("old_string_offset", integer_default(0)),
+                    ("old_string_length", integer()),
                     ("new_string", string()),
                     ("new_string_path", string()),
-                    ("new_string_offset", number_default(0)),
-                    ("new_string_length", number()),
+                    ("new_string_offset", integer_default(0)),
+                    ("new_string_length", integer()),
                     ("expected_replacements", expected),
                     ("replace_all", boolean_default(false)),
                     ("dryRun", boolean_default(false)),
@@ -669,7 +778,7 @@ fn edit_schema() -> Value {
                 vec!["file_path"],
             )),
         )]),
-        vec!["items"],
+        vec![],
     )
 }
 fn replace_schema() -> Value {
@@ -681,12 +790,12 @@ fn replace_schema() -> Value {
                     ("file_path", string()),
                     ("pattern", string()),
                     ("pattern_path", string()),
-                    ("pattern_offset", number_default(0)),
-                    ("pattern_length", number()),
+                    ("pattern_offset", integer_default(0)),
+                    ("pattern_length", integer()),
                     ("replacement", string()),
                     ("replacement_path", string()),
-                    ("replacement_offset", number_default(0)),
-                    ("replacement_length", number()),
+                    ("replacement_offset", integer_default(0)),
+                    ("replacement_length", integer()),
                     (
                         "mode",
                         enum_str(&["regex", "literal", "ast"], Some("regex")),
@@ -706,7 +815,7 @@ fn replace_schema() -> Value {
                 vec!["file_path"],
             )),
         )]),
-        vec!["items"],
+        vec![],
     )
 }
 fn file_diff_schema() -> Value {
@@ -719,8 +828,8 @@ fn file_diff_schema() -> Value {
                     ("otherPath", string()),
                     ("content", string()),
                     ("content_path", string()),
-                    ("content_offset", number_default(0)),
-                    ("content_length", number()),
+                    ("content_offset", integer_default(0)),
+                    ("content_length", integer()),
                     (
                         "contextLines",
                         json!({"type": "integer", "minimum": 0, "maximum": 10000, "default": 3}),
@@ -734,7 +843,7 @@ fn file_diff_schema() -> Value {
                 vec!["path"],
             )),
         )]),
-        vec!["items"],
+        vec![],
     )
 }
 fn path_find_schema() -> Value {
@@ -779,7 +888,7 @@ fn path_find_schema() -> Value {
                 vec!["path"],
             )),
         )]),
-        vec!["items"],
+        vec![],
     )
 }
 fn git_add_schema() -> Value {
@@ -800,8 +909,8 @@ fn git_amend_schema() -> Value {
             ("path", string()),
             ("message", string()),
             ("messagePath", string()),
-            ("messageOffset", number_default(0)),
-            ("messageLength", number()),
+            ("messageOffset", integer_default(0)),
+            ("messageLength", integer()),
             (
                 "author",
                 item_object(
@@ -826,8 +935,8 @@ fn git_commit_schema() -> Value {
             ("path", string()),
             ("message", string()),
             ("messagePath", string()),
-            ("messageOffset", number_default(0)),
-            ("messageLength", number()),
+            ("messageOffset", integer_default(0)),
+            ("messageLength", integer()),
             (
                 "author",
                 item_object(
@@ -887,10 +996,14 @@ fn web_dump_values() -> [&'static str; 5] {
 fn web_search_schema() -> Value {
     let query = string();
     let max_results = json!({"type": "integer", "minimum": 1, "maximum": 20, "default": 10});
-    let engine = enum_str(&["auto", "google", "duckduckgo"], Some("auto"));
+    let engine = enum_str(
+        &["auto", "google", "duckduckgo", "yandex", "seznam"],
+        Some("auto"),
+    );
     let fetch_top = json!({"type": "integer", "minimum": 0, "maximum": 5, "default": 0});
     let fetch_chars = json!({"type": "integer", "minimum": 1, "default": 3000});
     let lang = string();
+    let timeout_ms = number_default(15000);
     object_schema(
         prop(vec![
             ("query", query.clone()),
@@ -905,6 +1018,7 @@ fn web_search_schema() -> Value {
                         ("lang", lang.clone()),
                         ("fetchTop", fetch_top.clone()),
                         ("fetchChars", fetch_chars.clone()),
+                        ("timeoutMs", timeout_ms.clone()),
                     ]),
                     vec!["query"],
                 )),
@@ -914,7 +1028,7 @@ fn web_search_schema() -> Value {
             ("lang", lang),
             ("fetchTop", fetch_top),
             ("fetchChars", fetch_chars),
-            ("timeoutMs", number_default(15000)),
+            ("timeoutMs", timeout_ms),
         ]),
         vec![],
     )
@@ -933,7 +1047,7 @@ fn web_fetch_schema() -> Value {
                         ("url", string()),
                         ("dump", enum_str(&web_dump_values(), None)),
                         ("timeoutMs", number()),
-                        ("maxBytes", number()),
+                        ("maxBytes", integer()),
                         ("userAgent", string()),
                         ("offset", offset.clone()),
                         ("maxChars", max_chars.clone()),
@@ -947,8 +1061,8 @@ fn web_fetch_schema() -> Value {
                 json!({"type": "string", "enum": web_dump_values(), "default": "markdown"}),
             ),
             ("timeoutMs", number_default(20000)),
-            ("maxBytes", number_default(20000000)),
-            ("maxRedirects", number_default(5)),
+            ("maxBytes", integer_default(20000000)),
+            ("maxRedirects", integer_default(5)),
             ("userAgent", string()),
             ("offset", offset),
             ("maxChars", max_chars),
@@ -977,7 +1091,7 @@ fn web_extract_schema() -> Value {
                 vec![],
             )),
         )]),
-        vec!["items"],
+        vec![],
     )
 }
 fn download_schema() -> Value {
@@ -989,19 +1103,19 @@ fn download_schema() -> Value {
                     prop(vec![
                         ("url", string()),
                         ("path", string()),
-                        ("maxBytes", number()),
+                        ("maxBytes", integer()),
                         ("timeoutMs", number()),
                         ("overwrite", boolean_default(false)),
                     ]),
                     vec!["url", "path"],
                 )),
             ),
-            ("maxBytes", number()),
+            ("maxBytes", integer()),
             ("timeoutMs", number()),
-            ("maxRedirects", number_default(5)),
+            ("maxRedirects", integer_default(5)),
             ("userAgent", string()),
         ]),
-        vec!["items"],
+        vec![],
     )
 }
 fn mysql_query_schema() -> Value {
@@ -1143,11 +1257,76 @@ mod tests {
         }
         expected.sort();
         assert_eq!(names, expected);
-        assert!(tools.iter().all(|tool| {
-            serde_json::to_string(&tool["inputSchema"])
-                .unwrap()
-                .contains("args_path")
-        }));
+    }
+    // 목록에서 뺀 키도 검사 스키마에는 남아 호출이 거부되지 않음
+    #[test]
+    fn unlisted_keys_stay_in_the_call_check() {
+        for tool in tool_catalog() {
+            let name = tool["name"].as_str().unwrap();
+            let checked = input_schema(name).unwrap();
+            let listed = &tool["inputSchema"];
+            for part in ["", "/properties/items/items"] {
+                let keys = |schema: &Value| -> Vec<String> {
+                    let rules = schema.pointer(&format!("{part}/properties"));
+                    let rules = rules.and_then(Value::as_object).into_iter().flatten();
+                    rules.map(|(key, _)| key.clone()).collect()
+                };
+                let (shown, accepted) = (keys(listed), keys(checked));
+                assert!(shown.iter().all(|key| accepted.contains(key)), "{name}");
+                for key in accepted.iter().filter(|key| !shown.contains(key)) {
+                    let item_keys = UNLISTED_ITEM_KEYS.iter().find(|(tool, _)| *tool == name);
+                    let named = !part.is_empty()
+                        && item_keys.is_some_and(|(_, keys)| keys.contains(&key.as_str()));
+                    assert!(
+                        named || UNLISTED_KEYS.contains(&key.as_str()),
+                        "{name} {key}"
+                    );
+                }
+                let required =
+                    |schema: &Value| schema.pointer(&format!("{part}/required")).cloned();
+                assert_eq!(required(listed), required(checked), "{name}");
+            }
+            let text = listed.to_string();
+            for gone in [
+                "args_",
+                "_offset\"",
+                "_length\"",
+                "additionalProperties",
+                "description",
+            ] {
+                assert!(!text.contains(gone), "{name} {gone}");
+            }
+            assert!(checked["properties"]["args_path"].is_object(), "{name}");
+        }
+        // 값이 있는 기본값은 유지
+        let tools = tool_catalog();
+        let search = tools
+            .iter()
+            .find(|tool| tool["name"] == "fs-search")
+            .unwrap();
+        let rules = &search["inputSchema"]["properties"]["items"]["items"]["properties"];
+        assert_eq!(rules["respectGitignore"]["default"], true);
+        assert_eq!(rules["contextLines"]["default"], 2);
+        assert!(rules["literal"]["default"].is_null());
+    }
+    #[test]
+    fn deferred_names_leave_the_upfront_set_only() {
+        let deferred = ["git-show".to_string(), "no-such-tool".to_string()];
+        let tools = publish_catalog(build_tool_catalog(false, false), &deferred);
+        assert_eq!(tools.len(), build_tool_catalog(false, false).len());
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            let upfront = tool["_meta"]["anthropic/alwaysLoad"] == json!(true);
+            assert_eq!(
+                upfront,
+                ALWAYS_LOAD.contains(&name) && name != "git-show",
+                "{name}"
+            );
+            assert!(
+                tool["_meta"]["anthropic/maxResultSizeChars"].is_u64(),
+                "{name}"
+            );
+        }
     }
     #[test]
     fn marks_always_load_tools() {
@@ -1207,6 +1386,28 @@ mod tests {
         assert!(item_props.get("offset").is_none());
         assert!(item_props.get("length").is_none());
         assert!(item_props.get("isUrl").is_none());
+    }
+    // 항목별 선언은 배치 공용 선언과 같은 모양
+    #[test]
+    fn web_search_items_mirror_the_shared_options() {
+        let schema = web_search_schema();
+        let shared = &schema["properties"];
+        let item = &shared["items"]["items"]["properties"];
+        for name in [
+            "maxResults",
+            "engine",
+            "lang",
+            "fetchTop",
+            "fetchChars",
+            "timeoutMs",
+        ] {
+            assert!(item[name].is_object(), "{name}");
+            assert_eq!(item[name], shared[name], "{name}");
+        }
+        assert_eq!(
+            shared["engine"]["enum"],
+            json!(["auto", "google", "duckduckgo", "yandex", "seznam"])
+        );
     }
     // edit-lines must mirror the line-range tool: line positions are 1-based positive
     // integers, not a loose number() that lets fractional / zero values reach the handler.
@@ -1292,8 +1493,8 @@ mod tests {
         let tools = tool_catalog();
         let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
         for name in ["file-edit", "file-edit-lines", "file-replace"] {
-            let item_props =
-                &find(name)["inputSchema"]["properties"]["items"]["items"]["properties"];
+            let checked = input_schema(name).unwrap();
+            let item_props = &checked["properties"]["items"]["items"]["properties"];
             assert_eq!(item_props["dryRun"]["default"], json!(false), "{name}");
         }
         for name in ["path-find", "file-diff"] {

@@ -178,7 +178,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **Read**
     - File read, single or many: `file-read` with `paths[]` or `items[]`.
-    - Line-range read: `file-read-line-range` with `start_line` and `line_count`; the last N lines: `tail_lines`, which returns real line numbers plus `totalLines` and cannot be combined with `start_line` or `line_count`.
+    - Line-range read: `file-read-line-range` with `start_line` and `line_count`; the last N lines: `tail_lines`, which returns real line numbers plus `totalLines` and cannot be combined with a `start_line` above 1.
     - Image or PDF: `file-read`; png, jpg, gif, and webp return as image blocks, avif, heic, heif, bmp, tif, tiff, ico, and jxl are converted to webp through `magick` (fit within 2000x2000), a png, jpg, gif, or webp over 5 MB is shrunk the same way, and a PDF returns its `pdftotext` text, with `items[].pages` (`"N"` or `"N-M"`) picking pages.
     - Line count, CRLF and LF counts, final newline, encoding, or SHA-256 of a file: `path-stat` with `lines: true` or `hash: "sha256"`, which also marks a binary file with `binary: true`; across a tree (`find | xargs wc -l`), `path-find` with `lines: true` or `sortBy: "lines"`.
     - Metadata or existence probe: `path-stat`, or `file-read` with `allowMissing: true`.
@@ -186,31 +186,34 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 2. **Edit and write**
     - Targeted manual edit: `#edit/editFiles`, or `edit` in Copilot CLI.
     - Deliberate file creation in Copilot CLI: `create`.
-    - Generated or batched write: `file-write`, with no prior read.
-    - Batched exact replacement: `file-edit`, with no prior read; `replace_all: true` replaces every match, and a not-found error ends with a hint (`new_string is already present at line N`, `lines A-B match except for whitespace`, `closest line N: <line>`, or `no similar line found`).
+    - Generated or batched write: `file-write`, with no prior read; `mode: "append"` keeps the file's encoding and line endings, while a rewrite writes UTF-8 and says when that changed either one.
+    - Batched exact replacement: `file-edit`, with no prior read; `replace_all: true` replaces every match, and a not-found error names the nearest text and, when one place is clearly meant, ends with a ready retry to follow instead of a reread.
     - Known 1-based line edit: `file-edit-lines`.
     - Regex or literal replace across files, capture groups (`$1`, `${name}`), or a batch replace that keeps the file encoding: `file-replace`.
     - `file-replace` validates every item before writing, so one failing item writes nothing; `expectedReplacements` guards the match count.
     - `file-replace` matches case-sensitively unless `ignoreCase: true`, unlike the smart-case `fs-search`.
     - Preview before writing: `dryRun: true` on `file-edit`, `file-edit-lines`, or `file-replace` returns the unified diff and writes nothing.
 3. **Paths and directories**
-    - Copy, move, or remove: `path-copy`, `path-move`, `path-remove`.
-    - Directory list or create: `dir-list`, `dir-create`.
-    - Name or metadata discovery (name regex or glob, extension, size, modification time, type): `path-find`.
+    - Copy, move, or remove: `path-copy`, `path-move`, `path-remove`; copying or removing a directory needs `recursive: true`, while `path-move` needs no `recursive` and replaces an existing destination only with `force: true`.
+    - Directory list or create: `dir-list`, `dir-create`; `dir-list` shows a link as `name@` and does not enter it.
+    - Name or metadata discovery (name regex or glob, extension, size, modification time, type): `path-find`; a `glob` name matches at any depth, and a `glob` with `/` matches the root-relative path.
 4. **Search**
     - Text or regex search, single or batched, including code identifiers: `fs-search`.
-    - `fs-search` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and a line-by-line search hides each line's terminating CR, so match `\r` only with `multiline: true`.
+    - `fs-search` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and `\r` or `\r$` finds CRLF lines, but with `multiline: true` write `\r\n` instead of `\r$`; a pattern that needs `\n` is an error without it.
     - `fs-search` skips junction directories; search the real path instead, and pass `followLinks: true` to `path-find` when the tree sits behind a junction or symlink.
     - `fs-search` `totalCount` counts matched lines only, excluding file headings and context lines; with `limitReached: true` it counts the returned match lines, a lower bound.
+    - A bracketed line above the `fs-search` matches names what was not searched and the option that includes it; read it before you conclude that a text is absent.
     - Structural questions (symbols, callers, references) go to `#search/usages` or a code graph first, and `fs-search` serves text checks.
     - Structural rewrite by syntax pattern (`$VAR`, `$$$ARGS`): `file-replace` `mode: "ast"`, previewed with `dryRun: true`.
 5. **Git**
     - `git-status`, `git-diff`, `git-show`, `git-add`, `git-commit`, `git-amend`.
+    - Names in `paths`, `filesToStage`, and `filePath` are relative to the `path` you pass, not to the repository root; without `paths`, `git-add` stages everything under `path` (`paths: []` is refused, and an ignored file needs `force: true`), and `git-diff` covers the whole repository.
     - Two local files, or a file against inline text, without git: `file-diff`; `git-diff` stays the route for repository revisions.
+    - `git-diff` and `git-show` decode EUC-KR/CP949 file contents, so encode the patch of such a file back to EUC-KR before `git apply`.
 6. **Web**
-    - Search-engine query, single or batch (`queries[]`): `web-search`; Google first, DuckDuckGo fallback; `fetchTop: N` (max 5) adds readable text of the top N hits, replacing a follow-up `web-fetch` round.
-    - `web-search` options: `maxResults` (default 10, max 20), `engine` (`auto`, `google`, `duckduckgo`), `lang`, `fetchChars` (default 3000 per page), `timeoutMs` (default 15000); Google operators such as `site:` work inside `query`.
-    - URL fetch, single or batch: `web-fetch`.
+    - Search-engine query, single or batch (`queries[]`): `web-search`; `auto` asks Google, DuckDuckGo, Yandex, and Seznam in turn until one has hits; `fetchTop: N` (max 5) adds readable text of the top N hits, replacing a follow-up `web-fetch` round.
+    - `web-search` options: `maxResults` (default 10, max 20), `engine` (`auto`, `google`, `duckduckgo`, `yandex`, `seznam`), `lang`, `fetchChars` (default 3000 per page), `timeoutMs` (default 15000); Google operators such as `site:` work inside `query`.
+    - URL fetch, single or batch: `web-fetch`; a PDF or other binary is an error there, so use `download-to-file`, then `file-read`.
     - Held HTML to text, markdown, links, or readability: `web-extract`.
     - URL download to a file: `download-to-file`.
 7. **Database**
@@ -222,9 +225,10 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Redis commands on a config.toml target: `redis-command` with `commands` as 1 to 100 argv arrays and `target` when several are set; it appears only when config.toml has a `[redis]` or `[redis.<name>]` section with `host`, and no call reaches another host or port.
     - Writes and deletes apply at once, so read first; use `SCAN` with `scanAll: true` instead of `KEYS` and `db` instead of `SELECT`; Lua scripting, `SUBSCRIBE`/`MONITOR`, `AUTH`/`HELLO`, and server-changing commands are rejected.
 8. **Processes**
-    - Windows process list, with an optional case-insensitive `name` glob and exact `pids`: `proc-list`; it is listed on Windows only, and no match returns `0 processes`, not an error.
+    - Windows process list, with an optional case-insensitive `name` glob and exact `pids`: `proc-list`; it is listed on Windows only, and no match returns `0 processes`, not an error; the first text line is `N of M processes`, so when N is smaller, narrow the call or raise `maxResults` as that line says.
 9. **Large payloads**
     - Large read-only arguments: `*_path` or `args_path` indirection.
+    - `tools/list` leaves out rarely sent keys, and every call still accepts them: `args_path`, the `_offset` and `_length` keys of a payload file, `isUrl` in a `file-read` entry, and per-entry `engine`, `lang`, `fetchTop`, `timeoutMs`, `userAgent`, or `fallback` of the web tools.
     - Large write or edit payloads: an inline target plus `content_path`, `old_string_path`, `new_string_path`, `pattern_path`, or `replacement_path`.
 
 ---
@@ -233,16 +237,19 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **Paths and batching**
     - Use absolute paths; relative paths resolve against the server working directory.
-    - If a path was not listed or read this session, locate it with `path-find` first; never guess the repository layout.
+    - If a path was not listed or read this session, locate it with `path-find` first; never guess the repository layout; a `Path does not exist` error of the file, path, search, and git tools names the nearest folder and the closest names, so correct the path from it.
     - Batch two or more same-kind operations into one `items[]` or `paths[]` call; run independent calls of different kinds in parallel.
     - Keep read batches near 3-8 files per call and split larger sets.
+    - One wrong key or value stops the whole call before anything runs (`Nothing ran: ...`): correct what the error names and send the full call again.
     - Prefer `rust-fs-mcp` even for a single operation for git status and diff, directory listing or probing, path discovery, and multi-file existence probes.
 2. **Read size**
     - Read a large file by the needed range only: locate the span with `fs-search`, then read it with `file-read-line-range`.
     - Read a whole file only when the decision depends on its structure; probe an unknown size with `path-stat` first and read by range above about 40 KB unless the whole is needed.
     - Do not reread a file already in context, or only to confirm an edit.
     - Oversized results are truncated per item, never rejected.
+    - Only a response line over 15 MiB, such as many large images in one call, comes back as an error; split that call.
     - A truncated item ends with `next: offset=N` or `next: start_line=N`; continue from there instead of rereading.
+    - A crowded batch lists its `failed items:` and marks the successes it leaves out as `not shown`: read only those again, and never repeat a write that succeeded.
     - Use `allowMissing: true` when probing possibly missing paths.
     - Probe existence with `path-stat` or `allowMissing: true`, not a trailing terminal `ls` or `rg` probe: a no-match probe exits non-zero and reads as a failed command.
 3. **Write targets**
@@ -304,15 +311,20 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Multi-revision `git-show` is efficient with `objects[]` and `stat: true`.
     - Use `git-diff` with `nameOnly` for changed-file lists.
 2. **Web**
-    - `rust-fs-mcp` has no JavaScript-rendering tool (no browser/CDP tier yet; deferred), so client-rendered (SPA) pages cannot be fetched through it.
+    - `web-fetch` opens a client-rendered (SPA) page only when the server's config.toml has `browser = true` under `[web]` (default false), a Chromium-based browser is installed, and no `[web] proxy` is set; no tool clicks, types, logs in, or passes a CAPTCHA.
+    - A `[note: ...]` line in a `web-fetch` result marks a nearly empty page that could not be completed; follow the next step it names instead of treating the text as the page.
     - Web tools use the default `wreq` transport with Chrome TLS/HTTP2 emulation (`chrome149` default or `chrome148`; other `chrome<digits>` names run as `chrome149`), coherent User-Agent and `Sec-Ch-Ua*` client hints (a custom UA with Chrome major 148/149 uses the matching profile's headers and hints, other custom UAs drop `sec-ch-ua`, `sec-ch-ua-mobile`, and `sec-ch-ua-platform`, and CR/LF/NUL UAs are rejected), an in-memory cookie jar, gzip/br/deflate/zstd decompression, a decompressed-bytes body cap enforced on streamed chunks, one `timeoutMs` budget across redirect hops and any identity retry, an optional `[web] proxy` (`localhost`, `127.0.0.1`, and `::1` bypass it; with a proxy, DNS pinning applies only to direct connections while non-public targets are still rejected locally, and a malformed proxy URL fails with a sanitized error), and a one-shot identity retry when `identity_retry` is true (default) on a bare 403 without a bot challenge for buffered GET with profile headers (challenge 403, custom UA, form POST, and streaming `download-to-file` skip it, and a retry error returns the original response); `transport = "ureq"` in `[web]` or a `--no-default-features` build keeps the legacy `ureq` path.
-    - `web-search` asks Google through an unofficial element endpoint that can change, so the DuckDuckGo fallback stays; a fallback result names the failed engine.
-    - `web-fetch` names a bot challenge in its error; with `fallback` (default true) it retries a bot challenge or HTTP 403, 429, or 503 through a labeled Wayback Machine snapshot.
+    - `web-search` reads every engine through an unofficial route that can change; the result names the engine that answered and why earlier ones did not, and `auto` skips an engine that refused for 5 minutes.
+    - `web-fetch` names a bot challenge or a redirect to a login page in its error; with `fallback` (default true) it retries these, HTTP 403, 429, or 503, or a redirect loop with a second client identity, then with `[web] browser = true` in an installed Chromium-based browser (headless, empty profile), then through a Wayback Machine snapshot that can be outdated, and the result names the source.
+    - Reddit and other sites that answer with a JavaScript check need `browser = true` under `[web]` in the server's config.toml; when an error says that the browser is off, tell the user about that setting.
+    - A page that refused every step is remembered for 5 minutes: the Wayback Machine is asked first, and it fails at once when no copy was found. After two refused pages without a readable answer, this holds for the whole host. A `timeoutMs` raised to the value the error names tries every step again.
+    - `download-to-file`, `fetchTop`, and `file-read` with `isUrl` report a redirect to a login page as an error and run no fallback.
+    - Set `fallback: false` when no other service may see the URL; a refused URL with credentials or a token-like query key is not sent to the Wayback Machine, but a secret inside the URL path is not recognized.
 3. **Structural rewrite**
     - `file-replace` `mode: "ast"` needs the `ast-grep` CLI; without it the mode returns an install-guidance error, and every other tool keeps working.
     - The server looks for `ast-grep` in `RUST_FS_MCP_AST_GREP` (absolute, or relative to the server working directory), then on Windows in the server executable folder, `System32`, and the Windows folder, then in absolute `PATH` entries, and last in the native executable of an npm `@ast-grep/cli` install beside its `ast-grep.cmd` shim.
     - A `.cmd`, `.bat`, or `.ps1` wrapper set in `RUST_FS_MCP_AST_GREP` resolves to the npm native executable or errors, and `sg` is never used as a fallback.
-    - `ast-grep` parses UTF-8 only, so `mode: "ast"` accepts only UTF-8 files without BOM.
+    - `ast-grep` parses UTF-8 only, so `mode: "ast"` accepts only UTF-8 files without BOM; `lang` applies whatever the extension is, and a file that does not parse as `lang` is refused.
     - Rust macro arguments such as `assert!` and `format!` are token trees, so `mode: "ast"` patterns do not match inside them.
     - A `mode: "ast"` timeout or an `ast-grep` output over the pipe cap refuses the whole rewrite, so nothing is applied.
 4. **fancy-regex**
@@ -327,7 +339,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Without `magick`, a png, jpg, gif, or webp over 5 MB goes out unchanged and a non-web format returns an error; without `pdftotext`, a PDF read returns an error; every other tool keeps working, and each program runs without a shell, with the file path as one argv item.
 7. **Database**
     - `sqlite-query` opens its own connection per call, so `BEGIN` and `COMMIT` sit in one call; `maxRows` defaults to 1000 (cap 10000) and `timeout_ms` to 30000 (cap 600000), and there is no statement gate.
-    - `readOnly: true` opens the file read-only, so SQLite refuses every write to it; `VACUUM` (including `VACUUM INTO`, which would write a new file) is rejected before it runs, while TEMP tables and query-form `PRAGMA`s still work.
+    - `readOnly: true` opens the file read-only, so SQLite refuses every write to it; `VACUUM` (including `VACUUM INTO`, which would write a new file) is refused, while TEMP tables and query-form `PRAGMA`s still work.
     - `redis-command` runs calls one at a time under one global lock.
     - A Redis reply past 64 MiB stops the batch, closes the connection, and leaves later commands unsent.
 

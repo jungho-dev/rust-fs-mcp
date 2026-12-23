@@ -4,6 +4,7 @@
 //! Rewrite edits from the ast-grep CLI (--json=stream output) that file-replace mode "ast" applies.
 //! Byte offsets are raw UTF-8 file offsets (BOM and CRLF included); edit lines are reported 1-based.
 //! The file's folder is the ast-grep cwd, so the project's sgconfig.yml (languageGlobs, customLanguages) applies.
+//! A lang the extension does not map to is applied through a one-off languageGlobs config, and only when the whole file parses as that lang.
 //! Matches are parsed while ast-grep streams; a timeout or a capped output refuses the whole edit set (all-or-nothing).
 //!
 
@@ -11,7 +12,10 @@ use crate::core::external::{ExternalTool, MAX_PIPE_BYTES, ast_grep_version, run_
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // 1. Rewrite contract ---------------------------------------------------------
 // start/end: 파일 UTF-8 바이트 오프셋, line: 1부터
@@ -32,43 +36,21 @@ pub(crate) struct AstRewriteSpec<'a> {
 }
 // 단일 파일 rewrite 편집 수집
 pub(crate) fn collect_ast_edits(spec: &AstRewriteSpec<'_>) -> Result<Vec<AstEdit>, String> {
+    check_rewrite_names(spec.pattern, spec.rewrite)?;
     let version = ast_grep_version()?;
-    let mut args = vec![
-        "run".to_string(),
+    let started = Instant::now();
+    let query = [
         format!("--pattern={}", spec.pattern),
         format!("--rewrite={}", spec.rewrite),
     ];
-    if let Some(lang) = spec.lang {
-        args.push(format!("--lang={lang}"));
-    }
-    args.extend(
-        ["--color=never", "--json=stream", "--inspect=entity"]
-            .iter()
-            .map(|flag| flag.to_string()),
-    );
-    args.push(spec.path.to_string_lossy().into_owned());
-    let run = run_ast_grep(
-        &args,
-        spec.path.parent(),
-        spec.timeout_ms,
-        version,
-        spec.pattern,
-    )?;
-    // 부분 편집 집합 거절 (전부 아니면 무적용)
-    if run.timed_out {
-        return Err(format!(
-            "{} timed out after {}ms on {}, so the rewrite set is incomplete; nothing was applied. Narrow the pattern or add lang, or raise timeout_ms",
-            ExternalTool::AstGrep.backend_name(),
-            spec.timeout_ms,
-            spec.path.display()
-        ));
-    }
-    if run.capped {
-        return Err(format!(
-            "ast-grep output for {} exceeded the {} MiB pipe cap, so the rewrite set is incomplete; nothing was applied. Narrow the pattern or split the file",
-            spec.path.display(),
-            MAX_PIPE_BYTES / (1024 * 1024)
-        ));
+    let mut run = run_ast_grep(spec, &query, None, spec.timeout_ms, version)?;
+    // 확장자와 lang 불일치
+    if let Some(lang) = spec.lang
+        && run.scanned.is_some()
+        && run.skip_reason.is_none()
+        && run.matches.is_empty()
+    {
+        run = rerun_with_lang(spec, lang, &query, run, started, version)?;
     }
     if let Some(reason) = unparsed_file_reason(&run, spec.path) {
         return Err(reason);
@@ -95,7 +77,72 @@ pub(crate) fn collect_ast_edits(spec: &AstRewriteSpec<'_>) -> Result<Vec<AstEdit
     Ok(edits)
 }
 
-// 2. ast-grep runner ----------------------------------------------------------
+// 2. Rewrite variables --------------------------------------------------------
+// 텍스트의 $NAME, $$NAME, $$$NAME (시작·끝 바이트, 여러 노드 여부, 이름)
+fn scan_variables(text: &str) -> Vec<(usize, usize, bool, &str)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(dollar) = text[at..].find('$') {
+        let start = at + dollar;
+        let marks = text[start..]
+            .bytes()
+            .take(3)
+            .take_while(|byte| *byte == b'$')
+            .count();
+        let name_start = start + marks;
+        let length = text[name_start..]
+            .bytes()
+            .take_while(|byte| matches!(byte, b'A'..=b'Z' | b'_' | b'0'..=b'9'))
+            .count();
+        let name = &text[name_start..name_start + length];
+        if name.is_empty() || name.starts_with(|first: char| first.is_ascii_digit()) {
+            at = start + 1;
+            continue;
+        }
+        at = name_start + length;
+        found.push((start, at, marks == 3, name));
+    }
+    found
+}
+// ast-grep은 패턴에 없는 변수를 오류 없이 지우므로 미리 거절
+fn check_rewrite_names(pattern: &str, rewrite: &str) -> Result<(), String> {
+    // 1. 패턴이 잡는 변수 (식별자 일부와 $_NAME 제외)
+    let joins = |edge: Option<char>| edge.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+    let captured: Vec<(bool, &str)> = scan_variables(pattern)
+        .into_iter()
+        .filter(|(start, end, _, name)| {
+            !name.starts_with('_')
+                && !joins(pattern[..*start].chars().next_back())
+                && !joins(pattern[*end..].chars().next())
+        })
+        .map(|(_, _, is_multi, name)| (is_multi, name))
+        .collect();
+
+    // 2. 교체문의 첫 미정의 변수
+    let unknown = scan_variables(rewrite)
+        .into_iter()
+        .find(|(_, _, is_multi, name)| !captured.contains(&(*is_multi, *name)));
+    let Some((start, end, _, _)) = unknown else {
+        return Ok(());
+    };
+    let mut names: Vec<String> = captured
+        .iter()
+        .map(|(is_multi, name)| format!("{}{name}", if *is_multi { "$$$" } else { "$" }))
+        .collect();
+    names.sort();
+    names.dedup();
+    let known = if names.is_empty() {
+        "no variable".to_string()
+    } else {
+        names.join(", ")
+    };
+    Err(format!(
+        "The replacement references {}, but the pattern captures {known} ($_NAME is never captured); ast-grep would delete that text, so nothing was written. Use mode regex or literal to write a literal dollar name",
+        &rewrite[start..end]
+    ))
+}
+
+// 3. ast-grep runner ----------------------------------------------------------
 struct AstMatch {
     file: String,
     start: usize,
@@ -107,30 +154,140 @@ struct AstMatch {
 }
 struct AstRun {
     matches: Vec<AstMatch>,
-    // 파이프 상한 도달 (부분 결과)
-    capped: bool,
-    // 기한 도달 (부분 결과)
-    timed_out: bool,
     scanned: Option<usize>,
-    // --inspect=entity 파일별 판정
-    parsed_files: usize,
+    // sgconfig.yml 폴더
+    project_dir: Option<PathBuf>,
+    // --inspect=entity 파일 판정
+    language: Option<String>,
     skip_reason: Option<String>,
     diagnostics: Vec<String>,
 }
+// lang 강제 설정 파일 (drop 시 삭제)
+struct LangConfig {
+    path: PathBuf,
+}
+impl LangConfig {
+    fn create(lang: &str) -> Result<Self, String> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "rust-fs-mcp-ast-{}-{nanos}-{}.yml",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        // JSON은 YAML의 부분집합
+        let body = serde_json::json!({ "ruleDirs": [], "languageGlobs": { lang: ["*"] } });
+        let mut file = std::fs::File::create_new(&path)
+            .map_err(|error| format!("Failed to create {}: {error}", path.display()))?;
+        let config = Self { path };
+        file.write_all(body.to_string().as_bytes())
+            .map_err(|error| format!("Failed to write {}: {error}", config.path.display()))?;
+        Ok(config)
+    }
+}
+impl Drop for LangConfig {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            eprintln!("Failed to remove {}: {error}", self.path.display());
+        }
+    }
+}
+// 확장자 판정을 lang으로 덮어쓴 재실행
+fn rerun_with_lang(
+    spec: &AstRewriteSpec<'_>,
+    lang: &str,
+    query: &[String],
+    by_extension: AstRun,
+    started: Instant,
+    version: &str,
+) -> Result<AstRun, String> {
+    // 1. 확장자 언어로 충분한 파일 (같은 언어, 삽입 언어)
+    if let Some(host) = &by_extension.language {
+        let injects = by_extension.project_dir.as_ref().is_some_and(|dir| {
+            std::fs::read_to_string(dir.join("sgconfig.yml"))
+                .is_ok_and(|config| config.contains("languageInjections"))
+        });
+        if injects || host == "Html" || host.eq_ignore_ascii_case(lang) {
+            return Ok(by_extension);
+        }
+    }
+
+    // 2. lang 재실행 (남은 기한)
+    let mapping = match &by_extension.language {
+        Some(host) => format!("its extension maps to {host}"),
+        None => "its extension maps to no language".to_string(),
+    };
+    let remaining_ms = || {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        spec.timeout_ms.saturating_sub(elapsed_ms).max(1)
+    };
+    let config = LangConfig::create(lang)?;
+    let run = run_ast_grep(spec, query, Some(&config.path), remaining_ms(), version).map_err(
+        |error| {
+            format!(
+                "ast-grep could not parse {} as {lang} ({mapping}; a custom language needs its extension mapped with languageGlobs in the project sgconfig.yml): {error}",
+                spec.path.display()
+            )
+        },
+    )?;
+    // lang 별칭 (ts, TypeScript)
+    if run.language.is_none() || run.language == by_extension.language {
+        return Ok(run);
+    }
+
+    // 3. 구문 오류 파일 거절 (주석·문자열 오인 매치)
+    let errors = run_ast_grep(
+        spec,
+        &["--kind=ERROR".to_string()],
+        Some(&config.path),
+        remaining_ms(),
+        version,
+    )
+    .map_err(|error| {
+        format!(
+            "could not check that {} parses as {lang} ({mapping}): {error}",
+            spec.path.display()
+        )
+    })?;
+    if let Some(first) = errors.matches.iter().min_by_key(|found| found.start) {
+        return Err(format!(
+            "{} does not parse as {lang}: syntax error at line {} ({mapping}); nothing was applied. Set lang to the language the content is written in, map the extension with languageGlobs in sgconfig.yml to accept a partial parse, or use mode regex or literal",
+            spec.path.display(),
+            first.line + 1
+        ));
+    }
+    Ok(run)
+}
 fn run_ast_grep(
-    args: &[String],
-    cwd: Option<&Path>,
+    spec: &AstRewriteSpec<'_>,
+    query: &[String],
+    config: Option<&Path>,
     timeout_ms: u64,
     version: &str,
-    pattern: &str,
 ) -> Result<AstRun, String> {
-    // 1. 스트리밍 실행, 줄마다 파싱 (첫 오류 보관)
+    // 1. 인자 구성, 스트리밍 파싱 (첫 오류 보관)
+    let mut args = vec!["run".to_string()];
+    args.extend_from_slice(query);
+    if let Some(lang) = spec.lang {
+        args.push(format!("--lang={lang}"));
+    }
+    if let Some(config) = config {
+        args.push(format!("--config={}", config.display()));
+    }
+    args.extend(
+        ["--color=never", "--json=stream", "--inspect=entity"]
+            .iter()
+            .map(|flag| flag.to_string()),
+    );
+    args.push(spec.path.to_string_lossy().into_owned());
     let mut matches = Vec::new();
     let mut malformed: Option<String> = None;
     let output = run_external_lines(
         ExternalTool::AstGrep,
-        args,
-        cwd,
+        &args,
+        spec.path.parent(),
         Some(timeout_ms),
         &mut |line| {
             if malformed.is_some() || line.trim().is_empty() {
@@ -146,16 +303,15 @@ fn run_ast_grep(
     // 2. stderr 분류
     let mut run = AstRun {
         matches,
-        capped: output.stdout_capped,
-        timed_out: output.timed_out,
         scanned: None,
-        parsed_files: 0,
+        project_dir: None,
+        language: None,
         skip_reason: None,
         diagnostics: Vec::new(),
     };
     let stderr = strip_ansi(&output.stderr);
     // 메타변수 치환 문자 복원
-    let stderr = if pattern.contains('µ') {
+    let stderr = if spec.pattern.contains('µ') {
         stderr
     } else {
         stderr.replace('µ', "$")
@@ -169,11 +325,15 @@ fn run_ast_grep(
                         run.scanned = count.trim().parse::<usize>().ok();
                     }
                 }
+            } else if trace.starts_with("summary|project: ") {
+                run.project_dir = trace
+                    .split_once("projectDir=")
+                    .map(|(_, dir)| PathBuf::from(dir));
             } else if trace.starts_with("entity|file|") {
                 if let Some((_, reason)) = trace.rsplit_once(": skipped=") {
                     run.skip_reason.get_or_insert_with(|| reason.to_string());
-                } else if trace.contains(": language=") {
-                    run.parsed_files += 1;
+                } else if let Some((_, language)) = trace.rsplit_once(": language=") {
+                    run.language = Some(language.to_string());
                 }
             }
             continue;
@@ -222,6 +382,23 @@ fn run_ast_grep(
             return Err(format!("ast-grep {version}: {joined}"));
         }
     }
+
+    // 5. 부분 편집 집합 거절 (전부 아니면 무적용)
+    if output.timed_out {
+        return Err(format!(
+            "{} timed out after {}ms on {}, so the rewrite set is incomplete; nothing was applied. Narrow the pattern or add lang, or raise timeout_ms",
+            ExternalTool::AstGrep.backend_name(),
+            spec.timeout_ms,
+            spec.path.display()
+        ));
+    }
+    if output.stdout_capped {
+        return Err(format!(
+            "ast-grep output for {} exceeded the {} MiB pipe cap, so the rewrite set is incomplete; nothing was applied. Narrow the pattern or split the file",
+            spec.path.display(),
+            MAX_PIPE_BYTES / (1024 * 1024)
+        ));
+    }
     Ok(run)
 }
 // 단일 파일 미파싱 사유
@@ -237,9 +414,9 @@ fn unparsed_file_reason(run: &AstRun, path: &Path) -> Option<String> {
         };
         return Some(format!("ast-grep skipped {}: {detail}", path.display()));
     }
-    if run.parsed_files == 0 && run.matches.is_empty() {
+    if run.language.is_none() && run.matches.is_empty() {
         return Some(format!(
-            "ast-grep did not parse {}: its extension maps to no language (or not to lang); set lang to the file's language, or map the extension with languageGlobs in sgconfig.yml",
+            "ast-grep did not parse {}: its extension maps to no language; set lang to the file's language, or map the extension with languageGlobs in sgconfig.yml",
             path.display()
         ));
     }
@@ -355,7 +532,6 @@ mod tests {
     use super::*;
     use crate::core::external::ast_grep_program;
     use serde_json::json;
-    use std::path::PathBuf;
     use std::sync::OnceLock;
 
     // ast-grep 부재 시 건너뜀 (1회 판정)
@@ -379,6 +555,36 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+    #[test]
+    fn replacement_names_only_what_the_pattern_captures() {
+        for (pattern, rewrite) in [
+            ("foo($A)", "bar($A)"),
+            ("foo($A)", "bar($$A, $a, $1, $1A, ${B}, $, $$$)"),
+            ("foo($$$ARGS)", "bar($$$ARGS)"),
+            ("$X.map($$$ARGS)", "$$$ARGS.$X"),
+            ("foo-$A-b", "$A"),
+            ("foo", "$el.hide()"),
+        ] {
+            assert_eq!(check_rewrite_names(pattern, rewrite), Ok(()), "{rewrite}");
+        }
+        for (pattern, rewrite, named, known) in [
+            ("foo($A)", "bar($ARG)", "$ARG", "$A"),
+            ("foo($A)", "bar($$$A)", "$$$A", "$A"),
+            ("foo($$$ARGS)", "bar($ARGS)", "$ARGS", "$$$ARGS"),
+            ("foo($$$ARGS, $B)", "bar($$$ARG)", "$$$ARG", "$$$ARGS, $B"),
+            ("foo($_A)", "bar($_A)", "$_A", "no variable"),
+            ("foo($$$)", "bar($$$$$REST)", "$$$REST", "no variable"),
+            // 식별자 일부는 변수가 아니며 교체문에서는 지워짐
+            ("$El.show()", "$El.hide()", "$E", "no variable"),
+            ("foo$A()", "bar$A()", "$A", "no variable"),
+            ("가$A", "$A", "$A", "no variable"),
+        ] {
+            let error = check_rewrite_names(pattern, rewrite).unwrap_err();
+            let start =
+                format!("The replacement references {named}, but the pattern captures {known} (");
+            assert!(error.starts_with(&start), "{error}");
+        }
     }
     const FIXTURE: &str = "fn main() {\n    // a.unwrap() in a comment\n    let s = \"b.unwrap()\";\n    let v = c.unwrap();\n}\n";
 
@@ -468,25 +674,26 @@ mod tests {
         let dir = temp_dir("rfm-ast-unparsed");
         let text_file = dir.join("notes.txt");
         std::fs::write(&text_file, FIXTURE).unwrap();
+        let legacy = b"fn e() { // \xC7\xD1\xB1\xDB\n    k.unwrap();\n}\n";
         let euc_file = dir.join("euc.rs");
-        std::fs::write(
-            &euc_file,
-            b"fn e() { // \xC7\xD1\xB1\xDB\n    k.unwrap();\n}\n",
-        )
-        .unwrap();
-        for (path, expected) in [
-            (&text_file, "maps to no language"),
-            (&euc_file, "not valid UTF-8"),
+        std::fs::write(&euc_file, legacy).unwrap();
+        let euc_text = dir.join("euc.txt");
+        std::fs::write(&euc_text, legacy).unwrap();
+        for (path, lang, expected) in [
+            (&text_file, None, "maps to no language; set lang"),
+            (&euc_file, Some("rust"), "not valid UTF-8"),
+            (&euc_text, Some("rust"), "not valid UTF-8"),
         ] {
             let error = collect_ast_edits(&AstRewriteSpec {
                 path,
                 pattern: "$A.unwrap()",
                 rewrite: "$A?",
-                lang: Some("rust"),
+                lang,
                 timeout_ms: 20_000,
             })
             .expect_err(expected);
             assert!(error.contains(expected), "{error}");
+            assert!(error.contains(&path.display().to_string()), "{error}");
         }
         std::fs::remove_dir_all(dir).ok();
     }
@@ -639,7 +846,113 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    // 12. npm 배치·환경변수 실행 파일 -----------------------------------------
+    // 12. 확장자 무관 lang 파싱 -----------------------------------------------
+    #[test]
+    fn explicit_lang_parses_any_file_name() {
+        if !ast_grep_ready() {
+            return;
+        }
+        let dir = temp_dir("rfm-ast-lang");
+        let source = "fn 한글() {\r\n    // a.unwrap()\r\n    let 값 = 이름.unwrap();\r\n}\r\n";
+        for (name, lang) in [
+            ("notes.txt", "rust"),
+            ("노트 [a]{b}!.txt", "rs"),
+            ("no_extension", "rust"),
+            (".hidden", "Rust"),
+            ("mapped_elsewhere.py", "rust"),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, source).unwrap();
+            let edits = collect_ast_edits(&AstRewriteSpec {
+                path: &file,
+                pattern: "$A.unwrap()",
+                rewrite: "$A?",
+                lang: Some(lang),
+                timeout_ms: 20_000,
+            })
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(edits.len(), 1, "{name}");
+            assert_eq!(&source[edits[0].start..edits[0].end], "이름.unwrap()");
+            assert_eq!(edits[0].original, "이름.unwrap()");
+            assert_eq!((edits[0].replacement.as_str(), edits[0].line), ("이름?", 3));
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // 13. 내용과 다른 lang 거절 -----------------------------------------------
+    #[test]
+    fn lang_that_does_not_fit_the_content_is_an_error() {
+        if !ast_grep_ready() {
+            return;
+        }
+        let dir = temp_dir("rfm-ast-misfit");
+        let jsx = "const a = foo(1);\nconst b = <p onClick={() => foo(2)}>foo(3)</p>;\n";
+        for (name, content, pattern, lang, expected) in [
+            // 주석 안 매치
+            ("notes.txt", FIXTURE, "$A.unwrap()", "python", "as python"),
+            ("notes", FIXTURE, "missing($A)", "python", "as python"),
+            // JSX 텍스트 매치
+            ("view.tsx", jsx, "foo($A)", "typescript", "as typescript"),
+            (
+                "bad.txt",
+                FIXTURE,
+                "a.unwrap(",
+                "rust",
+                "did not parse cleanly",
+            ),
+            ("lang.txt", FIXTURE, "$A", "rustx", "rustx"),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, content).unwrap();
+            let error = collect_ast_edits(&AstRewriteSpec {
+                path: &file,
+                pattern,
+                rewrite: "x",
+                lang: Some(lang),
+                timeout_ms: 20_000,
+            })
+            .expect_err(name);
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // 14. 무매치·삽입 언어 유지 -----------------------------------------------
+    #[test]
+    fn no_match_and_embedded_languages_stay_plain() {
+        if !ast_grep_ready() {
+            return;
+        }
+        let dir = temp_dir("rfm-ast-embedded");
+        std::fs::write(
+            dir.join("sgconfig.yml"),
+            "ruleDirs: []\nlanguageInjections:\n- hostLanguage: js\n  rule:\n    pattern: css`$CONTENT`\n  injected: css\n",
+        )
+        .unwrap();
+        let page = "<p>a.foo()</p><script>b.foo()</script>\n";
+        for (name, content, pattern, lang, expected) in [
+            ("page.html", page, "$A.foo()", "js", 1),
+            ("page.html", page, "$A.bar()", "js", 0),
+            ("style.js", "f(css`a { b: c }`);\n", "color: red", "css", 0),
+            ("broken.ts", "let = = ;\n", "$A.bar()", "ts", 0),
+            ("notes.txt", FIXTURE, "$A.bar()", "rust", 0),
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, content).unwrap();
+            let edits = collect_ast_edits(&AstRewriteSpec {
+                path: &file,
+                pattern,
+                rewrite: "x",
+                lang: Some(lang),
+                timeout_ms: 20_000,
+            })
+            .unwrap_or_else(|error| panic!("{name} {pattern}: {error}"));
+            assert_eq!(edits.len(), expected, "{name} {pattern}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // 15. npm 배치·환경변수 실행 파일 -----------------------------------------
     #[test]
     fn npm_layout_and_env_override_resolve_ast_grep() {
         if !ast_grep_ready() {

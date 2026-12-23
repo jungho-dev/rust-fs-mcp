@@ -1,397 +1,527 @@
 //! arg_shape.rs
 //! tools::args::arg_shape
 //!
-//! Absorbs flat single calls, alias keys, and string-marshaled arrays before dispatch.
+//! Repairs flat calls, key spellings, and string-marshaled values, then refuses whatever the tool's input schema does not accept.
 //!
 
-use serde_json::{Map, Value, json};
+use super::arg_check::{
+    Fields, check_fields, describe_value, example_of, flag_value, payload_key, same_name,
+};
+use crate::core::args_ref::whole_number;
+use crate::protocol::catalog::input_schema;
+use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+// 스키마에 뒤쪽 키가 있을 때만 적용
+const KEY_ALIASES: [(&str, &str); 12] = [
+    ("file_path", "path"),
+    ("path", "file_path"),
+    ("from", "source"),
+    ("to", "destination"),
+    ("overwrite", "force"),
+    ("glob", "filePattern"),
+    ("include", "filePattern"),
+    ("maxDepth", "depth"),
+    ("depth", "maxDepth"),
+    ("detailed", "details"),
+    ("format", "dump"),
+    ("maxChars", "length"),
+];
+const MODE_FLAGS: [&str; 2] = ["append", "literal"];
+// 배치 도구의 최상위 대상 키
+const TARGET_LISTS: [&str; 3] = ["items", "paths", "queries"];
+const TARGET_NAMES: [&str; 7] = [
+    "path",
+    "file_path",
+    "source",
+    "destination",
+    "url",
+    "query",
+    "html",
+];
+
+// paths 전용 도구도 항목 단위로 정리한 뒤 paths로 되돌림
+static PATH_ITEM: LazyLock<Value> = LazyLock::new(
+    || json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+);
 
 // 1. Arg shape absorption -----------------------------------------------------
-// 히스토리 로그 상 최다 서버 오류가 items[]/paths[] 래핑 누락과 아이템 키 이름 혼동이므로
-// 디스패치 직전에 흡수한다: flat 단일 호출은 items/paths로 감싸고 별칭 키를 정규화.
-pub(in crate::tools) fn absorb_arg_shape(tool_name: &str, args: Value) -> Value {
+// - 뜻이 확실한 모양만 고침, 나머지는 실행 전에 거부
+pub(in crate::tools) fn absorb_arg_shape(tool_name: &str, args: Value) -> Result<Value, String> {
+    let Some(schema) = input_schema(tool_name) else {
+        return Ok(args);
+    };
     let Value::Object(mut map) = args else {
-        return args;
+        return Err(format!(
+            "Nothing ran: arguments must be one JSON object such as {}",
+            example_of(schema)
+        ));
     };
-    // 배열/객체 인수를 JSON 문자열로 마샬해 보내는 호출이 있어(paths:"[...]" 등) 원래 Value로 복원.
-    coerce_json_string(&mut map, &["items", "paths"]);
-    // items가 단일 객체로 오면 배열로 승격.
-    if matches!(map.get("items"), Some(Value::Object(_)))
-        && let Some(single) = map.remove("items")
-    {
-        map.insert("items".to_string(), Value::Array(vec![single]));
-    }
-    match tool_name {
-        "file-read" => {
-            alias_item_keys(&mut map, &[("file_path", "path")]);
-            promote_single_read_item(&mut map, &["isUrl", "offset", "length", "pages"]);
-        }
-        "file-read-line-range" => {
-            alias_item_keys(&mut map, &[("file_path", "path")]);
-            promote_single_read_item(&mut map, &["start_line", "line_count", "tail_lines"]);
-        }
-        "path-stat" | "dir-create" => normalize_paths_only(&mut map),
-        "file-write" => wrap_flat_item(
-            &mut map,
-            &[("file_path", "path")],
-            &["path"],
-            &[
-                "path",
-                "content",
-                "content_path",
-                "content_offset",
-                "content_length",
-                "mode",
-            ],
-        ),
-        "dir-list" => wrap_flat_item(
-            &mut map,
-            &[("file_path", "path")],
-            &["path"],
-            &[
-                "path",
-                "depth",
-                "maxEntries",
-                "excludePatterns",
-                "includeFiles",
-                "noDefaultExcludes",
-            ],
-        ),
-        "path-remove" => {
-            promote_paths_to_remove_items(&mut map);
-            wrap_flat_item(&mut map, &[], &["path"], &["path", "recursive", "force"]);
-        }
-        "path-copy" => wrap_flat_item(
-            &mut map,
-            &[("from", "source"), ("to", "destination")],
-            &["source", "destination"],
-            &["source", "destination", "recursive", "force"],
-        ),
-        "path-move" => wrap_flat_item(
-            &mut map,
-            &[("from", "source"), ("to", "destination")],
-            &["source", "destination"],
-            &["source", "destination"],
-        ),
-        "fs-search" => wrap_flat_item(
-            &mut map,
-            &[("file_path", "path")],
-            &["path", "pattern"],
-            &[
-                "path",
-                "pattern",
-                "pattern_path",
-                "pattern_offset",
-                "pattern_length",
-                "filePattern",
-                "ignoreCase",
-                "literal",
-                "wordMatch",
-                "multiline",
-                "maxResults",
-                "maxColumns",
-                "includeHidden",
-                "respectGitignore",
-                "noDefaultExcludes",
-                "contextLines",
-                "encoding",
-                "timeout_ms",
-            ],
-        ),
-        "file-edit" => wrap_flat_item(
-            &mut map,
-            &[("path", "file_path"), ("dry_run", "dryRun")],
-            &["file_path", "old_string"],
-            &[
-                "file_path",
-                "old_string",
-                "old_string_path",
-                "old_string_offset",
-                "old_string_length",
-                "new_string",
-                "new_string_path",
-                "new_string_offset",
-                "new_string_length",
-                "expected_replacements",
-                "replace_all",
-                "dryRun",
-            ],
-        ),
-        "file-replace" => wrap_flat_item(
-            &mut map,
-            &[
-                ("path", "file_path"),
-                ("expected_replacements", "expectedReplacements"),
-                ("max_replacements", "maxReplacements"),
-                ("dry_run", "dryRun"),
-            ],
-            &["file_path", "pattern"],
-            &[
-                "file_path",
-                "pattern",
-                "pattern_path",
-                "pattern_offset",
-                "pattern_length",
-                "replacement",
-                "replacement_path",
-                "replacement_offset",
-                "replacement_length",
-                "mode",
-                "ignoreCase",
-                "dotAll",
-                "wordMatch",
-                "maxReplacements",
-                "expectedReplacements",
-                "lang",
-                "timeout_ms",
-                "dryRun",
-            ],
-        ),
-        "file-diff" => wrap_flat_item(
-            &mut map,
-            &[("file_path", "path"), ("other_path", "otherPath")],
-            &["path"],
-            &[
-                "path",
-                "otherPath",
-                "content",
-                "content_path",
-                "content_offset",
-                "content_length",
-                "contextLines",
-                "ignoreWhitespace",
-                "algorithm",
-            ],
-        ),
-        "path-find" => wrap_flat_item(
-            &mut map,
-            &[("file_path", "path")],
-            &["path"],
-            &[
-                "path",
-                "pattern",
-                "glob",
-                "fullPath",
-                "ignoreCase",
-                "type",
-                "extension",
-                "size",
-                "changedWithin",
-                "changedBefore",
-                "empty",
-                "minDepth",
-                "maxDepth",
-                "includeHidden",
-                "respectGitignore",
-                "noDefaultExcludes",
-                "excludePatterns",
-                "followLinks",
-                "sortBy",
-                "details",
-                "maxResults",
-                "timeout_ms",
-            ],
-        ),
-        "file-edit-lines" => wrap_flat_item(
-            &mut map,
-            &[("path", "file_path"), ("dry_run", "dryRun")],
-            &["file_path", "start_line"],
-            &[
-                "file_path",
-                "start_line",
-                "end_line",
-                "replacement",
-                "replacement_path",
-                "replacement_offset",
-                "replacement_length",
-                "after",
-                "expected_lines",
-                "dryRun",
-            ],
-        ),
-        "web-extract" => wrap_flat_item(
-            &mut map,
-            &[],
-            &["html", "path"],
-            &["html", "path", "dump", "baseUrl"],
-        ),
-        _ => {}
-    }
-    Value::Object(map)
+    settle_args(tool_name, schema, &mut map).map_err(|reason| format!("Nothing ran: {reason}"))?;
+    Ok(Value::Object(map))
 }
-// 1a. 별칭 키 정규화 ----------------------------------------------------------
-fn alias_keys(object: &mut Map<String, Value>, aliases: &[(&str, &str)]) {
-    for (from, to) in aliases {
-        if object.contains_key(*to) || !object.contains_key(*from) {
-            continue;
-        }
-        if let Some(value) = object.remove(*from) {
-            object.insert((*to).to_string(), value);
-        }
-    }
-}
-fn alias_item_keys(map: &mut Map<String, Value>, aliases: &[(&str, &str)]) {
-    if aliases.is_empty() {
-        return;
-    }
-    if let Some(Value::Array(items)) = map.get_mut("items") {
-        for item in items {
-            if let Value::Object(object) = item {
-                alias_keys(object, aliases);
-            }
-        }
-    }
-}
-// 1b. flat 단일 호출을 items:[{...}] 로 래핑 ----------------------------------
-fn wrap_flat_item(
-    map: &mut Map<String, Value>,
-    aliases: &[(&str, &str)],
-    markers: &[&str],
-    item_keys: &[&str],
-) {
-    alias_item_keys(map, aliases);
-    alias_keys(map, aliases);
-    if map.contains_key("items") || !markers.iter().any(|key| map.contains_key(*key)) {
-        return;
-    }
-    let mut item = Map::new();
-    for key in item_keys {
-        if let Some(value) = map.remove(*key) {
-            item.insert((*key).to_string(), value);
-        }
-    }
-    map.insert("items".to_string(), Value::Array(vec![Value::Object(item)]));
-}
-// 1c. 단일 path 를 read 계열 items 로 승격 ------------------------------------
-fn promote_single_read_item(map: &mut Map<String, Value>, extra_keys: &[&str]) {
-    if map.contains_key("paths") || map.contains_key("items") {
-        return;
-    }
-    if !matches!(map.get("path"), Some(Value::String(_))) {
-        return;
-    }
-    let Some(path) = map.remove("path") else {
-        return;
+fn settle_args(tool_name: &str, schema: &'static Value, map: &mut Fields) -> Result<(), String> {
+    // 1. 스키마의 항목 모양
+    let own = &schema["properties"];
+    let paths_only = !own["paths"].is_null() && own["items"].is_null() && own["path"].is_null();
+    let item_schema = if paths_only {
+        &*PATH_ITEM
+    } else {
+        &own["items"]["items"]
     };
-    let mut item = Map::new();
-    item.insert("path".to_string(), path);
-    for key in extra_keys {
-        if let Some(value) = map.remove(*key) {
-            item.insert((*key).to_string(), value);
-        }
-    }
-    map.insert("items".to_string(), Value::Array(vec![Value::Object(item)]));
-}
-// 1d. paths 전용 도구의 items/path 흡수 ---------------------------------------
-fn normalize_paths_only(map: &mut Map<String, Value>) {
-    if map.contains_key("paths") {
-        return;
-    }
-    match map.remove("items") {
-        Some(Value::Array(items)) => {
-            let paths = items
-                .into_iter()
-                .filter_map(|item| match item {
-                    Value::String(text) => Some(Value::String(text)),
-                    Value::Object(mut object) => match object.remove("path") {
-                        Some(Value::String(text)) => Some(Value::String(text)),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            if !paths.is_empty() {
-                map.insert("paths".to_string(), Value::Array(paths));
-            }
-            return;
-        }
-        Some(other) => {
-            map.insert("items".to_string(), other);
-        }
-        None => {}
-    }
-    if !matches!(map.get("path"), Some(Value::String(_))) {
-        return;
-    }
-    if let Some(path) = map.remove("path") {
-        map.insert("paths".to_string(), json!([path]));
-    }
-}
-// 1e. path-remove paths 배열의 items 승격 -------------------------------------
-// path-stat/dir-create 는 이미 단순 paths 배열을 받지만 path-remove 는 items 만 받아, 에이전트가
-// paths 로 호출하면 실패한다(히스토리 확인). 공유 recursive/force 플래그를 각 항목에 접어 넣는다.
-fn promote_paths_to_remove_items(map: &mut Map<String, Value>) {
-    if map.contains_key("items") {
-        return;
-    }
-    if !matches!(map.get("paths"), Some(Value::Array(_))) {
-        return;
-    }
-    let recursive = map.get("recursive").cloned();
-    let force = map.get("force").cloned();
-    let Some(Value::Array(paths)) = map.remove("paths") else {
-        return;
-    };
-    let items: Vec<Value> = paths
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|path| {
-            let mut item = Map::new();
-            item.insert("path".to_string(), Value::String(path.to_string()));
-            if let Some(recursive) = &recursive {
-                item.insert("recursive".to_string(), recursive.clone());
-            }
-            if let Some(force) = &force {
-                item.insert("force".to_string(), force.clone());
-            }
-            Value::Object(item)
-        })
-        .collect();
-    if items.is_empty() {
-        return;
-    }
-    map.remove("recursive");
-    map.remove("force");
-    map.insert("items".to_string(), Value::Array(items));
-}
-// 1f. 문자열로 마샬된 배열/객체 인수 복원 -------------------------------------
-// 에이전트가 items/paths 를 JSON 문자열로 직렬화해 보내면(스키마 오용 실패 원인) 파싱해 되돌린다.
-fn coerce_json_string(map: &mut Map<String, Value>, keys: &[&str]) {
-    for key in keys {
-        let text = match map.get(*key) {
-            Some(Value::String(text)) => text.clone(),
-            _ => continue,
+    let item_keys = item_schema["properties"].as_object();
+    let own_keys = own.as_object();
+    tidy_fields(tool_name, map, own_keys, item_keys)?;
+
+    // 2. 단일 호출 도구 (한 항목 items는 펼침)
+    let Some(item_keys) = item_keys else {
+        let wrapped = match map.get("items") {
+            Some(Value::Array(items)) => items.len() == 1 && items[0].is_object(),
+            other => other.is_some_and(Value::is_object),
         };
-        let trimmed = text.trim_start();
-        if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
-            continue;
+        if wrapped && let Some(items) = map.remove("items") {
+            let single = match items {
+                Value::Array(mut items) => items.pop().unwrap_or_default(),
+                single => single,
+            };
+            let Value::Object(mut single) = single else {
+                return Err("items[0] must be an object".to_string());
+            };
+            tidy_fields(tool_name, &mut single, own_keys, None)?;
+            for (key, value) in single {
+                put_once(map, &key, value, &key)?;
+            }
         }
-        if let Ok(parsed) = serde_json::from_str::<Value>(&text)
-            && (parsed.is_array() || parsed.is_object())
-        {
-            map.insert((*key).to_string(), parsed);
+        settle_payloads(tool_name, map, schema)?;
+        return check_fields(tool_name, map, schema, None);
+    };
+
+    // 3. 대상이 따로 있을 때의 빈 대상 키 (빈 이름은 목록이 있을 때만 버림)
+    drop_blank(map, &TARGET_NAMES, &TARGET_LISTS);
+    drop_blank(map, &TARGET_LISTS, &TARGET_LISTS);
+    drop_blank(map, &TARGET_LISTS, &TARGET_NAMES);
+
+    // 4. 최상위의 항목 키 분리 (path-remove 플래그는 핸들러가 항목만 읽음)
+    let loose_keys: Vec<&String> = item_keys
+        .keys()
+        .filter(|key| own[key.as_str()].is_null() || tool_name == "path-remove")
+        .filter(|key| map.contains_key(key.as_str()))
+        .collect();
+    let mut loose = Fields::new();
+    for key in loose_keys {
+        loose.extend(map.remove_entry(key));
+    }
+    if item_keys.contains_key("tail_lines") {
+        loose.extend(map.remove_entry("end_line"));
+    }
+
+    // 5. paths를 항목으로
+    let listed = map.contains_key("items");
+    let mut entries: Vec<Value> = Vec::new();
+    let takes_paths = item_keys.contains_key("path") && !item_keys.contains_key("content");
+    let fold_paths = takes_paths
+        && map.get("paths").is_some_and(Value::is_array)
+        && (listed || !loose.is_empty() || tool_name == "path-remove" || own["paths"].is_null());
+    if fold_paths && let Some(Value::Array(paths)) = map.remove("paths") {
+        if paths.is_empty() {
+            return Err(format!("paths is empty; send {}", example_of(schema)));
+        }
+        for (index, path) in paths.into_iter().enumerate() {
+            if !path.as_str().is_some_and(|text| !text.is_empty()) {
+                let found = describe_value(&path);
+                return Err(format!("paths[{index}] must be a path string, not {found}"));
+            }
+            entries.push(json!({ "path": path }));
         }
     }
+
+    // 6. items 목록 (단일 객체, 경로 문자열 허용)
+    let sole_key = match item_schema["required"].as_array().map(Vec::as_slice) {
+        Some([Value::String(key)]) => Some(key),
+        _ => None,
+    };
+    let items = match map.remove("items") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items,
+        Some(single @ Value::Object(_)) => vec![single],
+        Some(other) => {
+            let (example, found) = (example_of(item_schema), describe_value(&other));
+            return Err(format!(
+                "items must be an array such as [{example}], not {found}"
+            ));
+        }
+    };
+    if listed && items.is_empty() {
+        return Err(format!(
+            "items is empty; send [{}]",
+            example_of(item_schema)
+        ));
+    }
+    for (index, item) in items.into_iter().enumerate() {
+        let item = match (item, sole_key) {
+            (item @ Value::Object(_), _) => item,
+            (Value::String(text), Some(key)) => json!({ key: text }),
+            (other, _) => {
+                let (example, found) = (example_of(item_schema), describe_value(&other));
+                return Err(format!(
+                    "items[{index}] must be an object such as {example}, not {found}"
+                ));
+            }
+        };
+        entries.push(item);
+    }
+    let flat = entries.is_empty() && !loose.is_empty() && !map.contains_key("paths");
+    if flat {
+        entries.push(Value::Object(std::mem::take(&mut loose)));
+    }
+
+    // 7. 항목마다 정리와 검사
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let Value::Object(item) = entry else {
+            continue;
+        };
+        let settled = settle_item(tool_name, item, map, &loose, schema, item_schema);
+        let place = if flat {
+            String::new()
+        } else {
+            format!("items[{index}].")
+        };
+        settled.map_err(|reason| format!("{place}{reason}"))?;
+    }
+
+    // 8. 결과 배치와 최상위 검사
+    if paths_only && !entries.is_empty() {
+        let paths = entries.iter_mut().map(|entry| entry["path"].take());
+        map.insert("paths".to_string(), Value::Array(paths.collect()));
+    } else if !entries.is_empty() {
+        map.insert("items".to_string(), Value::Array(entries));
+    }
+    check_fields(tool_name, map, schema, Some(item_keys))?;
+
+    // 9. 대상 없음
+    let targets = ["items", "paths", "queries", "query", "url"];
+    if !targets.iter().any(|key| map.contains_key(*key)) {
+        let example = if paths_only {
+            example_of(schema)
+        } else {
+            format!("{{\"items\":[{}]}}", example_of(item_schema))
+        };
+        return Err(format!("no target was given; send {example}"));
+    }
+    Ok(())
+}
+// 2. One item -----------------------------------------------------------------
+fn settle_item(
+    tool_name: &str,
+    item: &mut Fields,
+    map: &mut Fields,
+    loose: &Fields,
+    schema: &Value,
+    item_schema: &Value,
+) -> Result<(), String> {
+    // 1. 키 이름
+    let own = &schema["properties"];
+    let item_keys = item_schema["properties"].as_object();
+    tidy_fields(tool_name, item, item_keys, own.as_object())?;
+
+    // 2. items 옆 옵션 = 모든 항목에 적용
+    for (key, value) in loose {
+        if item.get(key).is_some_and(|present| present != value) {
+            return Err(format!(
+                "{key} differs from the top-level {key}; send it in one place"
+            ));
+        }
+        item.entry(key.as_str()).or_insert_with(|| value.clone());
+    }
+
+    // 3. 최상위 전용 옵션 올림
+    let raised: Vec<String> = item
+        .keys()
+        .filter(|key| item_keys.is_some_and(|known| !known.contains_key(*key)))
+        .filter(|key| !own[key.as_str()].is_null() && !key.starts_with("args_"))
+        .filter(|key| own[key.as_str()]["type"] != "array")
+        .cloned()
+        .collect();
+    for key in raised {
+        let Some(value) = item.remove(&key) else {
+            continue;
+        };
+        put_once(map, &key, value, &key)?;
+    }
+
+    // 4. 줄 범위, 본문 참조, 형식
+    if item_keys.is_some_and(|known| known.contains_key("tail_lines")) {
+        settle_line_window(item)?;
+    }
+    settle_payloads(tool_name, item, item_schema)?;
+    check_fields(tool_name, item, item_schema, None)
+}
+// 3. Key names and marshaled values -------------------------------------------
+fn tidy_fields(
+    tool_name: &str,
+    fields: &mut Fields,
+    own: Option<&Fields>,
+    other: Option<&Fields>,
+) -> Result<(), String> {
+    // 1. null = 미지정
+    fields.retain(|_, value| !value.is_null());
+
+    // 2. 키 이름 (표기 차이, 별칭)
+    let rule_of = |key: &str| {
+        own.and_then(|known| known.get(key))
+            .or_else(|| other.and_then(|known| known.get(key)))
+    };
+    let unknown: Vec<String> = fields
+        .keys()
+        .filter(|key| rule_of(key.as_str()).is_none())
+        .cloned()
+        .collect();
+    for key in unknown {
+        let names = own.into_iter().chain(other).flat_map(|known| known.keys());
+        let spelled = names
+            .filter(|name| !name.starts_with("args_"))
+            .find(|name| same_name(name, &key));
+        // git 도구의 file_path = 저장소 경로로 단정 불가
+        let alias = KEY_ALIASES
+            .iter()
+            .filter(|(from, to)| same_name(from, &key) && rule_of(to).is_some())
+            .find(|(_, to)| match *to {
+                "path" => !tool_name.starts_with("git-"),
+                "force" => rule_of("destination").is_some(),
+                _ => true,
+            });
+        let target = spelled.map(String::as_str).or(alias.map(|(_, to)| *to));
+        if let Some(target) = target
+            && let Some(value) = fields.remove(&key)
+        {
+            put_once(fields, target, value, &key)?;
+        }
+    }
+
+    // 3. 빈 선택값 = 미지정
+    fields.retain(|key, value| {
+        let is_choice = rule_of(key).is_some_and(|rule| rule["enum"].is_array());
+        !is_choice || value != ""
+    });
+
+    // 4. append, literal 플래그 = mode 값
+    for flag in MODE_FLAGS {
+        let modes = rule_of("mode").and_then(|rule| rule["enum"].as_array());
+        let is_mode = modes.is_some_and(|modes| modes.iter().any(|mode| mode == flag));
+        if !is_mode || rule_of(flag).is_some() || !fields.contains_key(flag) {
+            continue;
+        }
+        let Some(wanted) = fields.get(flag).and_then(flag_value) else {
+            return Err(format!(
+                "{flag} must be true or false; or send mode \"{flag}\""
+            ));
+        };
+        fields.remove(flag);
+        let current = fields.get("mode").and_then(Value::as_str);
+        let matches_mode = current.is_some_and(|mode| same_name(mode, flag));
+        if current.is_some() && matches_mode != wanted {
+            return Err(format!(
+                "{flag} {wanted} contradicts mode; send only mode \"{flag}\" or another mode"
+            ));
+        }
+        if wanted {
+            fields.insert("mode".to_string(), json!(flag));
+        }
+    }
+
+    // 5. JSON 문자열로 온 배열, 객체
+    for (key, value) in fields.iter_mut() {
+        let rule = rule_of(key);
+        let kind = match rule {
+            Some(rule) => rule["type"].as_str().unwrap_or_default(),
+            None if key == "items" || key == "paths" => "array",
+            None => "",
+        };
+        if !matches!(kind, "array" | "object") {
+            continue;
+        }
+        let text = value
+            .as_str()
+            .filter(|text| text.trim_start().starts_with(['[', '{']));
+        if let Some(text) = text {
+            let parsed = serde_json::from_str::<Value>(text);
+            *value = parsed.map_err(|error| {
+                format!("{key} is text that is not valid JSON ({error}); send a real {kind}")
+            })?;
+        }
+
+        // 평면 argv, 숫자 인자
+        let argv_list = rule.is_some_and(|rule| rule["items"]["type"] == "array");
+        let Some(argvs) = value.as_array_mut().filter(|_| argv_list) else {
+            continue;
+        };
+        if !argvs.is_empty() && !argvs.iter().any(|argv| argv.is_array() || argv.is_object()) {
+            *argvs = vec![Value::Array(std::mem::take(argvs))];
+        }
+        let words = argvs.iter_mut().filter_map(Value::as_array_mut).flatten();
+        for word in words.filter(|word| word.is_number()) {
+            *word = Value::String(word.to_string());
+        }
+    }
+    Ok(())
+}
+fn put_once(fields: &mut Fields, key: &str, value: Value, sent: &str) -> Result<(), String> {
+    if fields.get(key).is_some_and(|present| *present != value) {
+        return Err(format!(
+            "{sent} was sent twice with different values; send one {key}"
+        ));
+    }
+    fields.insert(key.to_string(), value);
+    Ok(())
+}
+// 같은 입력을 가리키는 다른 키에 값이 있으면 빈 키는 미지정
+fn drop_blank(fields: &mut Fields, keys: &[&str], rivals: &[&str]) {
+    let is_blank = |value: &Value| value == "" || value.as_array().is_some_and(Vec::is_empty);
+    let named = rivals
+        .iter()
+        .filter_map(|key| fields.get(*key))
+        .any(|value| !is_blank(value));
+    if named {
+        fields.retain(|key, value| !keys.contains(&key.as_str()) || !is_blank(value));
+    }
+}
+// 4. Line windows -------------------------------------------------------------
+fn settle_line_window(item: &mut Fields) -> Result<(), String> {
+    // 1. 끝에서 N줄
+    let start = item.get("start_line").map(whole_number);
+    if let Some(tail) = item.get("tail_lines").and_then(whole_number) {
+        if let Some(Some(start)) = start.filter(|start| *start > Some(1)) {
+            return Err(format!(
+                "start_line {start} with tail_lines {tail} has two meanings; send {{\"start_line\":{start},\"line_count\":{tail}}} or {{\"tail_lines\":{tail}}}"
+            ));
+        }
+        if start.is_none_or(|start| start == Some(1)) {
+            item.remove("start_line");
+            item.remove("line_count");
+        }
+        return Ok(());
+    }
+
+    // 2. end_line = line_count로 환산
+    let Some(end) = item.get("end_line").and_then(whole_number) else {
+        return Ok(());
+    };
+    let Some(start) = start.unwrap_or(Some(1)) else {
+        return Ok(());
+    };
+    if end < start {
+        return Err(format!("end_line {end} is before start_line {start}"));
+    }
+    let count = end - start + 1;
+    let sent = item.get("line_count").map(whole_number);
+    if sent.is_some_and(|sent| sent != Some(count)) {
+        return Err(format!(
+            "end_line {end} and line_count disagree; send only line_count"
+        ));
+    }
+    item.remove("end_line");
+    item.insert("line_count".to_string(), json!(count));
+    Ok(())
+}
+// 5. Payload references -------------------------------------------------------
+fn settle_payloads(tool_name: &str, fields: &mut Fields, schema: &Value) -> Result<(), String> {
+    let properties = schema["properties"].as_object();
+    for path_key in properties.into_iter().flat_map(|known| known.keys()) {
+        // 1. 빈 참조 경로 = 미지정
+        let is_reference = path_key.ends_with("_path") || path_key.ends_with("Path");
+        let is_required = schema["required"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|key| key == path_key));
+        if !is_reference || is_required {
+            continue;
+        }
+        if fields.get(path_key).is_some_and(|path| path == "") {
+            fields.remove(path_key);
+        }
+        let Some(inline_key) = payload_key(path_key, properties) else {
+            continue;
+        };
+
+        // 2. 본문 한 곳
+        if fields.contains_key(path_key) {
+            if fields.get(inline_key).is_some_and(|text| text != "") {
+                return Err(format!(
+                    "{inline_key} and {path_key} were both sent; send only one"
+                ));
+            }
+            fields.remove(inline_key);
+            continue;
+        }
+
+        // 3. 참조 없는 구간 지정 (length는 자기 계산값이라 버림)
+        let snake = path_key.ends_with("_path");
+        let (offset_key, length_key) = if snake {
+            (
+                format!("{inline_key}_offset"),
+                format!("{inline_key}_length"),
+            )
+        } else {
+            (format!("{inline_key}Offset"), format!("{inline_key}Length"))
+        };
+        let offset = fields.remove(&offset_key);
+        if offset.is_some_and(|offset| whole_number(&offset) != Some(0)) {
+            return Err(format!("{offset_key} works only with {path_key}"));
+        }
+        let length = fields.remove(&length_key);
+        if length.is_some_and(|length| whole_number(&length).is_none()) {
+            return Err(format!("{length_key} must be a whole number, 0 or more"));
+        }
+
+        // 4. 본문 누락 (빈 값으로 단정하면 텍스트 삭제)
+        let optional = matches!(tool_name, "file-diff" | "git-amend");
+        if !optional && !fields.contains_key(inline_key) {
+            return Err(format!(
+                "{inline_key} is missing; send {inline_key} or {path_key}, such as {}",
+                example_of(schema)
+            ));
+        }
+    }
+
+    // 5. 둘 중 하나만 쓰는 키
+    let either = match tool_name {
+        "web-extract" => ["html", "path"],
+        "git-show" => ["object", "objects"],
+        "file-diff" => ["content", "otherPath"],
+        _ => return Ok(()),
+    };
+    drop_blank(fields, &either, &either);
+    // file-diff는 핸들러가 해당 항목만 거부
+    if tool_name != "file-diff" && either.iter().all(|key| fields.contains_key(*key)) {
+        let [first, second] = either;
+        return Err(format!(
+            "{first} and {second} were both sent; send only one"
+        ));
+    }
+    if tool_name == "web-extract" && !either.iter().any(|key| fields.contains_key(*key)) {
+        return Err("html is missing; send html or path".to_string());
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn absorbs_flat_single_item_args() {
-        let listed = absorb_arg_shape("dir-list", json!({ "path": "C:/x", "depth": 1 }));
+        let listed = absorb_arg_shape("dir-list", json!({ "path": "C:/x", "depth": 1 })).unwrap();
         assert_eq!(listed["items"][0]["path"], "C:/x");
         assert_eq!(listed["items"][0]["depth"], 1);
         let written = absorb_arg_shape(
             "file-write",
             json!({ "file_path": "C:/x.txt", "content": "a" }),
-        );
+        )
+        .unwrap();
         assert_eq!(written["items"][0]["path"], "C:/x.txt");
         let edited = absorb_arg_shape(
             "file-edit",
             json!({ "path": "C:/x.txt", "old_string": "a", "new_string": "b" }),
-        );
+        )
+        .unwrap();
         assert_eq!(edited["items"][0]["file_path"], "C:/x.txt");
         assert!(edited.get("path").is_none());
     }
@@ -400,12 +530,14 @@ mod tests {
         let written = absorb_arg_shape(
             "file-write",
             json!({ "items": [{ "file_path": "C:/y.txt", "content": "b" }] }),
-        );
+        )
+        .unwrap();
         assert_eq!(written["items"][0]["path"], "C:/y.txt");
         let copied = absorb_arg_shape(
             "path-copy",
             json!({ "items": [{ "from": "C:/a", "to": "C:/b" }] }),
-        );
+        )
+        .unwrap();
         assert_eq!(copied["items"][0]["source"], "C:/a");
         assert_eq!(copied["items"][0]["destination"], "C:/b");
     }
@@ -414,10 +546,11 @@ mod tests {
         let ranged = absorb_arg_shape(
             "file-read-line-range",
             json!({ "path": "C:/a.txt", "start_line": 3, "line_count": 2 }),
-        );
+        )
+        .unwrap();
         assert_eq!(ranged["items"][0]["path"], "C:/a.txt");
         assert_eq!(ranged["items"][0]["start_line"], 3);
-        let read = absorb_arg_shape("file-read", json!({ "path": "C:/a.txt" }));
+        let read = absorb_arg_shape("file-read", json!({ "path": "C:/a.txt" })).unwrap();
         assert_eq!(read["items"][0]["path"], "C:/a.txt");
     }
     #[test]
@@ -425,9 +558,10 @@ mod tests {
         let stat = absorb_arg_shape(
             "path-stat",
             json!({ "items": [{ "path": "C:/a" }, "C:/b"] }),
-        );
+        )
+        .unwrap();
         assert_eq!(stat["paths"], json!(["C:/a", "C:/b"]));
-        let created = absorb_arg_shape("dir-create", json!({ "path": "C:/new" }));
+        let created = absorb_arg_shape("dir-create", json!({ "path": "C:/new" })).unwrap();
         assert_eq!(created["paths"], json!(["C:/new"]));
     }
     #[test]
@@ -435,14 +569,16 @@ mod tests {
         let tail = absorb_arg_shape(
             "file-read-line-range",
             json!({ "path": "C:/a.log", "tail_lines": 3 }),
-        );
+        )
+        .unwrap();
         assert_eq!(tail["items"][0]["path"], "C:/a.log");
         assert_eq!(tail["items"][0]["tail_lines"], 3);
         assert!(tail.get("tail_lines").is_none());
         let stat = absorb_arg_shape(
             "path-stat",
             json!({ "path": "C:/a.log", "lines": true, "hash": "sha256" }),
-        );
+        )
+        .unwrap();
         assert_eq!(stat["paths"], json!(["C:/a.log"]));
         assert_eq!(stat["lines"], true);
         assert_eq!(stat["hash"], "sha256");
@@ -452,14 +588,15 @@ mod tests {
         let shaped = absorb_arg_shape(
             "file-write",
             json!({ "items": { "path": "C:/z.txt", "content": "c" } }),
-        );
+        )
+        .unwrap();
         assert_eq!(shaped["items"][0]["path"], "C:/z.txt");
     }
     #[test]
     fn leaves_proper_batch_args_untouched() {
         let args =
             json!({ "items": [{ "path": "C:/a" }, { "path": "C:/b" }], "allowMissing": true });
-        let shaped = absorb_arg_shape("dir-list", args.clone());
+        let shaped = absorb_arg_shape("dir-list", args.clone()).unwrap();
         assert_eq!(shaped, args);
     }
     #[test]
@@ -468,7 +605,8 @@ mod tests {
         let shaped = absorb_arg_shape(
             "path-remove",
             json!({ "paths": ["C:/a", "C:/b"], "recursive": true }),
-        );
+        )
+        .unwrap();
         assert_eq!(shaped["items"][0]["path"], "C:/a");
         assert_eq!(shaped["items"][1]["path"], "C:/b");
         assert_eq!(shaped["items"][0]["recursive"], true);
@@ -479,10 +617,11 @@ mod tests {
     #[test]
     fn coerces_json_string_encoded_arrays() {
         // 에이전트가 배열을 JSON 문자열로 보내도(스키마 오용 실패 재현) 파싱해 정상 shape 로 흡수한다.
-        let removed = absorb_arg_shape("path-remove", json!({ "paths": "[\"C:/a\", \"C:/b\"]" }));
+        let removed =
+            absorb_arg_shape("path-remove", json!({ "paths": "[\"C:/a\", \"C:/b\"]" })).unwrap();
         assert_eq!(removed["items"][0]["path"], "C:/a");
         assert_eq!(removed["items"][1]["path"], "C:/b");
-        let stat = absorb_arg_shape("path-stat", json!({ "paths": "[\"C:/x\"]" }));
+        let stat = absorb_arg_shape("path-stat", json!({ "paths": "[\"C:/x\"]" })).unwrap();
         assert_eq!(stat["paths"][0], "C:/x");
     }
     #[test]
@@ -490,33 +629,336 @@ mod tests {
         let replaced = absorb_arg_shape(
             "file-replace",
             json!({ "path": "C:/a.rs", "pattern": "a", "replacement": "b", "expected_replacements": 2 }),
-        );
+        ).unwrap();
         assert_eq!(replaced["items"][0]["file_path"], "C:/a.rs");
         assert_eq!(replaced["items"][0]["expectedReplacements"], 2);
-        let found = absorb_arg_shape("path-find", json!({ "path": "C:/r", "glob": "*.rs" }));
+        let found =
+            absorb_arg_shape("path-find", json!({ "path": "C:/r", "glob": "*.rs" })).unwrap();
         assert_eq!(found["items"][0]["glob"], "*.rs");
         let diffed = absorb_arg_shape(
             "file-diff",
             json!({ "file_path": "C:/a", "other_path": "C:/b" }),
-        );
+        )
+        .unwrap();
         assert_eq!(diffed["items"][0]["path"], "C:/a");
         assert_eq!(diffed["items"][0]["otherPath"], "C:/b");
         let previewed = absorb_arg_shape(
             "file-edit",
             json!({ "path": "C:/x", "old_string": "a", "new_string": "b", "dryRun": true }),
-        );
+        )
+        .unwrap();
         assert_eq!(previewed["items"][0]["dryRun"], true);
         let snake = absorb_arg_shape(
             "file-edit-lines",
-            json!({ "items": [{ "file_path": "C:/x", "start_line": 1, "dry_run": true }] }),
-        );
+            json!({ "items": [{ "file_path": "C:/x", "start_line": 1, "replacement": "a", "dry_run": true }] }),
+        )
+        .unwrap();
         assert_eq!(snake["items"][0]["dryRun"], true);
         assert!(snake["items"][0].get("dry_run").is_none());
     }
     #[test]
-    fn leaves_non_json_string_paths_for_handler_error() {
-        // JSON 이 아닌 문자열은 파싱하지 않고 그대로 둬 핸들러가 명확히 오류를 낸다.
-        let shaped = absorb_arg_shape("path-stat", json!({ "paths": "C:/single" }));
-        assert_eq!(shaped["paths"], "C:/single");
+    fn refuses_non_json_string_paths() {
+        // JSON 이 아닌 문자열은 배열로 추측하지 않고 명확히 오류를 낸다.
+        let refused = absorb_arg_shape("path-stat", json!({ "paths": "C:/single" })).unwrap_err();
+        assert!(refused.contains("paths must be an array"), "{refused}");
+        assert!(refused.contains("C:/single"), "{refused}");
+        let broken = absorb_arg_shape("path-stat", json!({ "paths": "[\"C:/a\"" })).unwrap_err();
+        assert!(broken.contains("not valid JSON"), "{broken}");
+    }
+    #[test]
+    fn promotes_stringified_scalars_by_schema_type() {
+        // 1. 불리언, 숫자
+        let found = absorb_arg_shape(
+            "path-find",
+            json!({ "items": [{ "path": "C:/a", "lines": "true", "maxResults": "10", "timeout_ms": 1500.5 }] }),
+        )
+        .unwrap();
+        let item = &found["items"][0];
+        assert_eq!(item["lines"], true);
+        assert_eq!(item["maxResults"], 10);
+        assert_eq!(item["timeout_ms"], 1501);
+
+        // 2. 숫자처럼 보이는 글자는 그대로
+        let shown = absorb_arg_shape("git-show", json!({ "path": "C:/r", "object": "123456" }));
+        assert_eq!(shown.unwrap()["object"], "123456");
+        for (key, value) in [("maxResults", "10x"), ("lines", "yes")] {
+            let args = json!({ "path": "C:/a", key: value });
+            let refused = absorb_arg_shape("path-find", args).unwrap_err();
+            assert!(
+                refused.contains(key) && refused.contains(value),
+                "{refused}"
+            );
+        }
+    }
+    #[test]
+    fn keeps_redis_argv_shapes() {
+        let flat = json!({ "commands": ["LRANGE", "list", 0, -1] });
+        let expected = json!([["LRANGE", "list", "0", "-1"]]);
+        let shaped = absorb_arg_shape("redis-command", flat).unwrap();
+        assert_eq!(shaped["commands"], expected);
+        let text = json!({ "commands": "[[\"LRANGE\",\"list\",0,-1]]" });
+        let shaped = absorb_arg_shape("redis-command", text).unwrap();
+        assert_eq!(shaped["commands"], expected);
+    }
+    #[test]
+    fn options_beside_items_reach_every_item() {
+        let args = json!({ "items": ["C:/a", { "path": "C:/b" }], "recursive": "true" });
+        let shaped = absorb_arg_shape("path-remove", args).unwrap();
+        let flags: Vec<&Value> = (0..2).map(|at| &shaped["items"][at]["recursive"]).collect();
+        assert_eq!(flags, [true, true]);
+        assert!(shaped.get("recursive").is_none());
+        let args = json!({ "paths": ["C:/a"], "items": [{ "path": "C:/b", "force": false }], "force": true });
+        let refused = absorb_arg_shape("path-remove", args).unwrap_err();
+        assert!(refused.contains("items[1].force differs"), "{refused}");
+    }
+    #[test]
+    fn flat_path_move_keeps_force() {
+        let flags = [
+            ("force", json!(true)),
+            ("force", json!("true")),
+            ("overwrite", json!(true)),
+        ];
+        for (key, flag) in flags {
+            let args = json!({ "source": "C:/a", "destination": "C:/b", key: flag });
+            let shaped = absorb_arg_shape("path-move", args).unwrap();
+            let expected = json!([{ "source": "C:/a", "destination": "C:/b", "force": true }]);
+            assert_eq!(shaped, json!({ "items": expected }), "{key}");
+        }
+    }
+    #[test]
+    fn refuses_calls_with_two_readings() {
+        let calls = [
+            (
+                "path-find",
+                json!({ "path": "C:/a", "maxDepth": 1, "max_depth": 2 }),
+                "maxDepth",
+            ),
+            (
+                "path-copy",
+                json!({ "from": "a", "source": "b", "to": "c" }),
+                "source",
+            ),
+            (
+                "path-remove",
+                json!({ "path": "C:/a", "overwrite": true }),
+                "overwrite",
+            ),
+            (
+                "file-write",
+                json!({ "paths": ["C:/a", "C:/b"], "content": "x" }),
+                "paths",
+            ),
+            (
+                "git-diff",
+                json!({ "path": "C:/r", "file_path": "a.rs" }),
+                "file_path",
+            ),
+            (
+                "web-extract",
+                json!({ "html": "<p>", "path": "C:/a.html" }),
+                "only one",
+            ),
+            (
+                "file-read-line-range",
+                json!({ "path": "C:/a", "start_line": 9, "end_line": 3 }),
+                "end_line",
+            ),
+        ];
+        for (tool, args, hint) in calls {
+            let refused = absorb_arg_shape(tool, args).unwrap_err();
+            assert!(refused.contains(hint), "{tool}: {refused}");
+        }
+    }
+    #[test]
+    fn blank_targets_beside_a_real_one_are_not_given() {
+        let item = json!([{ "path": "C:/a" }]);
+        let page = json!([{ "url": "https://a.test" }]);
+        // (도구, 호출, 정리된 호출)
+        let calls = [
+            (
+                "file-read",
+                json!({ "paths": [], "items": item }),
+                json!({ "items": item }),
+            ),
+            (
+                "file-read",
+                json!({ "paths": ["C:/a"], "items": [] }),
+                json!({ "paths": ["C:/a"] }),
+            ),
+            (
+                "file-read",
+                json!({ "path": "C:/a", "paths": "[]", "items": "" }),
+                json!({ "items": item }),
+            ),
+            (
+                "file-read",
+                json!({ "path": "", "items": item }),
+                json!({ "items": item }),
+            ),
+            (
+                "file-read-line-range",
+                json!({ "paths": [], "items": item }),
+                json!({ "items": item }),
+            ),
+            (
+                "path-stat",
+                json!({ "paths": ["C:/a"], "items": [] }),
+                json!({ "paths": ["C:/a"] }),
+            ),
+            (
+                "path-stat",
+                json!({ "paths": [], "items": item }),
+                json!({ "paths": ["C:/a"] }),
+            ),
+            (
+                "path-remove",
+                json!({ "paths": [], "items": item }),
+                json!({ "items": item }),
+            ),
+            (
+                "path-remove",
+                json!({ "paths": ["C:/a"], "items": [] }),
+                json!({ "items": item }),
+            ),
+            (
+                "web-fetch",
+                json!({ "url": "https://a.test", "items": [] }),
+                json!({ "url": "https://a.test" }),
+            ),
+            (
+                "web-fetch",
+                json!({ "url": "", "items": page }),
+                json!({ "items": page }),
+            ),
+            (
+                "web-search",
+                json!({ "query": "x", "queries": [], "items": [] }),
+                json!({ "query": "x" }),
+            ),
+            (
+                "web-search",
+                json!({ "query": "", "queries": ["x"], "items": [] }),
+                json!({ "queries": ["x"] }),
+            ),
+            (
+                "web-extract",
+                json!({ "path": "C:/a", "html": "" }),
+                json!({ "items": item }),
+            ),
+            (
+                "web-extract",
+                json!({ "items": [{ "html": "<p>", "path": "" }] }),
+                json!({ "items": [{ "html": "<p>" }] }),
+            ),
+            (
+                "git-show",
+                json!({ "path": "C:/r", "object": "HEAD", "objects": [] }),
+                json!({ "path": "C:/r", "object": "HEAD" }),
+            ),
+            (
+                "git-show",
+                json!({ "path": "C:/r", "object": "", "objects": ["HEAD"] }),
+                json!({ "path": "C:/r", "objects": ["HEAD"] }),
+            ),
+            (
+                "file-diff",
+                json!({ "path": "C:/a", "otherPath": "C:/b", "content": "" }),
+                json!({ "items": [{ "path": "C:/a", "otherPath": "C:/b" }] }),
+            ),
+        ];
+        for (tool, call, expected) in calls {
+            let shaped = absorb_arg_shape(tool, call.clone());
+            assert_eq!(shaped, Ok(expected), "{tool} {call}");
+        }
+    }
+    #[test]
+    fn blank_targets_alone_are_still_refused() {
+        let calls = [
+            ("file-read", json!({ "paths": [] }), "paths is empty"),
+            (
+                "file-read",
+                json!({ "paths": [], "items": [] }),
+                "paths is empty",
+            ),
+            (
+                "path-remove",
+                json!({ "paths": [], "items": [], "recursive": true }),
+                "paths is empty",
+            ),
+            (
+                "path-remove",
+                json!({ "path": "", "items": [], "recursive": true }),
+                "items is empty",
+            ),
+            (
+                "path-find",
+                json!({ "path": "", "glob": "*" }),
+                "path is empty",
+            ),
+            (
+                "download-to-file",
+                json!({ "url": "https://a.test", "path": "", "items": [] }),
+                "path is empty",
+            ),
+            ("web-fetch", json!({ "items": [] }), "items is empty"),
+            (
+                "git-show",
+                json!({ "path": "C:/r", "objects": [] }),
+                "objects is empty",
+            ),
+            (
+                "file-write",
+                json!({ "path": "C:/a", "items": [] }),
+                "content is missing",
+            ),
+        ];
+        for (tool, call, hint) in calls {
+            let refused = absorb_arg_shape(tool, call.clone()).unwrap_err();
+            assert!(refused.contains(hint), "{tool} {call}: {refused}");
+        }
+    }
+    #[test]
+    fn empty_text_and_empty_choices_keep_their_meaning() {
+        // 1. 빈 본문은 값
+        let bodies = [
+            ("file-write", json!([{ "path": "C:/a", "content": "" }])),
+            (
+                "file-edit",
+                json!([{ "file_path": "C:/a", "old_string": "x", "new_string": "" }]),
+            ),
+            (
+                "file-edit-lines",
+                json!([{ "file_path": "C:/a", "start_line": 1, "replacement": "" }]),
+            ),
+            (
+                "file-replace",
+                json!([{ "file_path": "C:/a", "pattern": "x", "replacement": "" }]),
+            ),
+            ("file-diff", json!([{ "path": "C:/a", "content": "" }])),
+            ("web-extract", json!([{ "html": "" }])),
+        ];
+        for (tool, items) in bodies {
+            let shaped = absorb_arg_shape(tool, json!({ "items": items, "paths": [] }));
+            assert_eq!(shaped, Ok(json!({ "items": items })), "{tool}");
+        }
+
+        // 2. 빈 선택값은 미지정
+        let args = json!({ "path": "C:/a", "content": "x", "mode": "", "append": true });
+        let written = absorb_arg_shape("file-write", args).unwrap();
+        assert_eq!(written["items"][0]["mode"], "append");
+        let args = json!({ "path": "C:/r", "object": "HEAD", "format": "" });
+        let shown = absorb_arg_shape("git-show", args).unwrap();
+        assert_eq!(shown, json!({ "path": "C:/r", "object": "HEAD" }));
+        let args = json!({ "items": [{ "url": "https://a.test", "dump": "" }], "dump": "" });
+        let fetched = absorb_arg_shape("web-fetch", args).unwrap();
+        assert_eq!(fetched, json!({ "items": [{ "url": "https://a.test" }] }));
+    }
+    #[test]
+    fn unwraps_one_item_for_single_call_tools() {
+        let args = json!({ "items": [{ "path": "C:/a.db", "sql": "SELECT 1", "sql_path": "" }] });
+        let shaped = absorb_arg_shape("sqlite-query", args).unwrap();
+        assert_eq!(shaped, json!({ "path": "C:/a.db", "sql": "SELECT 1" }));
+        let args = json!({ "items": [{ "name": "a" }, { "name": "b" }] });
+        assert!(absorb_arg_shape("proc-list", args).is_err());
     }
 }

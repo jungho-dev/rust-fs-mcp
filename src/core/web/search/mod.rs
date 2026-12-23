@@ -1,0 +1,1045 @@
+//! mod.rs
+//! core::web::search::mod
+//!
+//! Search-engine backends for web-search. Auto asks Google Programmable Search, DuckDuckGo HTML,
+//! Yandex, and Seznam in turn until one has hits; none needs a key. Every request of one search
+//! shares one deadline, split evenly over the engines still to come.
+//! Auto rests an engine that refused (REFUSAL_PAUSE), and tries one that could not be reached
+//! (UNREACHABLE_PAUSE) only after the others.
+//!
+
+mod duckduckgo;
+mod google;
+mod seznam;
+mod yandex;
+
+use super::http::{CONNECT_FAILED, FetchOptions, FetchedPage, NO_ANSWER};
+use crate::core::html::html_to_text;
+use duckduckgo::search_duckduckgo;
+use google::search_google;
+use seznam::search_seznam;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+use yandex::search_yandex;
+
+const REFUSAL_PAUSE: Duration = Duration::from_secs(300);
+const UNREACHABLE_PAUSE: Duration = Duration::from_secs(60);
+// 이보다 짧은 시도는 연결 실패로 치지 않음
+const FAIR_ATTEMPT: Duration = Duration::from_secs(1);
+// CSE 한 요청 결과 상한
+pub const MAX_SEARCH_RESULTS: usize = 20;
+const GOOGLE_CSE_URL: &str = "https://cse.google.com";
+const DUCKDUCKGO_URL: &str = "https://html.duckduckgo.com/html/";
+const YANDEX_URL: &str = "https://yandex.com";
+const SEZNAM_URL: &str = "https://search.seznam.cz";
+const UNRECOGNIZED_PAGE: &str = "unrecognized page (consent page or changed layout)";
+// Google 전용망 우선, 이후 색인 품질 순
+const AUTO_ORDER: [SearchEngine; 4] = [
+    SearchEngine::Google,
+    SearchEngine::DuckDuckGo,
+    SearchEngine::Yandex,
+    SearchEngine::Seznam,
+];
+
+static BACKENDS: OnceLock<SearchBackends> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SearchEngine {
+    Auto,
+    Google,
+    DuckDuckGo,
+    Yandex,
+    Seznam,
+}
+impl SearchEngine {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Google => "Google",
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Yandex => "Yandex",
+            Self::Seznam => "Seznam",
+        }
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+#[derive(Clone, Debug)]
+pub struct SearchOutcome {
+    pub engine: &'static str,
+    pub hits: Vec<SearchHit>,
+    // 결과를 못 낸 다른 엔진과 사유 (Auto)
+    pub failures: Vec<String>,
+}
+#[derive(Clone)]
+struct CseToken {
+    token: String,
+    lib_version: String,
+    fetched: Instant,
+}
+// 엔진 주소와 프로세스 수명 상태
+struct SearchBackends {
+    google_url: String,
+    duckduckgo_url: String,
+    yandex_url: String,
+    seznam_url: String,
+    refusal_pause: Duration,
+    unreachable_pause: Duration,
+    pauses: Mutex<HashMap<SearchEngine, EnginePause>>,
+    cse_tokens: Mutex<HashMap<&'static str, CseToken>>,
+}
+#[derive(Clone)]
+struct EnginePause {
+    until: Instant,
+    failure: EngineFailure,
+}
+#[derive(Clone, Copy)]
+struct SearchRequest<'a> {
+    query: &'a str,
+    count: usize,
+    lang: &'a str,
+    opts: &'a FetchOptions,
+    deadline: Option<Instant>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FailureKind {
+    Refused,
+    Unreachable,
+    OutOfTime,
+    Other,
+}
+#[derive(Clone, Debug)]
+struct EngineFailure {
+    reason: String,
+    kind: FailureKind,
+}
+impl From<String> for EngineFailure {
+    fn from(reason: String) -> Self {
+        let kind = if reason.contains(CONNECT_FAILED) || reason.contains(NO_ANSWER) {
+            FailureKind::Unreachable
+        } else {
+            FailureKind::Other
+        };
+        Self { reason, kind }
+    }
+}
+
+// 1. Search entry -------------------------------------------------------------
+pub fn parse_engine(value: &str) -> Result<SearchEngine, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(SearchEngine::Auto),
+        "google" => Ok(SearchEngine::Google),
+        "duckduckgo" => Ok(SearchEngine::DuckDuckGo),
+        "yandex" => Ok(SearchEngine::Yandex),
+        "seznam" => Ok(SearchEngine::Seznam),
+        other => Err(format!(
+            "Unknown engine '{other}' (use auto|google|duckduckgo|yandex|seznam)"
+        )),
+    }
+}
+pub fn web_search(
+    query: &str,
+    count: usize,
+    lang: &str,
+    engine: SearchEngine,
+    opts: &FetchOptions,
+) -> Result<SearchOutcome, Vec<String>> {
+    let backends = BACKENDS.get_or_init(|| SearchBackends {
+        google_url: GOOGLE_CSE_URL.to_string(),
+        duckduckgo_url: DUCKDUCKGO_URL.to_string(),
+        yandex_url: YANDEX_URL.to_string(),
+        seznam_url: SEZNAM_URL.to_string(),
+        refusal_pause: REFUSAL_PAUSE,
+        unreachable_pause: UNREACHABLE_PAUSE,
+        pauses: Mutex::new(HashMap::new()),
+        cse_tokens: Mutex::new(HashMap::new()),
+    });
+    let request = SearchRequest {
+        query,
+        count: count.clamp(1, MAX_SEARCH_RESULTS),
+        lang,
+        opts,
+        deadline: Instant::now().checked_add(Duration::from_millis(opts.timeout_ms)),
+    };
+    run_search(backends, engine, request)
+}
+// Hits of the first engine that has any; "no results" only when an engine said so itself.
+fn run_search(
+    backends: &SearchBackends,
+    engine: SearchEngine,
+    request: SearchRequest,
+) -> Result<SearchOutcome, Vec<String>> {
+    // 1) 휴지 상태를 반영한 엔진 순서
+    let (mut queue, mut resting, mut failures) = match engine {
+        SearchEngine::Auto => plan_auto(backends, request.query),
+        named => (vec![named], Vec::new(), Vec::new()),
+    };
+    queue.extend(resting.iter().map(|(waiting, _)| *waiting));
+
+    // 2) 결과가 나올 때까지 차례로
+    let mut empty_label = None;
+    for (index, &candidate) in queue.iter().enumerate() {
+        resting.retain(|(waiting, _)| *waiting != candidate);
+        let now = Instant::now();
+        let engines_left = (queue.len() - index) as u32;
+        let turn = SearchRequest {
+            deadline: request
+                .deadline
+                .map(|shared| now + shared.saturating_duration_since(now) / engines_left),
+            ..request
+        };
+        let label = candidate.label();
+        let attempt = match candidate {
+            SearchEngine::Auto | SearchEngine::Google => search_google(backends, turn),
+            SearchEngine::DuckDuckGo => search_duckduckgo(backends, turn),
+            SearchEngine::Yandex => search_yandex(backends, turn),
+            SearchEngine::Seznam => search_seznam(backends, turn),
+        };
+        let hurried = turn
+            .deadline
+            .is_some_and(|deadline| deadline.saturating_duration_since(now) < FAIR_ATTEMPT);
+        record_attempt(backends, candidate, attempt.as_ref().err(), hurried);
+        match attempt {
+            Ok(hits) if !hits.is_empty() => {
+                failures.extend(resting.into_iter().map(|(_, note)| note));
+                return Ok(SearchOutcome {
+                    engine: label,
+                    hits,
+                    failures,
+                });
+            }
+            Ok(_) => {
+                empty_label.get_or_insert(label);
+                failures.push(format!("{label}: no results"));
+            }
+            Err(failure) => failures.push(format!("{label}: {}", failure.reason)),
+        }
+    }
+
+    // 3) 결과 없음은 답한 엔진이 있을 때만
+    let Some(label) = empty_label else {
+        return Err(failures);
+    };
+    failures.retain(|note| *note != format!("{label}: no results"));
+    Ok(SearchOutcome {
+        engine: label,
+        hits: Vec::new(),
+        failures,
+    })
+}
+
+// 2. Engine rest --------------------------------------------------------------
+// 바로 물을 엔진, 맨 뒤로 미룬 엔진과 안내, 건너뛴 엔진 안내
+type AutoPlan = (Vec<SearchEngine>, Vec<(SearchEngine, String)>, Vec<String>);
+fn plan_auto(backends: &SearchBackends, query: &str) -> AutoPlan {
+    let has_korean = query
+        .chars()
+        .any(|ch| ('\u{ac00}'..='\u{d7a3}').contains(&ch));
+    let now = Instant::now();
+    let pauses = backends
+        .pauses
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (mut queue, mut resting, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    for candidate in AUTO_ORDER {
+        let label = candidate.label();
+
+        // 한국어 색인 없음
+        if candidate == SearchEngine::Seznam && has_korean {
+            skipped.push(format!("{label}: skipped, it finds no Korean pages"));
+            continue;
+        }
+        let Some(pause) = pauses.get(&candidate).filter(|pause| pause.until > now) else {
+            queue.push(candidate);
+            continue;
+        };
+        let note = format!(
+            "{label}: skipped for {}s more after: {} (engine {} still tries it)",
+            (pause.until - now).as_secs() + 1,
+            pause.failure.reason,
+            label.to_ascii_lowercase()
+        );
+        if pause.failure.kind == FailureKind::Refused {
+            skipped.push(note);
+        } else {
+            resting.push((candidate, note));
+        }
+    }
+    (queue, resting, skipped)
+}
+// 거부·연결 실패는 휴지 시작(더 긴 기존 휴지는 유지), 응답은 휴지 해제
+fn record_attempt(
+    backends: &SearchBackends,
+    engine: SearchEngine,
+    failure: Option<&EngineFailure>,
+    hurried: bool,
+) {
+    let mut pauses = backends
+        .pauses
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(failure) = failure else {
+        pauses.remove(&engine);
+        return;
+    };
+    let length = match failure.kind {
+        FailureKind::Refused => backends.refusal_pause,
+        FailureKind::Unreachable if !hurried => backends.unreachable_pause,
+        _ => return,
+    };
+    let until = Instant::now() + length;
+    if pauses.get(&engine).is_some_and(|pause| pause.until > until) {
+        return;
+    }
+    let failure = failure.clone();
+    pauses.insert(engine, EnginePause { until, failure });
+}
+
+// 3. Shared helpers -----------------------------------------------------------
+// 공용 deadline의 남은 예산을 요청 timeout으로
+fn budget_options(
+    opts: &FetchOptions,
+    deadline: Option<Instant>,
+) -> Result<FetchOptions, EngineFailure> {
+    let Some(deadline) = deadline else {
+        return Ok(opts.clone());
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(EngineFailure {
+            reason: format!(
+                "share of the {}ms search time budget exhausted",
+                opts.timeout_ms
+            ),
+            kind: FailureKind::OutOfTime,
+        });
+    }
+    Ok(FetchOptions {
+        timeout_ms: (remaining.as_millis() as u64).max(1),
+        ..opts.clone()
+    })
+}
+// 봇 차단·사용량 제한은 거부, 나머지 non-2xx는 일반 오류
+fn check_refusal(page: &FetchedPage) -> Result<(), EngineFailure> {
+    let status = page.status;
+    if let Some(label) = page.challenge {
+        return Err(EngineFailure {
+            reason: format!("HTTP {status} ({label})"),
+            kind: FailureKind::Refused,
+        });
+    }
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let kind = if matches!(status, 403 | 429 | 503) {
+        FailureKind::Refused
+    } else {
+        FailureKind::Other
+    };
+    Err(EngineFailure {
+        reason: format!("HTTP {status}"),
+        kind,
+    })
+}
+fn attribute_value<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let start = text.find(marker)? + marker.len();
+    let end = text[start..].find('"')?;
+    Some(&text[start..start + end])
+}
+fn decode_entities(text: &str) -> String {
+    text.replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+// 태그를 뺀 한 줄 텍스트
+fn inline_text(html: &str) -> String {
+    let text = html_to_text(html);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::duckduckgo::{parse_duckduckgo, percent_decode};
+    use super::google::GOOGLE_CSE_IDS;
+    use super::seznam::parse_seznam;
+    use super::yandex::{SITE_SEARCH_IDS, parse_yandex};
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    // (상태, content-type, 본문)
+    type Reply = (u16, &'static str, &'static str);
+
+    const TOKEN_REPLY: Reply = (
+        200,
+        "text/javascript",
+        r#"({"cselibVersion": "v1", "cse_token": "tok:1"});"#,
+    );
+    const GOOGLE_HIT: Reply = (
+        200,
+        "application/javascript",
+        r#"google.search.cse.api1({"results":[{"unescapedUrl":"https://google.example/","titleNoFormatting":"G","contentNoFormatting":"g"}]});"#,
+    );
+    const PAYLOAD_429: Reply = (
+        200,
+        "application/javascript",
+        r#"google.search.cse.api1({"error":{"code":429,"message":"Resource has been exhausted"}});"#,
+    );
+    const HTTP_429: Reply = (429, "text/html", "<title>Error 429</title>");
+    const SORRY_403: Reply = (
+        403,
+        "text/html; charset=UTF-8",
+        "<html><head><title>Sorry...</title></head><body>automated queries</body></html>",
+    );
+    const TOKEN_403: Reply = (
+        403,
+        "application/javascript",
+        r#"google.search.cse.api1({"error":{"code":403,"message":"Unauthorized access"}});"#,
+    );
+    const DUCK_HIT: Reply = (
+        200,
+        "text/html",
+        r#"<a class="result__a" href="https://duck.example/">D</a><a class="result__snippet" href="x">d</a>"#,
+    );
+    const DUCK_EMPTY: Reply = (
+        200,
+        "text/html",
+        "<div class=\"no-results__message\"><h1>No results found</h1></div>",
+    );
+    // 상태 0은 무응답 정지
+    const STALL: Reply = (0, "", "");
+    const DUCK_BLOCK: Reply = (202, "text/html", "<script src=\"anomaly.js\"></script>");
+
+    // 실제 페이지에서 스크립트·추적 속성을 뺀 표본
+    macro_rules! page {
+        ($name:literal) => {
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/web-search/",
+                $name,
+                ".html"
+            ))
+        };
+    }
+    const HTML: &str = "text/html; charset=utf-8";
+    const YANDEX_HIT: Reply = (200, HTML, page!("yandex-site-en"));
+    const YANDEX_CAPTCHA: Reply = (200, HTML, page!("yandex-captcha"));
+    const YANDEX_NONE: Reply = (200, HTML, page!("yandex-site-none"));
+    const SEZNAM_HIT: Reply = (200, HTML, page!("seznam-en"));
+    const SEZNAM_NONE: Reply = (200, HTML, page!("seznam-ko-none"));
+    const SEZNAM_CAPTCHA: Reply = (429, HTML, page!("seznam-refused"));
+
+    // 경로별 고정 응답 서버와 받은 요청 기록
+    struct FakeEngines {
+        backends: SearchBackends,
+        requests: Arc<Mutex<Vec<String>>>,
+        replies: Arc<Mutex<HashMap<&'static str, Reply>>>,
+    }
+    impl FakeEngines {
+        // Yandex·Seznam 은 기본 거부 상태
+        fn start(google: Reply, duckduckgo: Reply) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let replies = Arc::new(Mutex::new(HashMap::from([
+                ("/cse.js", TOKEN_REPLY),
+                ("/cse/element/v1", google),
+                ("/html/", duckduckgo),
+                ("/search/site/", YANDEX_CAPTCHA),
+                ("/search/", YANDEX_CAPTCHA),
+                ("/seznam/", SEZNAM_CAPTCHA),
+            ])));
+            let (seen, served) = (requests.clone(), replies.clone());
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut raw = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let request = loop {
+                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        raw.extend_from_slice(&buffer[..read]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        let expected = text.split_once("\r\n\r\n").map(|(head, body)| {
+                            let length = head
+                                .to_ascii_lowercase()
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("content-length:")?.trim().parse().ok()
+                                })
+                                .unwrap_or(0usize);
+                            body.len() >= length
+                        });
+                        if read == 0 || expected == Some(true) {
+                            break text;
+                        }
+                    };
+                    let target = request.split(' ').nth(1).unwrap_or_default();
+                    let path = target.split('?').next().unwrap_or_default();
+                    let (status, content_type, body) = served
+                        .lock()
+                        .unwrap()
+                        .get(path)
+                        .copied()
+                        .unwrap_or((404, "text/plain", "no route"));
+                    seen.lock().unwrap().push(request);
+                    if status == 0 {
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_secs(10));
+                            drop(stream);
+                        });
+                        continue;
+                    }
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    // 클라이언트 종료 대기 (127.0.0.1 리셋 회피)
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
+                }
+            });
+            let backends = SearchBackends {
+                google_url: base.clone(),
+                duckduckgo_url: format!("{base}/html/"),
+                yandex_url: base.clone(),
+                seznam_url: format!("{base}/seznam"),
+                refusal_pause: REFUSAL_PAUSE,
+                unreachable_pause: UNREACHABLE_PAUSE,
+                pauses: Mutex::new(HashMap::new()),
+                cse_tokens: Mutex::new(HashMap::new()),
+            };
+            Self {
+                backends,
+                requests,
+                replies,
+            }
+        }
+        fn set_reply(&self, path: &'static str, reply: Reply) {
+            self.replies.lock().unwrap().insert(path, reply);
+        }
+        // 엔진 하나의 모든 경로를 같은 응답으로
+        fn set_engine(&self, engine: SearchEngine, reply: Reply) {
+            let paths: &[&'static str] = match engine {
+                SearchEngine::Auto => &[],
+                SearchEngine::Google => &["/cse/element/v1"],
+                SearchEngine::DuckDuckGo => &["/html/"],
+                SearchEngine::Yandex => &["/search/site/", "/search/"],
+                SearchEngine::Seznam => &["/seznam/"],
+            };
+            for path in paths {
+                self.set_reply(path, reply);
+            }
+        }
+        // 닫힌 포트로 돌린 엔진
+        fn disconnect(&mut self, engine: SearchEngine) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed = format!("http://{}", listener.local_addr().unwrap());
+            match engine {
+                SearchEngine::Auto => {}
+                SearchEngine::Google => self.backends.google_url = closed,
+                SearchEngine::DuckDuckGo => self.backends.duckduckgo_url = closed,
+                SearchEngine::Yandex => self.backends.yandex_url = closed,
+                SearchEngine::Seznam => self.backends.seznam_url = closed,
+            }
+        }
+        fn search(&self, engine: SearchEngine) -> Result<SearchOutcome, Vec<String>> {
+            self.search_within(engine, 20_000, "rust search")
+        }
+        fn search_within(
+            &self,
+            engine: SearchEngine,
+            timeout_ms: u64,
+            query: &str,
+        ) -> Result<SearchOutcome, Vec<String>> {
+            let opts = FetchOptions {
+                timeout_ms,
+                ..FetchOptions::default()
+            };
+            let request = SearchRequest {
+                query,
+                count: 5,
+                lang: "en",
+                opts: &opts,
+                deadline: Instant::now().checked_add(Duration::from_millis(timeout_ms)),
+            };
+            run_search(&self.backends, engine, request)
+        }
+        // 요청 경로 꺼내기
+        fn take_paths(&self) -> Vec<String> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
+                .iter()
+                .map(|request| {
+                    let target = request.split(' ').nth(1).unwrap_or_default();
+                    target.split('?').next().unwrap_or_default().to_string()
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn parses_engine_names() {
+        assert_eq!(parse_engine("").unwrap(), SearchEngine::Auto);
+        assert_eq!(parse_engine("Google").unwrap(), SearchEngine::Google);
+        assert_eq!(
+            parse_engine("duckduckgo").unwrap(),
+            SearchEngine::DuckDuckGo
+        );
+        assert_eq!(parse_engine("Yandex").unwrap(), SearchEngine::Yandex);
+        assert_eq!(parse_engine("seznam").unwrap(), SearchEngine::Seznam);
+        for refused in ["ddg", "naver", "bing"] {
+            assert!(parse_engine(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn parses_duckduckgo_post_and_redirect_links() {
+        let html = concat!(
+            "<div class=\"result results_links\"><a rel=\"nofollow\" class=\"result__a\" href=\"https://docs.rs/ureq/\">ureq - <b>Rust</b></a>",
+            "<a class=\"result__snippet\" href=\"https://docs.rs/ureq/\">A <b>simple</b> HTTP client. It&#x27;s   fast.</a></div>",
+            "<div class=\"result result--ad\"><a class=\"result__a\" href=\"https://duckduckgo.com/y.js?ad=1\">Ad</a></div>",
+            "<div class=\"result\"><a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fex.com%2Fa%3Fb%3D1&amp;rut=x\">Second</a></div>",
+        );
+        let hits = parse_duckduckgo(html, 10);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].title, "ureq - Rust");
+        assert_eq!(hits[0].url, "https://docs.rs/ureq/");
+        assert_eq!(hits[0].snippet, "A simple HTTP client. It's fast.");
+        assert_eq!(hits[1].url, "https://ex.com/a?b=1");
+        assert_eq!(parse_duckduckgo(html, 1).len(), 1);
+    }
+
+    #[test]
+    fn decodes_percent_sequences() {
+        assert_eq!(percent_decode("a%20b+c%ZZ%E2%9C%93"), "a b c%ZZ✓");
+    }
+
+    #[test]
+    fn exhausted_budget_fails_without_network() {
+        let opts = FetchOptions::default();
+        let error = budget_options(&opts, Some(Instant::now())).unwrap_err();
+        assert_eq!(error.kind, FailureKind::OutOfTime);
+        assert!(error.reason.contains("budget"), "{error:?}");
+    }
+
+    #[test]
+    fn google_throttle_falls_through_at_once_and_pauses_auto() {
+        for throttle in [PAYLOAD_429, HTTP_429, SORRY_403] {
+            let engines = FakeEngines::start(throttle, DUCK_HIT);
+
+            let outcome = engines.search(SearchEngine::Auto).unwrap();
+            assert_eq!(outcome.engine, "DuckDuckGo");
+            assert_eq!(outcome.hits[0].url, "https://duck.example/");
+            let paths = engines.take_paths();
+            assert_eq!(
+                paths,
+                ["/cse.js", "/cse/element/v1", "/html/"],
+                "{throttle:?}"
+            );
+
+            let outcome = engines.search(SearchEngine::Auto).unwrap();
+            assert_eq!(engines.take_paths(), ["/html/"], "{throttle:?}");
+            assert!(
+                outcome.failures[0].starts_with("Google: skipped for "),
+                "{:?}",
+                outcome.failures
+            );
+
+            let failures = engines.search(SearchEngine::Google).unwrap_err();
+            assert_eq!(engines.take_paths(), ["/cse.js", "/cse/element/v1"]);
+            assert_eq!(failures.len(), 1, "{failures:?}");
+        }
+    }
+    #[test]
+    fn throttled_token_script_pauses_google_too() {
+        for throttle in [HTTP_429, SORRY_403] {
+            let engines = FakeEngines::start(GOOGLE_HIT, DUCK_HIT);
+            engines.set_reply("/cse.js", throttle);
+            for expected in [&["/cse.js", "/html/"][..], &["/html/"][..]] {
+                let outcome = engines.search(SearchEngine::Auto).unwrap();
+                assert_eq!(outcome.engine, "DuckDuckGo");
+                assert_eq!(engines.take_paths(), expected, "{throttle:?}");
+            }
+        }
+    }
+    #[test]
+    fn google_pause_ends_after_its_time() {
+        let mut engines = FakeEngines::start(SORRY_403, DUCK_HIT);
+        engines.backends.refusal_pause = Duration::from_millis(400);
+        engines.search(SearchEngine::Auto).unwrap();
+        engines.set_reply("/cse/element/v1", GOOGLE_HIT);
+
+        thread::sleep(Duration::from_millis(450));
+        let outcome = engines.search(SearchEngine::Auto).unwrap();
+        assert_eq!(outcome.engine, "Google");
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    }
+    #[test]
+    fn named_google_success_ends_the_pause() {
+        let engines = FakeEngines::start(HTTP_429, DUCK_HIT);
+        engines.search(SearchEngine::Auto).unwrap();
+        engines.set_reply("/cse/element/v1", GOOGLE_HIT);
+
+        assert_eq!(
+            engines.search(SearchEngine::Google).unwrap().engine,
+            "Google"
+        );
+        assert_eq!(engines.search(SearchEngine::Auto).unwrap().engine, "Google");
+    }
+    #[test]
+    fn rejected_google_token_is_refreshed_without_a_pause() {
+        let engines = FakeEngines::start(TOKEN_403, DUCK_HIT);
+        for _ in 0..2 {
+            let outcome = engines.search(SearchEngine::Auto).unwrap();
+            assert_eq!(outcome.engine, "DuckDuckGo");
+            let queries = engines
+                .take_paths()
+                .iter()
+                .filter(|path| *path == "/cse/element/v1")
+                .count();
+            assert_eq!(queries, GOOGLE_CSE_IDS.len() * 2);
+        }
+    }
+    #[test]
+    fn google_requests_carry_one_chrome_version() {
+        let engines = FakeEngines::start(GOOGLE_HIT, DUCK_HIT);
+        engines.search(SearchEngine::Google).unwrap();
+        let requests = engines.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        for request in requests.iter() {
+            let head = request.to_ascii_lowercase();
+            let (_, agent) = head.split_once(" chrome/").unwrap();
+            let major = agent.split('.').next().unwrap();
+            let brand = format!("\"google chrome\";v=\"{major}\"");
+            assert!(head.contains(&brand), "{head}");
+        }
+    }
+    #[test]
+    fn stalled_engine_leaves_time_for_the_next() {
+        let engines = FakeEngines::start(STALL, DUCK_HIT);
+        let outcome = engines
+            .search_within(SearchEngine::Auto, 3_000, "rust search")
+            .unwrap();
+        assert_eq!(outcome.engine, "DuckDuckGo");
+        assert_eq!(outcome.failures.len(), 1, "{:?}", outcome.failures);
+        assert_eq!(
+            engines.take_paths(),
+            ["/cse.js", "/cse/element/v1", "/html/"]
+        );
+    }
+    #[test]
+    fn named_engine_keeps_the_whole_time() {
+        let engines = FakeEngines::start(STALL, DUCK_HIT);
+        let started = Instant::now();
+        let failures = engines
+            .search_within(SearchEngine::Google, 1_600, "rust search")
+            .unwrap_err();
+        assert!(started.elapsed() > Duration::from_millis(1_300));
+        assert_eq!(engines.take_paths(), ["/cse.js", "/cse/element/v1"]);
+        assert!(
+            failures[0].contains("could not establish a connection"),
+            "{failures:?}"
+        );
+    }
+    #[test]
+    fn auto_names_why_every_engine_refused() {
+        let engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+        let failures = engines.search(SearchEngine::Auto).unwrap_err();
+        assert_eq!(failures.len(), AUTO_ORDER.len(), "{failures:?}");
+        for (failure, expected) in failures.iter().zip([
+            "Google: element search returned HTTP 403 (block page)",
+            "DuckDuckGo: HTTP 202 with a bot challenge",
+            "Yandex: site search: HTTP 200 with a captcha page; main search: HTTP 200 with a captcha page",
+            "Seznam: HTTP 429 with a captcha page",
+        ]) {
+            assert!(failure.starts_with(expected), "{failure}");
+        }
+
+        // 거부한 엔진은 쉬고 사유는 그대로 남음
+        engines.take_paths();
+        let failures = engines.search(SearchEngine::Auto).unwrap_err();
+        assert_eq!(engines.take_paths(), ["/seznam/"]);
+        assert_eq!(failures.len(), AUTO_ORDER.len(), "{failures:?}");
+        assert!(failures[0].contains("s more after: element search returned HTTP 403"));
+        assert!(failures[2].contains("captcha page"), "{failures:?}");
+    }
+    #[test]
+    fn any_failing_engine_hands_over_within_the_time() {
+        let hits = [GOOGLE_HIT, DUCK_HIT, YANDEX_HIT, SEZNAM_HIT];
+        let timeout_ms = 6_000;
+        for failure in ["refused", "stalled", "unreachable"] {
+            for (failing, next) in AUTO_ORDER.into_iter().enumerate().skip(1) {
+                let mut engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+                for (engine, hit) in AUTO_ORDER.into_iter().zip(hits).skip(failing) {
+                    engines.set_engine(engine, hit);
+                }
+                for engine in AUTO_ORDER.into_iter().take(failing) {
+                    match failure {
+                        "stalled" => engines.set_engine(engine, STALL),
+                        "unreachable" => engines.disconnect(engine),
+                        _ => {}
+                    }
+                }
+
+                let started = Instant::now();
+                let outcome = engines
+                    .search_within(SearchEngine::Auto, timeout_ms, "rust search")
+                    .unwrap();
+                let elapsed = started.elapsed();
+                assert_eq!(
+                    outcome.engine,
+                    next.label(),
+                    "{failure}: {:?}",
+                    outcome.failures
+                );
+                assert_eq!(outcome.failures.len(), failing, "{:?}", outcome.failures);
+                assert!(
+                    elapsed < Duration::from_millis(timeout_ms),
+                    "{failure} {failing}: {elapsed:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn unreachable_engine_waits_behind_the_others() {
+        let mut engines = FakeEngines::start(GOOGLE_HIT, DUCK_HIT);
+        engines.set_engine(SearchEngine::Yandex, YANDEX_HIT);
+        let google_url = engines.backends.google_url.clone();
+        engines.disconnect(SearchEngine::Google);
+        engines.search(SearchEngine::Auto).unwrap();
+
+        // 휴지 중에는 접속 시도 없이 다음 엔진부터
+        let started = Instant::now();
+        let outcome = engines.search(SearchEngine::Auto).unwrap();
+        assert_eq!(outcome.engine, "DuckDuckGo");
+        assert!(started.elapsed() < Duration::from_millis(1_000));
+        assert!(
+            outcome.failures[0].starts_with("Google: skipped for "),
+            "{:?}",
+            outcome.failures
+        );
+
+        // 나머지가 모두 실패하면 휴지 중인 엔진도 시도
+        engines.backends.google_url = google_url;
+        engines.set_engine(SearchEngine::DuckDuckGo, DUCK_BLOCK);
+        engines.set_engine(SearchEngine::Yandex, YANDEX_CAPTCHA);
+        let outcome = engines.search(SearchEngine::Auto).unwrap();
+        assert_eq!(outcome.engine, "Google", "{:?}", outcome.failures);
+        let outcome = engines.search(SearchEngine::Auto).unwrap();
+        assert_eq!(outcome.engine, "Google");
+        assert!(
+            !outcome.failures.iter().any(|note| note.contains("Google")),
+            "{:?}",
+            outcome.failures
+        );
+    }
+    #[test]
+    fn hurried_timeout_does_not_rest_the_engine() {
+        let engines = FakeEngines::start(STALL, DUCK_HIT);
+        let _ = engines.search_within(SearchEngine::Auto, 400, "rust search");
+        engines.set_engine(SearchEngine::Google, GOOGLE_HIT);
+        engines.take_paths();
+        let outcome = engines.search(SearchEngine::Auto).unwrap();
+        assert_eq!(outcome.engine, "Google");
+        assert!(!engines.take_paths().contains(&"/html/".to_string()));
+    }
+    #[test]
+    fn unreachable_does_not_shorten_a_refusal() {
+        let mut engines = FakeEngines::start(SORRY_403, DUCK_HIT);
+        engines.search(SearchEngine::Auto).unwrap();
+        engines.disconnect(SearchEngine::Google);
+        engines.search(SearchEngine::Google).unwrap_err();
+        let outcome = engines.search(SearchEngine::Auto).unwrap();
+        assert!(
+            outcome.failures[0].contains("HTTP 403"),
+            "{:?}",
+            outcome.failures
+        );
+    }
+    #[test]
+    fn no_results_needs_an_engine_that_said_so() {
+        // 거부만 있으면 오류, 하나라도 없음이라 답하면 거부 사유와 함께 없음
+        let engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+        engines.set_engine(SearchEngine::Yandex, YANDEX_NONE);
+        let outcome = engines.search(SearchEngine::Auto).unwrap();
+        assert!(outcome.hits.is_empty());
+        assert_eq!(outcome.engine, "Yandex");
+        assert_eq!(outcome.failures.len(), 3, "{:?}", outcome.failures);
+
+        let engines = FakeEngines::start(SORRY_403, DUCK_EMPTY);
+        engines.set_engine(SearchEngine::Yandex, YANDEX_HIT);
+        let outcome = engines.search(SearchEngine::Auto).unwrap();
+        assert_eq!(outcome.engine, "Yandex");
+        assert_eq!(outcome.failures[1], "DuckDuckGo: no results");
+    }
+    #[test]
+    fn unrecognized_page_is_not_zero_results() {
+        let engines = FakeEngines::start(SORRY_403, DUCK_EMPTY);
+        let outcome = engines.search(SearchEngine::DuckDuckGo).unwrap();
+        assert!(outcome.hits.is_empty());
+
+        for body in [
+            "<form action=\"https://consent.example/save\">Before you continue</form>",
+            "<article class=\"hit\"><a href=\"https://a.example/\">A</a></article>",
+        ] {
+            let engines = FakeEngines::start(SORRY_403, DUCK_EMPTY);
+            for engine in [
+                SearchEngine::DuckDuckGo,
+                SearchEngine::Yandex,
+                SearchEngine::Seznam,
+            ] {
+                engines.set_engine(engine, (200, "text/html", body));
+                let failures = engines.search(engine).unwrap_err();
+                assert!(failures[0].contains("unrecognized page"), "{failures:?}");
+            }
+        }
+    }
+    #[test]
+    fn parses_real_yandex_pages() {
+        for (page, count, first_url, first_title) in [
+            (
+                page!("yandex-site-en"),
+                3,
+                "https://docs.rs/ureq/latest/ureq/",
+                "ureq - Rust | A simple, safe HTTP client.",
+            ),
+            (
+                page!("yandex-site-ko"),
+                3,
+                "https://www.youtube.com/watch?v=JgtEl0uwzqA",
+                "율곡선생 76기 20강 Spring boot 스프링 부트 AOP를 이용하여 트랜잭션...",
+            ),
+            (
+                page!("yandex-main-en"),
+                2,
+                "https://docs.rs/ureq/latest/ureq/",
+                "ureq - Rust | A simple, safe HTTP client.",
+            ),
+            (
+                page!("yandex-main-ko"),
+                3,
+                "https://www.youtube.com/watch?v=JgtEl0uwzqA",
+                "율곡선생 76기 20강 Spring boot 스프링 부트 AOP를 이용하여...",
+            ),
+            (
+                page!("yandex-main-operator"),
+                3,
+                "https://github.com/code-yeongyu/ast-grep-skill",
+                "GitHub - code-yeongyu/ast-grep-skill: LLM-neutral skill for...",
+            ),
+        ] {
+            let hits = parse_yandex(page, 10);
+            assert_eq!(hits.len(), count, "{hits:?}");
+            assert_eq!(hits[0].url, first_url);
+            assert_eq!(hits[0].title, first_title);
+            for hit in &hits {
+                assert!(!hit.title.is_empty() && !hit.snippet.is_empty(), "{hit:?}");
+                assert!(!hit.snippet.contains('<'), "{hit:?}");
+            }
+            assert_eq!(parse_yandex(page, 1).len(), 1);
+        }
+        let hits = parse_yandex(page!("yandex-site-operator"), 10);
+        assert_eq!(hits.len(), 4, "{hits:?}");
+        for hit in &hits {
+            assert!(hit.url.starts_with("https://www.reddit.com/"), "{hit:?}");
+        }
+        for page in [page!("yandex-site-none"), page!("yandex-captcha")] {
+            assert!(parse_yandex(page, 10).is_empty());
+        }
+    }
+    #[test]
+    fn parses_real_seznam_pages() {
+        let hits = parse_seznam(page!("seznam-en"), 10);
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert_eq!(hits[1].url, "https://github.com/algesten/ureq");
+        assert_eq!(
+            hits[1].title,
+            "GitHub - algesten/ureq: A simple, safe HTTP client · GitHub"
+        );
+        assert!(
+            hits[1].snippet.starts_with("A simple, safe HTTP client."),
+            "{:?}",
+            hits[1]
+        );
+        assert_eq!(parse_seznam(page!("seznam-en"), 1).len(), 1);
+        let hits = parse_seznam(page!("seznam-operator"), 10);
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        for hit in &hits {
+            assert!(hit.url.starts_with("https://github.com/"), "{hit:?}");
+        }
+        assert!(parse_seznam(page!("seznam-ko-none"), 10).is_empty());
+        assert!(parse_seznam(page!("seznam-refused"), 10).is_empty());
+    }
+    #[test]
+    fn new_engines_tell_empty_from_refused() {
+        let engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+        for (engine, none, captcha) in [
+            (SearchEngine::Yandex, YANDEX_NONE, YANDEX_CAPTCHA),
+            (SearchEngine::Seznam, SEZNAM_NONE, SEZNAM_CAPTCHA),
+        ] {
+            engines.set_engine(engine, none);
+            assert!(engines.search(engine).unwrap().hits.is_empty());
+            engines.set_engine(engine, captcha);
+            let failures = engines.search(engine).unwrap_err();
+            assert!(failures[0].contains("captcha page"), "{failures:?}");
+        }
+
+        // 없음 표식이 섞인 차단 페이지도 거부
+        let body = "<script src=\"anomaly.js\"></script><p class=\"no-results\"></p>";
+        engines.set_engine(SearchEngine::DuckDuckGo, (200, "text/html", body));
+        let failures = engines.search(SearchEngine::DuckDuckGo).unwrap_err();
+        assert!(failures[0].contains("bot challenge"), "{failures:?}");
+    }
+    #[test]
+    fn yandex_moves_past_unknown_boxes_and_captchas() {
+        let engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+        let unknown_id: Reply = (200, HTML, page!("yandex-site-unknown-id"));
+        engines.set_reply("/search/", (200, HTML, page!("yandex-main-ko")));
+        for (reply, box_requests) in [(unknown_id, SITE_SEARCH_IDS.len()), (YANDEX_CAPTCHA, 1)] {
+            engines.set_reply("/search/site/", reply);
+            let outcome = engines.search(SearchEngine::Yandex).unwrap();
+            assert!(!outcome.hits.is_empty());
+            let paths = engines.take_paths();
+            assert_eq!(paths.len(), box_requests + 1, "{paths:?}");
+            assert_eq!(paths.last().unwrap(), "/search/");
+        }
+    }
+    #[test]
+    fn parallel_searches_all_reach_the_working_engine() {
+        let engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+        engines.set_engine(SearchEngine::Yandex, YANDEX_HIT);
+        thread::scope(|scope| {
+            let searches: Vec<_> = (0..6)
+                .map(|_| scope.spawn(|| engines.search(SearchEngine::Auto)))
+                .collect();
+            for search in searches {
+                let outcome = search.join().unwrap().unwrap();
+                assert_eq!(outcome.engine, "Yandex", "{:?}", outcome.failures);
+            }
+        });
+        engines.take_paths();
+        engines.search(SearchEngine::Auto).unwrap();
+        assert_eq!(engines.take_paths(), ["/search/site/"]);
+    }
+    #[test]
+    fn auto_spares_seznam_for_korean() {
+        let engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+        let failures = engines
+            .search_within(SearchEngine::Auto, 20_000, "스프링 부트")
+            .unwrap_err();
+        assert!(!engines.take_paths().contains(&"/seznam/".to_string()));
+        assert!(failures.iter().any(|note| note.starts_with("Seznam: ")));
+    }
+}

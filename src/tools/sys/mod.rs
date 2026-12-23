@@ -1,7 +1,7 @@
 //! mod.rs
 //! tools::sys::mod
 //!
-//! System tool domain: the proc-list handler over the fixed System32 tasklist.exe.
+//! System tool domain: the proc-list handler over the in-process Windows process table.
 //!
 
 mod proc;

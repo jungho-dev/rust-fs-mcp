@@ -2,13 +2,14 @@
 //! core::text::diff
 //!
 //! Shared unified-diff engine (similar) behind file-diff, dryRun previews, and file-replace.
-//! CRLF is folded to LF before diffing so an EOL-only difference never floods every hunk; eolChanged reports it instead.
+//! Only LF ends a line; CRLF compares as LF so an EOL-only difference never floods every hunk, and eolChanged reports it instead.
 //! The context radius is clamped to MAX_DIFF_CONTEXT so similar's hunk grouping cannot overflow.
 //!
 
-use similar::{Algorithm, DiffTag, TextDiff, WhitespaceMode};
+use similar::{Algorithm, DiffTag, TextDiff};
 use std::borrow::Cow;
-use std::time::Duration;
+use std::ops::Range;
+use std::time::{Duration, Instant};
 
 // 문맥 줄 상한 (similar n*2 overflow 방지)
 pub const MAX_DIFF_CONTEXT: usize = 10_000;
@@ -69,6 +70,11 @@ pub struct DiffSummary {
 }
 
 // 2. Unified diff -------------------------------------------------------------
+#[derive(Clone, Debug)]
+struct LineChange {
+    old: Range<usize>,
+    new: Range<usize>,
+}
 pub fn render_unified_diff(
     old: &str,
     new: &str,
@@ -76,66 +82,167 @@ pub fn render_unified_diff(
     new_label: &str,
     spec: &DiffSpec,
 ) -> DiffSummary {
-    let old_text = fold_crlf(old);
-    let new_text = fold_crlf(new);
-    // 종결자 양식 차이, 또는 접기 후 동일한 원본 차이
-    let eol_changed = match (line_ending_style(old), line_ending_style(new)) {
-        (Some(left), Some(right)) => left != right,
-        _ => false,
-    } || (old != new && old_text == new_text);
-    let context = spec.context.min(MAX_DIFF_CONTEXT);
-    let mode = if spec.ignore_whitespace {
-        WhitespaceMode::IgnoreChanges
-    } else {
-        WhitespaceMode::Exact
-    };
-    let diff = TextDiff::configure()
-        .algorithm(spec.algorithm.engine())
-        .timeout(spec.timeout)
-        .whitespace_mode(mode)
-        .diff_lines(old_text.as_ref(), new_text.as_ref());
-
-    // 줄 단위 증감 집계
-    let mut insertions = 0usize;
-    let mut deletions = 0usize;
-    for op in diff.ops() {
-        match op.tag() {
-            DiffTag::Equal => {}
-            DiffTag::Delete => deletions += op.old_range().len(),
-            DiffTag::Insert => insertions += op.new_range().len(),
-            DiffTag::Replace => {
-                deletions += op.old_range().len();
-                insertions += op.new_range().len();
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
+    let changes = diff_line_ranges(&old_lines, &new_lines, spec, Instant::now() + spec.timeout);
+    let (mut summary, _) =
+        render_changes(&old_lines, &new_lines, &changes, old_label, new_label, spec);
+    summary.eol_changed |= line_styles_differ(old, new);
+    summary
+}
+// Compare keys: LF and CRLF drop out, an unterminated last line keeps an LF no other key can hold.
+fn line_keys<'a>(lines: &[&'a str], ignore_whitespace: bool) -> Vec<Cow<'a, str>> {
+    let mut keys = Vec::with_capacity(lines.len());
+    for &line in lines {
+        if !ignore_whitespace {
+            keys.push(match split_line_ending(line) {
+                (content, true) => Cow::Borrowed(content),
+                (content, false) => Cow::Owned(format!("{content}\n")),
+            });
+            continue;
+        }
+        // git diff -b 규칙: 공백 연속은 하나로, 줄 끝 공백은 무시
+        let mut key = String::with_capacity(line.len());
+        let mut in_gap = false;
+        for ch in line.chars() {
+            if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+                in_gap = true;
+                continue;
             }
+            if in_gap {
+                key.push(' ');
+                in_gap = false;
+            }
+            key.push(ch);
+        }
+        keys.push(Cow::Owned(key));
+    }
+    keys
+}
+fn diff_line_ranges(
+    old_lines: &[&str],
+    new_lines: &[&str],
+    spec: &DiffSpec,
+    deadline: Instant,
+) -> Vec<LineChange> {
+    let old_keys = line_keys(old_lines, spec.ignore_whitespace);
+    let new_keys = line_keys(new_lines, spec.ignore_whitespace);
+    let old_slices: Vec<&str> = old_keys.iter().map(AsRef::as_ref).collect();
+    let new_slices: Vec<&str> = new_keys.iter().map(AsRef::as_ref).collect();
+    TextDiff::configure()
+        .algorithm(spec.algorithm.engine())
+        .deadline(deadline)
+        .diff_slices(&old_slices, &new_slices)
+        .ops()
+        .iter()
+        .filter(|op| op.tag() != DiffTag::Equal)
+        .map(|op| LineChange {
+            old: op.old_range(),
+            new: op.new_range(),
+        })
+        .collect()
+}
+// The flag is false when a line outside every change differs by more than its line ending.
+fn render_changes(
+    old_lines: &[&str],
+    new_lines: &[&str],
+    changes: &[LineChange],
+    old_label: &str,
+    new_label: &str,
+    spec: &DiffSpec,
+) -> (DiffSummary, bool) {
+    // 1. 변경 밖 줄 대조, 증감 집계
+    let mut summary = DiffSummary {
+        identical: changes.is_empty(),
+        ..DiffSummary::default()
+    };
+    let mut gaps_match = true;
+    let (mut old_at, mut new_at) = (0usize, 0usize);
+    let end = LineChange {
+        old: old_lines.len()..old_lines.len(),
+        new: new_lines.len()..new_lines.len(),
+    };
+    for change in changes.iter().chain([&end]) {
+        if change.old.start < old_at
+            || change.new.start < new_at
+            || change.old.start - old_at != change.new.start - new_at
+        {
+            return (summary, false);
+        }
+        let old_gap = &old_lines[old_at..change.old.start];
+        let new_gap = &new_lines[new_at..change.new.start];
+        for (left, right) in old_gap.iter().zip(new_gap) {
+            if left == right {
+                continue;
+            }
+            let (left_content, left_ended) = split_line_ending(left);
+            let (right_content, right_ended) = split_line_ending(right);
+            gaps_match &= left_content == right_content && left_ended == right_ended;
+            summary.eol_changed |=
+                left_ended && right_ended && left.ends_with("\r\n") != right.ends_with("\r\n");
+        }
+        summary.deletions += change.old.len();
+        summary.insertions += change.new.len();
+        old_at = change.old.end;
+        new_at = change.new.end;
+    }
+    if changes.is_empty() {
+        return (summary, gaps_match);
+    }
+
+    // 2. 문맥이 겹치는 변경끼리 hunk 묶음
+    let context = spec.context.min(MAX_DIFF_CONTEXT);
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    let mut group_start = 0usize;
+    for index in 1..changes.len() {
+        if changes[index].old.start - changes[index - 1].old.end > context * 2 {
+            groups.push(group_start..index);
+            group_start = index;
         }
     }
-    let identical = insertions == 0 && deletions == 0;
-    if identical {
-        return DiffSummary {
-            identical,
-            eol_changed,
-            ..DiffSummary::default()
+    groups.push(group_start..changes.len());
+    summary.hunks = groups.len();
+
+    // 3. hunk 출력 (공백 무시 모드의 문맥은 git 처럼 새 파일 줄)
+    let unified = &mut summary.unified;
+    unified.push_str(&format!("--- {old_label}\n+++ {new_label}\n"));
+    for group in groups {
+        let group_changes = &changes[group];
+        let (Some(first), Some(last)) = (group_changes.first(), group_changes.last()) else {
+            continue;
         };
+        let lead = context.min(first.old.start);
+        let tail = context.min(old_lines.len() - last.old.end);
+        let (mut old_at, mut new_at) = (first.old.start - lead, first.new.start - lead);
+        unified.push_str("@@ -");
+        push_hunk_range(unified, old_at, last.old.end + tail);
+        unified.push_str(" +");
+        push_hunk_range(unified, new_at, last.new.end + tail);
+        unified.push_str(" @@\n");
+        let hunk_end = LineChange {
+            old: last.old.end + tail..last.old.end + tail,
+            new: last.new.end + tail..last.new.end + tail,
+        };
+        for change in group_changes.iter().chain([&hunk_end]) {
+            let kept = if spec.ignore_whitespace {
+                &new_lines[new_at..change.new.start]
+            } else {
+                &old_lines[old_at..change.old.start]
+            };
+            for line in kept {
+                push_diff_line(unified, ' ', line);
+            }
+            for line in &old_lines[change.old.clone()] {
+                push_diff_line(unified, '-', line);
+            }
+            for line in &new_lines[change.new.clone()] {
+                push_diff_line(unified, '+', line);
+            }
+            old_at = change.old.end;
+            new_at = change.new.end;
+        }
     }
-    let hunks = diff
-        .grouped_ops(context)
-        .iter()
-        .filter(|group| !group.is_empty())
-        .count();
-    let unified = diff
-        .unified_diff()
-        .context_radius(context)
-        .header(old_label, new_label)
-        .missing_newline_hint(true)
-        .to_string();
-    DiffSummary {
-        unified,
-        insertions,
-        deletions,
-        hunks,
-        identical,
-        eol_changed,
-    }
+    (summary, gaps_match)
 }
 // 2b. Span-driven diff (file-replace large files) -----------------------------
 // Edits are sorted non-overlapping spans mapping old bytes to replacement bytes in new.
@@ -145,11 +252,6 @@ pub struct DiffEditSpan {
     pub old_end: usize,
     pub new_start: usize,
     pub new_end: usize,
-}
-#[derive(Clone, Debug)]
-struct SpanBlock {
-    old: std::ops::Range<usize>,
-    new: std::ops::Range<usize>,
 }
 // Split one split_inclusive('\n') line into its CRLF-folded content and termination flag.
 fn split_line_ending(line: &str) -> (&str, bool) {
@@ -161,9 +263,6 @@ fn split_line_ending(line: &str) -> (&str, bool) {
         (line, false)
     }
 }
-fn folded_line_eq(left: &str, right: &str) -> bool {
-    split_line_ending(left) == split_line_ending(right)
-}
 fn split_diff_lines(text: &str) -> (Vec<&str>, Vec<usize>) {
     let mut lines = Vec::new();
     let mut starts = Vec::new();
@@ -174,13 +273,6 @@ fn split_diff_lines(text: &str) -> (Vec<&str>, Vec<usize>) {
         offset += line.len();
     }
     (lines, starts)
-}
-fn folded_slices_eq(old: &[&str], new: &[&str]) -> bool {
-    old.len() == new.len()
-        && old
-            .iter()
-            .zip(new)
-            .all(|(left, right)| folded_line_eq(left, right))
 }
 fn line_containing(starts: &[usize], offset: usize) -> usize {
     starts
@@ -201,50 +293,22 @@ fn boundary_index(
 fn is_new_line_boundary(bytes: &[u8], offset: usize) -> bool {
     offset == 0 || bytes.get(offset - 1) == Some(&b'\n')
 }
-// Map an old byte boundary to its new position: prefer_after selects the end of a zero-length insertion.
+// Map an old byte boundary to its new position: prefer_after also passes the insertions made right at it.
 fn map_offset(edits: &[DiffEditSpan], offset: usize, prefer_after: bool) -> Option<usize> {
-    // Edits ending before offset only shift it; old_end is non-decreasing, so skip them by binary search.
-    let mut index = edits.partition_point(|edit| edit.old_end < offset);
-    let (mut prev_old, mut prev_new) = match index.checked_sub(1) {
+    let passed = edits.partition_point(|edit| {
+        edit.old_end < offset
+            || (edit.old_end == offset && (prefer_after || edit.old_start < offset))
+    });
+    if edits
+        .get(passed)
+        .is_some_and(|edit| edit.old_start < offset)
+    {
+        return None;
+    }
+    let (prev_old, prev_new) = match passed.checked_sub(1) {
         Some(before) => (edits[before].old_end, edits[before].new_end),
         None => (0, 0),
     };
-    while index < edits.len() {
-        let edit = edits[index];
-        if offset < edit.old_start {
-            if offset < prev_old {
-                return None;
-            }
-            return Some(prev_new + (offset - prev_old));
-        }
-        if offset < edit.old_end {
-            if offset == edit.old_start {
-                return Some(edit.new_start);
-            }
-            return None;
-        }
-        if edit.old_start == edit.old_end && offset == edit.old_start {
-            return Some(if prefer_after {
-                edit.new_end
-            } else {
-                edit.new_start
-            });
-        }
-        if offset == edit.old_end {
-            let next_same = edits
-                .get(index + 1)
-                .is_some_and(|next| next.old_start == offset);
-            if !next_same {
-                return Some(edit.new_end);
-            }
-        }
-        prev_old = edit.old_end;
-        prev_new = edit.new_end;
-        index += 1;
-    }
-    if offset < prev_old {
-        return None;
-    }
     Some(prev_new + (offset - prev_old))
 }
 fn push_hunk_range(out: &mut String, start: usize, end: usize) {
@@ -300,29 +364,26 @@ pub fn render_unified_diff_with_edits(
     if old.len() - prev_old != new.len() - prev_new {
         return None;
     }
-    let old_style = line_ending_style(old);
-    let new_style = line_ending_style(new);
-    let style_changed = match (old_style, new_style) {
-        (Some(left), Some(right)) => left != right,
-        _ => false,
-    };
     if old == new {
         return Some(DiffSummary {
             identical: true,
-            eol_changed: style_changed,
             ..DiffSummary::default()
         });
     }
+    // A replacement equal to its match changes nothing and would only block a line boundary inside it.
+    let edits: Vec<DiffEditSpan> = edits
+        .iter()
+        .filter(|edit| old[edit.old_start..edit.old_end] != new[edit.new_start..edit.new_end])
+        .copied()
+        .collect();
     let (old_lines, old_starts) = split_diff_lines(old);
     let (new_lines, new_starts) = split_diff_lines(new);
-    // Initial per-edit affected line ranges, merged when touching.
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    for edit in edits {
-        let old_slice = old.get(edit.old_start..edit.old_end)?;
-        let new_slice = new.get(edit.new_start..edit.new_end)?;
-        if old_slice == new_slice {
-            continue;
-        }
+    // Per-edit line ranges, merged when touching; the flag holds while no edit adds or removes an LF.
+    let mut ranges: Vec<(Range<usize>, bool)> = Vec::new();
+    for edit in &edits {
+        let new_slice = &new[edit.new_start..edit.new_end];
+        let is_inline =
+            !old[edit.old_start..edit.old_end].contains('\n') && !new_slice.contains('\n');
         let range = if edit.old_start == edit.old_end {
             let offset = edit.old_start;
             if is_new_line_boundary(old.as_bytes(), offset) {
@@ -345,34 +406,43 @@ pub fn render_unified_diff_with_edits(
             let last = line_containing(&old_starts, edit.old_end - 1);
             first..last + 1
         };
-        if let Some(last) = ranges.last_mut()
+        if let Some((last, is_last_inline)) = ranges.last_mut()
             && range.start <= last.end
         {
             last.end = last.end.max(range.end);
+            *is_last_inline &= is_inline;
             continue;
         }
-        ranges.push(range);
+        ranges.push((range, is_inline));
     }
     // Map merged old ranges to new line ranges, expanding the end when a consumed newline merges the next line.
-    let mut blocks: Vec<SpanBlock> = Vec::with_capacity(ranges.len());
-    for range in ranges {
+    let mut blocks: Vec<(LineChange, bool)> = Vec::with_capacity(ranges.len());
+    let mut pending = ranges.into_iter().peekable();
+    while let Some((range, mut is_inline)) = pending.next() {
         let start_offset = if range.start == old_lines.len() {
             old.len()
         } else {
             *old_starts.get(range.start)?
         };
-        let new_start_offset = map_offset(edits, start_offset, false)?;
+        let new_start_offset = map_offset(&edits, start_offset, false)?;
         if !is_new_line_boundary(new.as_bytes(), new_start_offset) {
             return None;
         }
         let mut end_line = range.end;
         let new_end_offset = loop {
+            // 넓어진 끝이 다음 편집의 줄에 닿으면 한 블록
+            while let Some((next, is_next_inline)) =
+                pending.next_if(|(next, _)| next.start <= end_line)
+            {
+                end_line = end_line.max(next.end);
+                is_inline &= is_next_inline;
+            }
             let end_offset = if end_line == old_lines.len() {
                 old.len()
             } else {
                 *old_starts.get(end_line)?
             };
-            let mapped = map_offset(edits, end_offset, true)?;
+            let mapped = map_offset(&edits, end_offset, true)?;
             if mapped == new.len() || is_new_line_boundary(new.as_bytes(), mapped) {
                 break mapped;
             }
@@ -383,125 +453,56 @@ pub fn render_unified_diff_with_edits(
         };
         let new_start = boundary_index(&new_starts, new_lines.len(), new.len(), new_start_offset)?;
         let new_end = boundary_index(&new_starts, new_lines.len(), new.len(), new_end_offset)?;
-        blocks.push(SpanBlock {
+        let block = LineChange {
             old: range.start..end_line,
             new: new_start..new_end,
-        });
+        };
+        blocks.push((block, is_inline));
     }
-    // Drop folded-equal blocks (EOL-only edits).
-    let mut changed: Vec<SpanBlock> = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        if folded_slices_eq(&old_lines[block.old.clone()], &new_lines[block.new.clone()]) {
+    // An edit can span lines it leaves alone, so diff the lines inside each block that has both sides.
+    let deadline = Instant::now() + spec.timeout;
+    let mut changes: Vec<LineChange> = Vec::with_capacity(blocks.len());
+    for (block, is_inline) in blocks {
+        // 줄 수가 그대로인 편집은 같은 순번 줄끼리 비교
+        if block.old.len() == block.new.len() && (is_inline || block.old.len() == 1) {
+            for (old_at, new_at) in block.old.zip(block.new) {
+                if split_line_ending(old_lines[old_at]) == split_line_ending(new_lines[new_at]) {
+                    continue;
+                }
+                if let Some(last) = changes.last_mut()
+                    && last.old.end == old_at
+                    && last.new.end == new_at
+                {
+                    last.old.end += 1;
+                    last.new.end += 1;
+                    continue;
+                }
+                changes.push(LineChange {
+                    old: old_at..old_at + 1,
+                    new: new_at..new_at + 1,
+                });
+            }
             continue;
         }
-        changed.push(block);
+        if block.old.is_empty() || block.new.is_empty() {
+            changes.push(block);
+            continue;
+        }
+        let refined = diff_line_ranges(
+            &old_lines[block.old.clone()],
+            &new_lines[block.new.clone()],
+            spec,
+            deadline,
+        );
+        changes.extend(refined.into_iter().map(|change| LineChange {
+            old: block.old.start + change.old.start..block.old.start + change.old.end,
+            new: block.new.start + change.new.start..block.new.start + change.new.end,
+        }));
     }
-    if changed.is_empty() {
-        if !folded_slices_eq(&old_lines, &new_lines) {
-            return None;
-        }
-        return Some(DiffSummary {
-            identical: true,
-            eol_changed: style_changed || old != new,
-            ..DiffSummary::default()
-        });
-    }
-    // Verify unchanged gaps align line for line and fold-equal.
-    let mut prev_old_end = 0usize;
-    let mut prev_new_end = 0usize;
-    for block in &changed {
-        if block.old.start < prev_old_end || block.new.start < prev_new_end {
-            return None;
-        }
-        if block.old.start - prev_old_end != block.new.start - prev_new_end {
-            return None;
-        }
-        if !folded_slices_eq(
-            &old_lines[prev_old_end..block.old.start],
-            &new_lines[prev_new_end..block.new.start],
-        ) {
-            return None;
-        }
-        prev_old_end = block.old.end;
-        prev_new_end = block.new.end;
-    }
-    if old_lines.len() - prev_old_end != new_lines.len() - prev_new_end
-        || !folded_slices_eq(&old_lines[prev_old_end..], &new_lines[prev_new_end..])
-    {
-        return None;
-    }
-    let context = spec.context.min(MAX_DIFF_CONTEXT);
-    let mut insertions = 0usize;
-    let mut deletions = 0usize;
-    for block in &changed {
-        deletions += block.old.len();
-        insertions += block.new.len();
-    }
-    // Group changed blocks whose surrounding context overlaps.
-    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut group_start = 0usize;
-    for index in 1..changed.len() {
-        let gap = changed[index].old.start - changed[index - 1].old.end;
-        if gap > context * 2 {
-            groups.push(group_start..index);
-            group_start = index;
-        }
-    }
-    groups.push(group_start..changed.len());
-    let mut unified = String::new();
-    unified.push_str("--- ");
-    unified.push_str(old_label);
-    unified.push_str("\n+++ ");
-    unified.push_str(new_label);
-    unified.push('\n');
-    for group in &groups {
-        let first = &changed[group.start];
-        let last = &changed[group.end - 1];
-        let lead_limit = if group.start == 0 {
-            first.old.start
-        } else {
-            first.old.start - changed[group.start - 1].old.end
-        };
-        let lead = context.min(lead_limit);
-        let tail = context.min(old_lines.len() - last.old.end);
-        let old_hunk_start = first.old.start - lead;
-        let new_hunk_start = first.new.start - lead;
-        let old_hunk_end = last.old.end + tail;
-        let new_hunk_end = last.new.end + tail;
-        unified.push_str("@@ -");
-        push_hunk_range(&mut unified, old_hunk_start, old_hunk_end);
-        unified.push_str(" +");
-        push_hunk_range(&mut unified, new_hunk_start, new_hunk_end);
-        unified.push_str(" @@\n");
-        for line in &old_lines[old_hunk_start..first.old.start] {
-            push_diff_line(&mut unified, ' ', line);
-        }
-        for (offset, block) in changed[group.start..group.end].iter().enumerate() {
-            if offset > 0 {
-                let previous = &changed[group.start + offset - 1];
-                for line in &old_lines[previous.old.end..block.old.start] {
-                    push_diff_line(&mut unified, ' ', line);
-                }
-            }
-            for line in &old_lines[block.old.clone()] {
-                push_diff_line(&mut unified, '-', line);
-            }
-            for line in &new_lines[block.new.clone()] {
-                push_diff_line(&mut unified, '+', line);
-            }
-        }
-        for line in &old_lines[last.old.end..old_hunk_end] {
-            push_diff_line(&mut unified, ' ', line);
-        }
-    }
-    Some(DiffSummary {
-        unified,
-        insertions,
-        deletions,
-        hunks: groups.len(),
-        identical: false,
-        eol_changed: style_changed,
-    })
+    let (mut summary, gaps_match) =
+        render_changes(&old_lines, &new_lines, &changes, old_label, new_label, spec);
+    summary.eol_changed |= line_styles_differ(old, new);
+    gaps_match.then_some(summary)
 }
 // 줄 종결자 양식 (종결자 없으면 None)
 pub fn line_ending_style(text: &str) -> Option<&'static str> {
@@ -516,11 +517,10 @@ pub fn line_ending_style(text: &str) -> Option<&'static str> {
         (false, false) => None,
     }
 }
-fn fold_crlf(text: &str) -> Cow<'_, str> {
-    if text.contains("\r\n") {
-        Cow::Owned(text.replace("\r\n", "\n"))
-    } else {
-        Cow::Borrowed(text)
+fn line_styles_differ(old: &str, new: &str) -> bool {
+    match (line_ending_style(old), line_ending_style(new)) {
+        (Some(left), Some(right)) => left != right,
+        _ => false,
     }
 }
 #[cfg(test)]
@@ -924,6 +924,221 @@ mod tests {
         .unwrap();
         assert!(summary.identical);
         assert_eq!(summary.hunks, 0);
+    }
+    // fold 된 옛 글에 unified diff 를 적용해 새 글을 되살린다
+    fn apply_unified(old: &str, unified: &str) -> String {
+        let old_folded = old.replace("\r\n", "\n");
+        let old_lines: Vec<&str> = old_folded.split_inclusive('\n').collect();
+        let mut rebuilt = String::new();
+        let mut old_at = 0usize;
+        let mut patch = unified.split_inclusive('\n').skip(2).peekable();
+        while let Some(header) = patch.next() {
+            let parts: Vec<&str> = header.split(' ').collect();
+            assert_eq!((parts[0], parts[3]), ("@@", "@@\n"), "{header:?}");
+            let read_range = |text: &str| {
+                let (start, len) = text[1..].split_once(',').unwrap_or((&text[1..], "1"));
+                (
+                    start.parse::<usize>().unwrap(),
+                    len.parse::<usize>().unwrap(),
+                )
+            };
+            let (old_start, mut old_left) = read_range(parts[1]);
+            let (new_start, mut new_left) = read_range(parts[2]);
+            let hunk_at = if old_left == 0 {
+                old_start
+            } else {
+                old_start - 1
+            };
+            rebuilt.extend(old_lines[old_at..hunk_at].iter().copied());
+            old_at = hunk_at;
+            let new_at = if new_left == 0 {
+                new_start
+            } else {
+                new_start - 1
+            };
+            assert_eq!(rebuilt.split_inclusive('\n').count(), new_at, "{header:?}");
+            while old_left + new_left > 0 {
+                let line = patch.next().unwrap();
+                let mut body = &line[1..];
+                if patch
+                    .next_if_eq(&"\\ No newline at end of file\n")
+                    .is_some()
+                {
+                    body = body.strip_suffix('\n').unwrap();
+                }
+                if !line.starts_with('+') {
+                    assert_eq!(old_lines[old_at], body);
+                    old_at += 1;
+                    old_left -= 1;
+                }
+                if !line.starts_with('-') {
+                    rebuilt.push_str(body);
+                    new_left -= 1;
+                }
+            }
+        }
+        rebuilt.extend(old_lines[old_at..].iter().copied());
+        rebuilt
+    }
+    fn next_random(seed: &mut u64, bound: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % bound as u64) as usize
+    }
+    #[test]
+    fn random_edits_rebuild_the_new_text_for_every_line_ending() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let styles: [&[&str]; 4] = [&["\n"], &["\r\n"], &["\r"], &["\n", "\r\n", "\r", "\r\r\n"]];
+        for round in 0..1_600 {
+            // 마지막 16회는 512 KB 초과
+            let is_large = round >= 1_584;
+            let endings = styles[round % 4];
+            let line_count = if is_large {
+                24_000
+            } else {
+                next_random(&mut seed, 30)
+            };
+            let filler = if is_large {
+                "0123456789abcdef-가나"
+            } else {
+                ""
+            };
+            let mut old = String::new();
+            for _ in 0..line_count {
+                let word = next_random(&mut seed, if is_large { 5_000 } else { 6 });
+                old.push_str(&format!("w{word}{filler}"));
+                old.push_str(endings[next_random(&mut seed, endings.len())]);
+            }
+            if round % 3 == 0 {
+                old.push_str("tail");
+            }
+            assert!(!is_large || old.len() > 512 * 1024);
+
+            // 임의 바이트 위치 편집 (CR 과 LF 사이 포함)
+            let mut changes: Vec<(usize, usize, String)> = Vec::new();
+            let mut at = next_random(&mut seed, 12);
+            while at <= old.len() && changes.len() < 40 {
+                let reach = match next_random(&mut seed, 12) {
+                    0 => old.len() - at,
+                    size => size - 1,
+                };
+                let mut start = at.min(old.len());
+                let mut end = (start + reach).min(old.len());
+                while !old.is_char_boundary(start) {
+                    start += 1;
+                }
+                end = end.max(start);
+                while !old.is_char_boundary(end) {
+                    end += 1;
+                }
+                let ending = endings[next_random(&mut seed, endings.len())];
+                let text = match next_random(&mut seed, 5) {
+                    0 => String::new(),
+                    1 => ending.to_string(),
+                    2 => format!("w1{ending}new{ending}"),
+                    3 => old[start..end].replacen("w1", "W1", 1),
+                    _ => "x".to_string(),
+                };
+                changes.push((start, end, text));
+                let step = if is_large { 60_000 } else { 40 };
+                at = end + next_random(&mut seed, step);
+            }
+            let borrowed: Vec<(usize, usize, &str)> = changes
+                .iter()
+                .map(|(start, end, text)| (*start, *end, text.as_str()))
+                .collect();
+            let (new, spans) = edit_spans(&old, &borrowed);
+            let spec = DiffSpec {
+                context: next_random(&mut seed, 5),
+                ..DiffSpec::default()
+            };
+            let full = render_unified_diff(&old, &new, "a", "b", &spec);
+            let spanned = render_unified_diff_with_edits(&old, &new, &spans, "a", "b", &spec);
+            let new_folded = new.replace("\r\n", "\n");
+            for summary in [Some(&full), spanned.as_ref()].into_iter().flatten() {
+                assert!(
+                    apply_unified(&old, &summary.unified) == new_folded,
+                    "round {round}: {:?}",
+                    changes.iter().take(5).collect::<Vec<_>>()
+                );
+                assert_eq!(summary.identical, summary.unified.is_empty());
+                let count_tag = |tag: char| {
+                    let body = summary.unified.split('\n').skip(2);
+                    body.filter(|line| line.starts_with(tag)).count()
+                };
+                assert_eq!(count_tag('-'), summary.deletions, "round {round}");
+                assert_eq!(count_tag('+'), summary.insertions, "round {round}");
+                let styles = (line_ending_style(&old), line_ending_style(&new));
+                let is_uniform = styles.0 == styles.1 && styles.0 != Some("mixed");
+                assert!(!(is_uniform && summary.eol_changed), "round {round}");
+                assert!(
+                    summary.eol_changed
+                        || styles.0.is_none()
+                        || styles.1.is_none()
+                        || styles.0 == styles.1,
+                    "round {round}"
+                );
+            }
+            assert!(
+                spanned.is_some(),
+                "round {round} fell back: {:?}",
+                changes.iter().take(9).collect::<Vec<_>>()
+            );
+        }
+    }
+    #[test]
+    fn lone_cr_stays_inside_its_line() {
+        let spec = DiffSpec::default();
+        let summary =
+            render_unified_diff("a\rb\rc\nold\nz\n", "a\rb\rc\nnew\nz\n", "a", "b", &spec);
+        assert_eq!(
+            summary.unified,
+            "--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\rb\rc\n-old\n+new\n z\n"
+        );
+        let open_end = render_unified_diff("a\nb\r", "a\nc\r", "a", "b", &spec);
+        assert_eq!(
+            open_end.unified,
+            "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\r\n\\ No newline at end of file\n+c\r\n\\ No newline at end of file\n"
+        );
+    }
+    #[test]
+    fn whole_file_span_reports_only_the_changed_lines() {
+        let mut old = String::new();
+        for index in 0..17_001 {
+            old.push_str(&format!("line-{index}: some text to pass 512 KB\r\n"));
+        }
+        let mut new = old.replace("line-9000:", "LINE-9000:");
+        let whole = |new: &str| {
+            [DiffEditSpan {
+                old_start: 0,
+                old_end: old.len(),
+                new_start: 0,
+                new_end: new.len(),
+            }]
+        };
+        let spec = DiffSpec::default();
+        let render = |new: &str| {
+            render_unified_diff_with_edits(&old, new, &whole(new), "a", "b", &spec).unwrap()
+        };
+        let one_line = render(&new);
+        assert_eq!((one_line.insertions, one_line.deletions), (1, 1));
+        assert_eq!(
+            one_line.unified,
+            render_unified_diff(&old, &new, "a", "b", &spec).unified
+        );
+        new = new.replace("line-3:", "LINE-3:");
+        let two_lines = render(&new);
+        assert_eq!((two_lines.insertions, two_lines.deletions), (2, 2));
+        assert_eq!(two_lines.hunks, 2);
+    }
+    #[test]
+    fn ending_flip_beside_a_content_edit_is_flagged() {
+        let old = "a\r\nb\nc\n";
+        let new = "a\nb\r\nC\n";
+        let summary = render_unified_diff(old, new, "a", "b", &DiffSpec::default());
+        assert_eq!((summary.insertions, summary.deletions), (1, 1));
+        assert!(summary.eol_changed);
     }
     #[test]
     fn parses_algorithm_names() {

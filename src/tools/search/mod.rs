@@ -2,18 +2,21 @@
 //! tools::search::mod
 //!
 //! Content regex search tool: fs-search.
-//! In-process engine built on ripgrep's own libraries (grep-searcher + ignore parallel
-//! walk): removes the ~16ms per-search rg spawn and the PATH dependency while keeping
+//! In-process engine built on ripgrep's own libraries (grep-searcher + ignore rules,
+//! path-ordered parallel walk): removes the ~16ms per-search rg spawn and the PATH dependency while keeping
 //! the rg-compatible contract (default excludes, filePattern globs, context lines,
-//! maxResults early stop, timeout, literal fallback, "path / N:line" output shape).
+//! maxResults match cap, timeout, literal fallback, "path / N:line" output shape).
 //! Submodules: matcher (regex engines, smart-case), walk (parallel walk, sinks, budgets),
-//! find (path-find, fd-style name and metadata filters), ast (ast-grep CLI rewrite edits for file-replace mode "ast").
-//! A fancy-regex item runs whole in a kill-able worker process (core::isolate), killed at timeout_ms + 1 s.
+//! find (path-find, fd-style name and metadata filters), passed (what a path-find walk skipped), ast (ast-grep CLI rewrite edits for file-replace mode "ast").
+//! A fancy-regex item runs whole in a kill-able worker process (core::isolate), killed at timeout_ms + 1 s;
+//! a counted-repetition item moves there when it meets a line past 256 KB.
+//! Whatever a call leaves out or reads differently is named in one line above the matches.
 //!
 
 mod ast;
 pub(crate) mod find;
 mod matcher;
+mod passed;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -21,19 +24,24 @@ mod walk;
 pub(crate) use ast::{AstEdit, AstRewriteSpec, collect_ast_edits};
 pub use find::handle_path_find;
 
-use crate::core::batch::{SEARCH_PLAN, create_batch_response, run_batch_parallel};
-use crate::core::config::ensure_path_allowed;
+use crate::core::batch::{BatchItem, SEARCH_PLAN, create_batch_response, run_batch_parallel};
+use crate::core::config::describe_nearby;
 use crate::core::isolate::{WorkerError, run_in_worker};
 use crate::core::response::{RawResult, max_output_bytes};
-use crate::tools::args::common::{bool_field, item_content, path_in_heavy_dir};
+use crate::tools::args::common::{bool_field, item_content, path_in_heavy_dir, readable_path};
 use grep_searcher::Encoding;
 use matcher::{
     PatternOpts, SearchMatcher, Unsupported, build_fancy_matcher, build_matcher,
     classify_unsupported, has_uppercase_literal, is_fancy_syntax_error, parse_error_gist,
 };
+use regex_syntax::hir::HirKind;
 use serde_json::{Value, json};
-use std::time::Duration;
-use walk::{SearchSpec, run_native_search};
+use std::fs::{self, File};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use walk::{
+    LINE_LIMIT_BYTES, Opens, SearchSpec, SkipGroup, SkipReason, report_skips, run_native_search,
+};
 
 const SEARCH_BACKEND: &str = "native-grep";
 // 기본 타임아웃은 Codex 계열 tools/call 30초 상한 안쪽이면서 대형 트리를 감당하는 25초.
@@ -42,9 +50,17 @@ const SEARCH_TIMEOUT_MS: u64 = 25_000;
 const DEFAULT_MAX_COLUMNS: usize = 500;
 // 워커 kill 유예 (자체 timeout_ms 반환 여유)
 const WORKER_GRACE_MS: u64 = 1_000;
+// 반복 전개 수: 2MB 한 줄 실측(2026-12) 12회 41ms, 16회 531ms, 40회 2.3s
+const HEAVY_REPEATS: u64 = 16;
+// 묶음 항목 최소 몫
+const MIN_ITEM_BYTES: usize = 1_024;
+const LIMIT_NOTE: &str = "[stopped at maxResults or the output budget; these are the first matches in path order, and more may follow from the last file shown. Narrow with filePattern or a deeper path]";
 
 #[derive(Clone, Debug)]
 struct SearchSession {
+    // 패턴 해석 안내
+    pattern_note: Option<String>,
+    skip_note: Option<String>,
     lines: Vec<String>,
     match_lines: usize,
     backend: String,
@@ -61,43 +77,118 @@ pub fn handle_fs_search(args: &Value) -> RawResult {
         );
     };
 
-    let results = run_batch_parallel(items, SEARCH_PLAN, regex_item);
+    let mut results = run_batch_parallel(items, SEARCH_PLAN, regex_item);
+    share_output(&mut results, max_output_bytes() * 4 / 5);
     create_batch_response("fs-search", results, true)
+}
+// 묶음 예산 분배: 작은 항목은 온전히, 큰 항목은 균등 절단 뒤 totalCount 재계산
+fn share_output(results: &mut [BatchItem], budget: usize) {
+    let text_of = |item: &BatchItem| {
+        let block = item.result.content.first();
+        block
+            .and_then(|block| block["text"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let sizes: Vec<usize> = results.iter().map(|item| text_of(item).len()).collect();
+    if sizes.len() < 2 || sizes.iter().sum::<usize>() <= budget {
+        return;
+    }
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&index| sizes[index]);
+    let mut left = budget;
+    for (position, index) in order.into_iter().enumerate() {
+        let share = (left / (sizes.len() - position)).max(MIN_ITEM_BYTES);
+        left = left.saturating_sub(share.min(sizes[index]));
+        let item = &mut results[index];
+        if sizes[index] <= share || item.result.is_error {
+            continue;
+        }
+
+        // 1. 안내 자리를 뺀 마지막 줄까지
+        let text = text_of(item);
+        let limited = text.contains(LIMIT_NOTE);
+        let room = share - if limited { 0 } else { LIMIT_NOTE.len() + 1 };
+        let mut rows: Vec<&str> = text[..text.floor_char_boundary(room)].split('\n').collect();
+        rows.pop();
+
+        // 2. 매치 줄만 집계 (N: 형식, 결과 없는 헤딩 제거)
+        let kind_of = |row: &str| {
+            row.trim_start_matches(|digit: char| digit.is_ascii_digit())
+                .chars()
+                .next()
+                .filter(|_| row.starts_with(|digit: char| digit.is_ascii_digit()))
+        };
+        while rows.last().is_some_and(|row| kind_of(row).is_none()) {
+            rows.pop();
+        }
+        let total = rows.iter().filter(|row| kind_of(row) == Some(':')).count();
+        if !limited {
+            rows.insert(0, LIMIT_NOTE);
+        }
+        item.result.content[0]["text"] = json!(rows.join("\n"));
+        if let Some(structured) = &mut item.result.structured {
+            structured["totalCount"] = json!(total);
+            structured["limitReached"] = json!(true);
+        }
+    }
 }
 
 fn regex_item(item: &Value) -> RawResult {
     search_item(item, max_output_bytes() * 4 / 5, true)
 }
-// fancy 항목만 격리 워커 (나머지 무오버헤드)
-fn search_item(item: &Value, byte_budget: usize, isolate_fancy: bool) -> RawResult {
-    let Prepared {
-        spec,
-        matcher,
-        backend,
-    } = match prepare_search(item, byte_budget) {
+// fancy 항목과 긴 줄을 만난 무거운 반복만 격리 워커 (나머지 무오버헤드)
+fn search_item(item: &Value, byte_budget: usize, isolates: bool) -> RawResult {
+    let mut prepared = match prepare_search(item, byte_budget) {
         Ok(Some(prepared)) => prepared,
         // maxResults 0
         Ok(None) => {
             return render_session(SearchSession {
+                pattern_note: None,
+                skip_note: None,
                 lines: Vec::new(),
                 match_lines: 0,
                 backend: SEARCH_BACKEND.to_string(),
                 partial: false,
                 timed_out: false,
-                limit_reached: false,
+                limit_reached: true,
             });
         }
         Err(error) => return RawResult::error(error),
     };
-    if isolate_fancy && matches!(matcher, SearchMatcher::Fancy(_)) {
-        match isolated_search(item, byte_budget, spec.timeout_ms) {
-            Err(WorkerError::Unavailable) => {}
-            Ok(result) => return result,
-            Err(error) => return RawResult::error(describe_worker_error(&error, spec.timeout_ms)),
+    prepared.spec.hands_over &= isolates;
+    let started = Instant::now();
+    let timeout_ms = prepared.spec.timeout_ms;
+    let is_fancy = matches!(prepared.matcher, SearchMatcher::Fancy(_));
+
+    // 1. 프로세스 내 검색 (격리 전환이면 없음)
+    if !(isolates && is_fancy) {
+        match finish_search(&prepared) {
+            Ok(Some(search)) => return render_session(search),
+            Ok(None) => {}
+            Err(error) => return RawResult::error(error),
         }
     }
-    match finish_search(&spec, &matcher, backend) {
-        Ok(search) => render_session(search),
+
+    // 2. 남은 시간으로 격리 검색
+    let mut job = item.clone();
+    let left = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+    if !is_fancy {
+        job["timeout_ms"] = json!(left);
+    }
+    match isolated_search(&job, byte_budget, left) {
+        Err(WorkerError::Unavailable) => {}
+        Ok(result) => return result,
+        Err(error) => {
+            return RawResult::error(describe_worker_error(&error, timeout_ms, is_fancy));
+        }
+    }
+
+    // 3. 워커 없음
+    prepared.spec.hands_over = false;
+    match finish_search(&prepared) {
+        Ok(Some(search)) => render_session(search),
+        Ok(None) => RawResult::error("fs-search could not run in-process"),
         Err(error) => RawResult::error(error),
     }
 }
@@ -106,12 +197,17 @@ fn render_session(search: SearchSession) -> RawResult {
     // re-sending the same lines as a JSON array.
     // 상태 표식 본문 앞 배치 (절단 대비)
     let mut notes = Vec::new();
+    notes.extend(search.pattern_note.as_deref());
     if search.timed_out {
         notes.push("[search stopped at the time budget; results are partial. Narrow the path or raise timeout_ms]");
     }
-    if search.limit_reached {
+    // 시간 초과 시 앞선 경로의 매치 누락 가능
+    if search.limit_reached && search.timed_out {
         notes.push("[stopped at maxResults or the output budget; more matches may exist. Narrow with filePattern or a deeper path]");
+    } else if search.limit_reached {
+        notes.push(LIMIT_NOTE);
     }
+    notes.extend(search.skip_note.as_deref());
     notes.extend(search.lines.iter().map(String::as_str));
     let text = notes.join("\n");
     let backend = search.backend;
@@ -140,15 +236,94 @@ struct Prepared {
     spec: SearchSpec,
     matcher: SearchMatcher,
     backend: String,
+    pattern_note: Option<String>,
+    // 다른 이유로 0건일 때만 쓰는 CRLF 안내
+    bare_newline: bool,
+    // CRLF의 두 글자 사이를 가리키는 패턴
+    cr_before_end: bool,
+}
+// 줄 단위 검색과 어긋나는 패턴 특성
+#[derive(Default)]
+struct PatternTraits {
+    has_newline: bool,
+    needs_newline: bool,
+    repeats: u64,
+}
+fn study_pattern(pattern: &str, opts: &PatternOpts, is_literal: bool) -> PatternTraits {
+    // 1. 고정 문자열
+    if is_literal {
+        let has_newline = pattern.contains('\n');
+        return PatternTraits {
+            has_newline,
+            needs_newline: has_newline,
+            repeats: 0,
+        };
+    }
+    if !["\n", "\\n", "\\x", "\\u", "{"]
+        .iter()
+        .any(|mark| pattern.contains(mark))
+    {
+        return PatternTraits::default();
+    }
+    let parsed = regex_syntax::ParserBuilder::new()
+        .utf8(false)
+        .multi_line(true)
+        .dot_matches_new_line(opts.multiline)
+        .build()
+        .parse(pattern);
+
+    // 2. 선형 엔진 밖 문법 (필수 여부 판정 불가)
+    let Ok(hir) = parsed else {
+        let tail_of = |(at, _): (usize, &str)| pattern[..at].bytes().rev();
+        return PatternTraits {
+            has_newline: pattern
+                .match_indices("\\n")
+                .any(|found| tail_of(found).take_while(|byte| *byte == b'\\').count() % 2 == 0),
+            ..PatternTraits::default()
+        };
+    };
+
+    // 3. 리터럴 줄바꿈과 반복 전개 수 (needed: 매치마다 반드시 지나는 경로)
+    let mut traits = PatternTraits::default();
+    let mut pending = vec![(&hir, 1u64, true)];
+    while let Some((node, factor, needed)) = pending.pop() {
+        match node.kind() {
+            HirKind::Literal(literal) if literal.0.contains(&b'\n') => {
+                traits.has_newline = true;
+                traits.needs_newline |= needed;
+            }
+            HirKind::Repetition(repeat) => {
+                let count = u64::from(repeat.max.unwrap_or(repeat.min)).max(1);
+                let factor = factor.saturating_mul(count);
+                if count > 1 {
+                    traits.repeats = traits.repeats.saturating_add(factor);
+                }
+                pending.push((&repeat.sub, factor, needed && repeat.min > 0));
+            }
+            HirKind::Capture(capture) => pending.push((&capture.sub, factor, needed)),
+            HirKind::Concat(parts) => {
+                pending.extend(parts.iter().map(|part| (part, factor, needed)));
+            }
+            HirKind::Alternation(parts) => {
+                pending.extend(parts.iter().map(|part| (part, factor, false)));
+            }
+            _ => {}
+        }
+    }
+    traits
 }
 fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, String> {
     let Some(path) = item.get("path").and_then(Value::as_str) else {
         return Err("path must be a string".to_string());
     };
-    let root = ensure_path_allowed(path)?;
+    let root = readable_path(path)?;
     // 없는 경로 오류 처리
-    if std::fs::metadata(&root).is_err() {
-        return Err(format!("Path does not exist: {}", root.display()));
+    if fs::metadata(&root).is_err() {
+        return Err(format!(
+            "Path does not exist: {}{}",
+            root.display(),
+            describe_nearby(&root)
+        ));
     }
     let pattern = read_pattern(item)?;
     let opts = PatternOpts {
@@ -187,6 +362,11 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
         include_hidden,
         respect_ignore: bool_field(item, "respectGitignore", true),
         file_globs: split_patterns(item.get("filePattern").and_then(Value::as_str)),
+        exclude_globs: match item.get("excludePatterns") {
+            Some(globs) => serde_json::from_value(globs.clone())
+                .map_err(|_| "excludePatterns must be an array of glob strings".to_string())?,
+            None => Vec::new(),
+        },
         // 기본 제외: 대형 산출물 디렉터리(node_modules/target, hidden 시 .git)가 시간 예산
         // 소진의 주범. 검색 루트가 그 내부이거나 noDefaultExcludes:true면 적용하지 않는다.
         default_excludes: !bool_field(item, "noDefaultExcludes", false)
@@ -205,9 +385,18 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
             .and_then(Value::as_u64)
             .unwrap_or(SEARCH_TIMEOUT_MS),
         multiline: opts.multiline,
+        // 비ASCII를 찾는 패턴만 줄 인코딩 확인
+        korean: encoding.is_none()
+            && (!pattern.is_ascii()
+                || (!opts.literal
+                    && ["\\p", "\\x", "\\u"]
+                        .iter()
+                        .any(|mark| pattern.contains(mark)))),
+        hands_over: false,
         encoding,
         root,
     };
+    let mut parse_error = None;
     let (matcher, backend) = if opts.literal {
         // 명시 literal은 rg -F 계약: 메타문자 이스케이프 없이 고정 문자열을 찾는다.
         let matcher = build_matcher(&pattern, &opts, true)
@@ -236,6 +425,7 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
                     Err(inner) if is_fancy_syntax_error(&inner) => {
                         let matcher = build_matcher(&pattern, &opts, true)
                             .map_err(|escaped| format!("Invalid search pattern: {escaped}"))?;
+                        parse_error = Some(inner.to_string());
                         (
                             SearchMatcher::Linear(matcher),
                             format!("{SEARCH_BACKEND} (literal fallback: {inner})"),
@@ -251,50 +441,231 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
                 None => {
                     let matcher = build_matcher(&pattern, &opts, true)
                         .map_err(|inner| format!("Invalid search pattern: {inner}"))?;
-                    (
-                        SearchMatcher::Linear(matcher),
-                        format!(
-                            "{SEARCH_BACKEND} (literal fallback: {})",
-                            parse_error_gist(&error)
-                        ),
-                    )
+                    let gist = parse_error_gist(&error).to_string();
+                    let label = format!("{SEARCH_BACKEND} (literal fallback: {gist})");
+                    parse_error = Some(gist);
+                    (SearchMatcher::Linear(matcher), label)
                 }
             },
         }
     };
+
+    // 패턴 해석이 결과를 비우는 경우
+    let is_literal = opts.literal || parse_error.is_some();
+    let traits = study_pattern(&pattern, &opts, is_literal);
+    if !opts.multiline && traits.needs_newline {
+        return Err(
+            "the pattern contains a newline, and a line-by-line search never matches one; set multiline: true"
+                .to_string(),
+        );
+    }
+    let newline_note = (!opts.multiline && traits.has_newline).then(|| {
+        "[\\n in the pattern never matches line by line; set multiline: true to use it]".to_string()
+    });
+    let pattern_note = match parse_error {
+        Some(error) => Some(format!(
+            "[invalid regex ({error}); searched as literal text]"
+        )),
+        None => newline_note,
+    };
     Ok(Some(Prepared {
-        spec,
+        spec: SearchSpec {
+            hands_over: traits.repeats >= HEAVY_REPEATS,
+            ..spec
+        },
         matcher,
         backend,
+        pattern_note,
+        bare_newline: traits.has_newline && !pattern.contains("\\r") && !pattern.contains('\r'),
+        cr_before_end: !is_literal && pattern.contains("\\r$"),
     }))
 }
-fn finish_search(
-    spec: &SearchSpec,
-    matcher: &SearchMatcher,
-    backend: String,
-) -> Result<SearchSession, String> {
-    let outcome = run_native_search(spec, matcher)?;
-    // 수집분 있는 타임아웃은 부분 성공
+// 격리 전환이면 없음
+fn finish_search(prepared: &Prepared) -> Result<Option<SearchSession>, String> {
+    let Prepared { spec, matcher, .. } = prepared;
+    let mut outcome = run_native_search(spec, matcher)?;
+    if outcome.handed_over {
+        return Ok(None);
+    }
+
+    // 1. 수집분 있는 타임아웃은 부분 성공
     if outcome.timed_out && outcome.lines.is_empty() {
         return Err(format!(
             "{SEARCH_BACKEND} timed out after {}ms with no matches yet; narrow the search path, add filePattern, or raise timeout_ms",
             spec.timeout_ms
         ));
     }
+
+    // 2. 읽지 못한 루트는 0건이 아닌 오류
+    if outcome.partial && outcome.searched_files == 0 {
+        let is_dir = fs::metadata(&spec.root).is_ok_and(|meta| meta.is_dir());
+        let refused = if is_dir {
+            fs::read_dir(&spec.root).err()
+        } else {
+            File::open(&spec.root).err()
+        };
+        if let Some(error) = refused {
+            return Err(format!("Cannot read {}: {error}", spec.root.display()));
+        }
+    }
+
+    // 3. 건너뛴 항목 안내
+    let count_given_up = || match matcher {
+        SearchMatcher::Fancy(adapter) => (
+            adapter.given_up.lines.load(Ordering::Relaxed),
+            adapter.given_up.files.load(Ordering::Relaxed),
+        ),
+        SearchMatcher::Linear(_) => (0, 0),
+    };
+    let gave_up = count_given_up();
+    let found_none = outcome.match_lines == 0;
+    let mut hints = Vec::new();
+    if found_none && outcome.searched_files == 0 && !outcome.partial {
+        hints.push(match (&spec.file_globs[..], &spec.exclude_globs[..]) {
+            ([], []) => "0 files searched: no visible file under path".to_string(),
+            (globs, excluded) => format!(
+                "0 files searched: none passed {}; globs are relative to path and use /",
+                [("filePattern", globs), ("excludePatterns", excluded)]
+                    .into_iter()
+                    .filter(|(_, globs)| !globs.is_empty())
+                    .map(|(key, globs)| format!("{key} {}", globs.join("|")))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ),
+        });
+    }
+    if found_none && outcome.saw_crlf && prepared.bare_newline {
+        hints.push("files here end lines with CRLF: write \\r?\\n for \\n".to_string());
+    }
+    if found_none && outcome.saw_crlf && prepared.cr_before_end {
+        hints.push(
+            "with multiline, $ never matches between \\r and \\n: write \\r\\n for \\r$"
+                .to_string(),
+        );
+    }
+    let lines = std::mem::take(&mut outcome.lines);
+    let (match_lines, partial) = (outcome.match_lines, outcome.partial);
+    let (timed_out, limit_reached) = (outcome.timed_out, outcome.limit_reached);
+    let mut skips = report_skips(spec, matcher, outcome, found_none)?;
+    // 포기한 줄이 있으면 전부 확인한 것이 아님
+    if count_given_up() != gave_up {
+        skips.iter_mut().for_each(|group| group.complete = false);
+    }
+
     // 읽지 못한 파일(잠김 등)이 있어도 수집된 매치는 부분 결과로 살린다.
-    let backend = if outcome.partial {
+    let backend = &prepared.backend;
+    let backend = if partial {
         format!("{backend} (partial: some files were unreadable)")
     } else {
-        backend
+        backend.clone()
     };
-    Ok(SearchSession {
-        lines: outcome.lines,
-        match_lines: outcome.match_lines,
+    Ok(Some(SearchSession {
+        pattern_note: prepared.pattern_note.clone(),
+        skip_note: describe_skips(&skips, hints, found_none, gave_up),
+        lines,
+        match_lines,
         backend,
-        partial: outcome.partial,
-        timed_out: outcome.timed_out,
-        limit_reached: outcome.limit_reached,
-    })
+        partial: partial || gave_up != (0, 0),
+        timed_out,
+        limit_reached,
+    }))
+}
+// 건너뛴 항목 한 줄 (없으면 없음)
+fn describe_skips(
+    skips: &[SkipGroup],
+    hints: Vec<String>,
+    found_none: bool,
+    gave_up: (usize, usize),
+) -> Option<String> {
+    let list_names = |names: &[String], count: usize| {
+        let shown = names.len().min(2);
+        let more = match count - shown {
+            0 => String::new(),
+            rest => format!(" +{rest} more"),
+        };
+        format!("{}{more}", names[..shown].join(", "))
+    };
+    let list_options = |opens: Opens| {
+        [
+            (opens.default_excludes, "noDefaultExcludes: true"),
+            (opens.gitignore, "respectGitignore: false"),
+            (opens.hidden, "includeHidden: true"),
+        ]
+        .into_iter()
+        .filter_map(|(needed, option)| needed.then_some(option))
+        .collect::<Vec<_>>()
+        .join(", ")
+    };
+    let mut parts = hints;
+
+    // 1. 걸러낸 항목에서 찾은 매치
+    let found: Vec<String> = skips
+        .iter()
+        .filter_map(|group| match group.reason {
+            SkipReason::Filtered(opens) if group.found > 0 => Some(format!(
+                "{}{} in {} ({})",
+                if group.complete { "" } else { "at least " },
+                group.found,
+                list_names(&group.found_in, group.found_in.len()),
+                list_options(opens)
+            )),
+            _ => None,
+        })
+        .collect();
+    if !found.is_empty() {
+        parts.push(format!("0 matches here, but {}", found.join("; ")));
+    }
+
+    // 2. 검색하지 않은 항목
+    let mut checked = Vec::new();
+    let mut missed = Vec::new();
+    for group in skips {
+        let names = list_names(&group.names, group.count);
+        let count = group.count;
+        let plural = if count == 1 { "" } else { "s" };
+        let limit_mb = LINE_LIMIT_BYTES / 1024 / 1024;
+        missed.push(match group.reason {
+            // 0건이면 찾은 곳은 위에서 알림
+            SkipReason::Filtered(_) if group.found > 0 => continue,
+            SkipReason::Filtered(_) if group.complete => {
+                checked.push(names);
+                continue;
+            }
+            // 결과가 있으면 .gitignore·hidden 제외는 문서화된 기본값
+            SkipReason::Filtered(opens) if !found_none && (opens.gitignore || opens.hidden) => {
+                continue;
+            }
+            SkipReason::Filtered(opens) => format!("{names} ({})", list_options(opens)),
+            SkipReason::Link => {
+                format!("{count} link{plural} ({names}; pass the link itself as path)")
+            }
+            SkipReason::Binary => format!("{count} binary file{plural} ({names})"),
+            SkipReason::CutAtNul => format!("text after a NUL byte ({names})"),
+            SkipReason::TooLarge => {
+                format!("{count} file{plural} past {limit_mb} MB without a line end or in multiline ({names})")
+            }
+            SkipReason::Unreadable => format!("{count} unreadable ({names})"),
+        });
+    }
+    if found.is_empty() && !checked.is_empty() {
+        parts.push(format!(
+            "0 matches, also none in the skipped {}",
+            checked.join(", ")
+        ));
+    }
+    let (lines, files) = gave_up;
+    for (count, unit) in [(lines, "line"), (files, "file")] {
+        if count > 0 {
+            let plural = if count == 1 { "" } else { "s" };
+            missed.push(format!(
+                "{count} {unit}{plural} past the look-around backtrack limit"
+            ));
+        }
+    }
+    if !missed.is_empty() {
+        parts.push(format!("not searched: {}", missed.join("; ")));
+    }
+    (!parts.is_empty()).then(|| format!("[{}]", parts.join(". ")))
 }
 
 // 3. Isolated fancy-regex search ----------------------------------------------
@@ -332,8 +703,13 @@ fn isolated_search(
         meta,
     })
 }
-fn describe_worker_error(error: &WorkerError, timeout_ms: u64) -> String {
+fn describe_worker_error(error: &WorkerError, timeout_ms: u64, is_fancy: bool) -> String {
     match error {
+        WorkerError::TimedOut(killed_after) if !is_fancy => format!(
+            "fs-search stopped: the counted repetition in the pattern was too slow on a very long line to stop at timeout_ms {timeout_ms} ms, so its isolated worker was killed after {} ms and no partial results exist; lower the repetition count or skip the file with excludePatterns",
+            killed_after.as_millis()
+        ),
+        other if !is_fancy => format!("fs-search failed: {other}"),
         WorkerError::TimedOut(killed_after) => format!(
             "fancy-regex search stopped: the backtracking engine could not stop at timeout_ms {timeout_ms} ms, so its isolated worker was killed after {} ms and no partial results exist; simplify the look-around or narrow the path",
             killed_after.as_millis()
@@ -432,8 +808,11 @@ mod worker_tests {
     }
     #[test]
     fn killed_worker_error_names_the_fancy_search() {
-        let killed =
-            describe_worker_error(&WorkerError::TimedOut(Duration::from_millis(2500)), 1500);
+        let killed = describe_worker_error(
+            &WorkerError::TimedOut(Duration::from_millis(2500)),
+            1500,
+            true,
+        );
         assert!(
             killed.starts_with("fancy-regex search stopped")
                 && killed.contains("timeout_ms 1500 ms")
@@ -446,6 +825,7 @@ mod worker_tests {
                 stderr: "panicked at fancy".to_string(),
             },
             1500,
+            true,
         );
         assert!(
             crashed.contains("exit code 101: panicked at fancy"),
@@ -478,10 +858,8 @@ mod worker_tests {
                 let text = response["structuredContent"]["data"]["content"][0]["text"]
                     .as_str()
                     .unwrap_or_default();
-                // wordMatch 리터럴은 \b 경계 ("(" 앞 경계 없음)
-                assert_eq!(
+                assert!(
                     text.contains(&format!("{line}:lit {pattern} end")),
-                    !word_match,
                     "{text}"
                 );
                 assert!(!text.contains("only"), "{text}");

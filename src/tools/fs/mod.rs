@@ -4,13 +4,14 @@
 //! Collection of file / directory / metadata / image / HTTP read handlers.
 //! Exposes the two edit variants file-edit (exact block replace) and file-edit-lines (1-based line range replace) together.
 //! file-replace (sd-style regex replace) and file-diff (similar unified diff) share the edit pipeline's encoding rules.
-//! Submodules split by tool family: read, lines, write, dir, path_ops, edit, replace, compare, shared.
+//! Submodules split by tool family: read, lines, write, dir, path_ops, edit, edit_hint, replace, compare, shared.
 //!
 
 mod compare;
 mod convert;
 mod dir;
 mod edit;
+mod edit_hint;
 mod lines;
 mod path_ops;
 mod read;

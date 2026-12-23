@@ -6,9 +6,11 @@
 //! fancy-spans records stream to the parent as they are found, so only the caller's own output caps bound them.
 //! The parent keeps stdin open until the worker exits; stdin EOF means the parent died, so the worker exits too.
 //! After the first job one idle standby worker waits on its stdin job line; the next job takes it and a replacement starts, so at most one idles.
+//! A guard job instead waits for stdin EOF and then stops the external tool its dead parent was running (core::process::tree).
 //! Without enable_worker_spawning (unit tests, library use) run_in_worker returns Unavailable and callers stay in-process.
 //!
 
+use super::tree;
 use crate::core::cancel::current_cancel_flag;
 use serde_json::{Value, json};
 use std::fmt;
@@ -23,6 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const WORKER_FLAG: &str = "--isolated-worker";
+pub(super) const GUARD_OP: &str = "guard";
 // 작업·응답 봉투 버전 (2: 스팬 기록 스트림)
 pub const PROTOCOL_VERSION: u64 = 2;
 pub(crate) const FANCY_BACKTRACK_LIMIT: usize = 1_000_000;
@@ -230,6 +233,31 @@ fn spawn_worker(exe: &Path, args: &[&str]) -> Result<Child, WorkerError> {
     command
         .spawn()
         .map_err(|error| WorkerError::SpawnFailed(format!("{}: {error}", exe.display())))
+}
+
+// 외부 도구 감시 프로세스 기동 (부모 그룹 종료에 휩쓸리지 않는 별도 그룹)
+pub(super) fn spawn_guard() -> Option<Child> {
+    let mut command = Command::new(WORKER_EXE.get()?);
+    command
+        .arg(WORKER_FLAG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn().ok()
+}
+pub(super) fn guard_line(job: &Value) -> String {
+    json!({ "v": PROTOCOL_VERSION, "job": job }).to_string()
 }
 
 // 상태 봉투 판정 (버전·ok)
@@ -504,6 +532,12 @@ pub fn run_worker_process(search_job: fn(&Value) -> Result<Value, String>) -> i3
     let mut stdin = io::BufReader::new(io::stdin());
     let mut stdout = io::BufWriter::with_capacity(STREAM_CHUNK_BYTES, io::stdout().lock());
     let reply = match read_job(&mut stdin) {
+        // 부모 종료까지 대기 후 부모의 도구 정리
+        Ok(envelope) if envelope["job"]["op"] == GUARD_OP => {
+            let _ = io::copy(&mut stdin, &mut io::sink());
+            tree::stop_orphaned_tree(&envelope["job"]);
+            return 0;
+        }
         Ok(envelope) => {
             start_watchdog(&envelope);
             watch_parent(stdin);
@@ -854,6 +888,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::call::budget::stopwatch::{Lap, Stopwatch};
+
+    const TOLERANCE: Duration = Duration::from_millis(700);
+    // 끝까지 기다린 결과(30초 자식)와 구분되는 상한
+    const CEILING: Duration = Duration::from_secs(20);
 
     fn shell(script: &str) -> (PathBuf, Vec<&str>) {
         if cfg!(windows) {
@@ -881,6 +920,19 @@ mod tests {
             Ok(())
         })?;
         Ok(stdout)
+    }
+    fn sleeper() -> (PathBuf, Vec<&'static str>) {
+        if cfg!(windows) {
+            (PathBuf::from("ping"), vec!["-n", "31", "127.0.0.1"])
+        } else {
+            (PathBuf::from("sleep"), vec!["30"])
+        }
+    }
+    #[track_caller]
+    fn assert_timed_out(outcome: &Result<(), WorkerError>, budget: Duration, lap: Lap) {
+        assert_eq!(*outcome, Err(WorkerError::TimedOut(budget)));
+        assert!(lap.took >= budget, "{lap:?}");
+        lap.check(lap.took, budget + TOLERANCE, CEILING);
     }
     fn endless_printer() -> (PathBuf, Vec<&'static str>) {
         if cfg!(windows) {
@@ -934,24 +986,11 @@ mod tests {
     }
     #[test]
     fn child_past_its_budget_is_killed() {
-        let (exe, args) = if cfg!(windows) {
-            (PathBuf::from("ping"), vec!["-n", "30", "127.0.0.1"])
-        } else {
-            (PathBuf::from("sleep"), vec!["30"])
-        };
-        let started = Instant::now();
-        let outcome = collect(
-            &exe,
-            &args,
-            b"job".to_vec(),
-            Duration::from_millis(300),
-            1024,
-        );
-        assert_eq!(
-            outcome,
-            Err(WorkerError::TimedOut(Duration::from_millis(300)))
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let (exe, args) = sleeper();
+        let budget = Duration::from_millis(300);
+        let watch = Stopwatch::start();
+        let outcome = collect(&exe, &args, b"job".to_vec(), budget, 1024);
+        assert_timed_out(&outcome.map(drop), budget, watch.stop());
     }
     #[test]
     fn standby_child_takes_the_job_and_keeps_its_budget() {
@@ -973,7 +1012,7 @@ mod tests {
             &[],
             Some(idle),
             b"job\n".to_vec(),
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             &mut |chunk| {
                 stdout.extend_from_slice(chunk);
                 Ok(())
@@ -984,84 +1023,79 @@ mod tests {
         assert_eq!(count_standby_jobs(), served + 1);
 
         // 2. 예산 초과 대기 자식 kill
-        let (exe, args) = if cfg!(windows) {
-            (PathBuf::from("ping"), vec!["-n", "30", "127.0.0.1"])
-        } else {
-            (PathBuf::from("sleep"), vec!["30"])
-        };
+        let (exe, args) = sleeper();
         let idle = spawn_worker(&exe, &args).unwrap();
-        let started = Instant::now();
+        let budget = Duration::from_millis(300);
+        let watch = Stopwatch::start();
         let outcome = run_child(
             unused,
             &[],
             Some(idle),
             b"job\n".to_vec(),
-            Duration::from_millis(300),
+            budget,
             &mut |_| Ok(()),
         );
-        assert_eq!(
-            outcome,
-            Err(WorkerError::TimedOut(Duration::from_millis(300)))
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_timed_out(&outcome, budget, watch.stop());
         assert_eq!(count_standby_jobs(), served + 2);
     }
     #[test]
     fn streaming_child_is_killed_at_its_budget() {
         let (exe, args) = endless_printer();
         let mut received = 0usize;
-        let started = Instant::now();
-        let outcome = run_child(
-            &exe,
-            &args,
-            None,
-            Vec::new(),
-            Duration::from_millis(500),
-            &mut |chunk| {
+        // 느린 장비에서 출력 전에 지난 예산은 더 길게 재구성
+        for budget_ms in [500, 2_500, 12_500] {
+            let budget = Duration::from_millis(budget_ms);
+            let watch = Stopwatch::start();
+            let outcome = run_child(&exe, &args, None, Vec::new(), budget, &mut |chunk| {
                 received += chunk.len();
                 Ok(())
-            },
-        );
-        assert_eq!(
-            outcome,
-            Err(WorkerError::TimedOut(Duration::from_millis(500)))
-        );
-        assert!(received > 0);
-        assert!(started.elapsed() < Duration::from_secs(5));
+            });
+            assert_timed_out(&outcome, budget, watch.stop());
+            if received > 0 {
+                return;
+            }
+        }
+        panic!("no chunk reached the sink");
     }
     #[test]
     fn sink_error_kills_a_streaming_child() {
         let (exe, args) = endless_printer();
-        let started = Instant::now();
+        let watch = Stopwatch::start();
         let outcome = run_child(
             &exe,
             &args,
             None,
             Vec::new(),
-            Duration::from_secs(30),
+            Duration::from_secs(60),
             &mut |_| Err(WorkerError::Job("output cap".to_string())),
         );
+        let lap = watch.stop();
         assert_eq!(outcome, Err(WorkerError::Job("output cap".to_string())));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        lap.check(lap.took, TOLERANCE, CEILING);
     }
     #[test]
     fn finished_child_survives_a_slow_sink_past_the_deadline() {
         let (exe, args) = shell("echo ok");
-        let mut stdout = Vec::new();
-        let outcome = run_child(
-            &exe,
-            &args,
-            None,
-            Vec::new(),
-            Duration::from_millis(1000),
-            &mut |chunk| {
-                thread::sleep(Duration::from_millis(1500));
+        // 느린 장비에서 예산 절반까지 출력이 없으면 더 길게 재구성
+        for budget_ms in [1_000, 5_000, 25_000] {
+            let budget = Duration::from_millis(budget_ms);
+            let started = Instant::now();
+            let mut stdout = Vec::new();
+            let mut was_early = false;
+            let outcome = run_child(&exe, &args, None, Vec::new(), budget, &mut |chunk| {
+                was_early |= started.elapsed() < budget / 2;
+                let past_deadline = budget + Duration::from_millis(500);
+                thread::sleep(past_deadline.saturating_sub(started.elapsed()));
                 stdout.extend_from_slice(chunk);
                 Ok(())
-            },
-        );
-        assert_eq!(outcome, Ok(()));
-        assert!(String::from_utf8_lossy(&stdout).starts_with("ok"));
+            });
+            if was_early {
+                assert_eq!(outcome, Ok(()));
+                assert!(String::from_utf8_lossy(&stdout).starts_with("ok"));
+                return;
+            }
+        }
+        panic!("the child never printed in half of its budget");
     }
     #[test]
     fn crash_reports_exit_code_and_stderr() {

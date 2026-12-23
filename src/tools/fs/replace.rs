@@ -8,28 +8,26 @@
 //! Each streamed span is validated and spliced on arrival, so the output cap and maxReplacements bound it like in-process.
 //!
 
-use super::shared::{OpenFailure, lock_paths, open_regular_file};
-use super::write::write_atomic;
+use super::shared::{FileStamp, FileState, LOCK_WAIT, Target, adapt_eol, lf_to_crlf, lock_targets};
+use super::write::commit_file;
 use crate::core::batch::{create_batch_response, run_batch};
-use crate::core::config::{canonical_key, ensure_path_allowed};
+use crate::core::config::ensure_path_allowed;
 use crate::core::diff::{
-    DiffEditSpan, DiffSpec, DiffSummary, render_unified_diff, render_unified_diff_with_edits,
+    DiffEditSpan, DiffSpec, DiffSummary, line_ending_style, render_unified_diff,
+    render_unified_diff_with_edits,
 };
-use crate::core::encoding::{decode_bytes, encode_text};
 use crate::core::isolate::{
     FancyPattern, SpanMatch, WorkerError, build_fancy_regex, stream_fancy_spans,
 };
 use crate::core::response::{RawResult, max_output_bytes};
 use crate::tools::args::common::{bool_field, item_content};
 use crate::tools::search::{AstEdit, AstRewriteSpec, collect_ast_edits};
-use encoding_rs::{Encoding, UTF_8};
+use encoding_rs::UTF_8;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 // 치환 결과 상한 (디코드 입력 최대 96 MiB)
@@ -44,7 +42,6 @@ const MIN_DIFF_BUDGET: usize = 2_048;
 const MAX_SPAN_EDITS: usize = 250_000;
 // Only large files take the span-driven diff fast path.
 const SPAN_DIFF_MIN_BYTES: usize = 512 * 1024;
-const UTF8_BOM: char = '\u{FEFF}';
 
 // 1. Plan types ---------------------------------------------------------------
 enum Matcher {
@@ -77,18 +74,6 @@ struct ItemBudget {
     deadline: Instant,
     timeout_ms: u64,
 }
-// 호출 내 파일별 메모리 상태
-struct FileState {
-    path: PathBuf,
-    display: String,
-    encoding: &'static Encoding,
-    bom: bool,
-    bom_char: bool,
-    current: String,
-    changed: bool,
-    len: u64,
-    modified: Option<SystemTime>,
-}
 struct ItemPlan {
     file: usize,
     replacements: usize,
@@ -96,6 +81,8 @@ struct ItemPlan {
     lines: Vec<usize>,
     diff: Option<DiffSummary>,
     isolated: bool,
+    // 무매치 사유 안내
+    hint: &'static str,
 }
 struct Replaced {
     text: String,
@@ -130,17 +117,26 @@ pub fn handle_file_replace(args: &Value) -> RawResult {
 }
 fn replace_items(items: &[Value]) -> Vec<RawResult> {
     let dry_run = items.iter().any(|item| bool_field(item, "dryRun", false));
-    let lock_targets: Vec<PathBuf> = if dry_run {
-        Vec::new()
-    } else {
-        items
+    let mut targets: Vec<Target> = Vec::new();
+    if !dry_run {
+        let mut paths: Vec<_> = items
             .iter()
             .filter_map(|item| item.get("file_path").and_then(Value::as_str))
             .filter_map(|path| ensure_path_allowed(path).ok())
-            .collect()
+            .collect();
+        paths.sort();
+        paths.dedup();
+        targets.extend(paths.into_iter().map(Target::resolve));
+    }
+    let _guard = match lock_targets(&targets.iter().collect::<Vec<_>>(), LOCK_WAIT) {
+        Ok(guard) => guard,
+        Err(error) => {
+            return items
+                .iter()
+                .map(|_| RawResult::error(error.clone()))
+                .collect();
+        }
     };
-    let lock_refs: Vec<&Path> = lock_targets.iter().map(PathBuf::as_path).collect();
-    let _guard = lock_paths(&lock_refs);
     // 1. 전 항목 메모리 계획
     let mut files: Vec<FileState> = Vec::new();
     let mut keys: HashMap<String, usize> = HashMap::new();
@@ -285,16 +281,33 @@ fn plan_item(
 
     // 2. 파일 상태 (같은 파일 연쇄 적용)
     let path = ensure_path_allowed(file_path)?;
-    let key = canonical_key(&path.to_string_lossy());
-    let index = match keys.get(&key) {
+    let lexical = path.to_string_lossy().into_owned();
+    let index = match keys.get(&lexical) {
         Some(&index) => index,
         None => {
-            files.push(load_file_state(path)?);
-            keys.insert(key, files.len() - 1);
-            files.len() - 1
+            // 다른 표기의 같은 파일은 실제 경로 키로 합친다
+            let target = Target::resolve(path);
+            let key = target.content.clone();
+            let index = match keys.get(&key) {
+                Some(&index) => index,
+                None => {
+                    files.push(FileState::load(target, Some(MAX_FILE_BYTES))?);
+                    files.len() - 1
+                }
+            };
+            keys.insert(key, index);
+            keys.insert(lexical, index);
+            index
         }
     };
     let state = &mut files[index];
+
+    // CRLF 파일에서 매치되지 않는 줄바꿈 표기
+    let bare_newline = mode == "regex"
+        && (pattern.contains('\n') || pattern.replace(r"\\", "").contains(r"\n"))
+        && ![r"\r", r"\R", "\r"]
+            .iter()
+            .any(|name| pattern.contains(name));
 
     // 3. 엔진별 메모리 치환
     let (replaced, engine) = if mode == "ast" {
@@ -335,6 +348,18 @@ fn plan_item(
         (replaced, "ast-grep")
     } else {
         let crlf = state.current.contains("\r\n");
+        // 패턴이 줄 끝을 직접 가리키면 교체문의 줄 끝도 그대로 쓴다 (CRLF 파일의 LF 리터럴은 줄 끝에 맞춘 매치)
+        let names_eol = pattern.contains('\r')
+            || (pattern.contains('\n') && !(flags.literal && crlf))
+            || (!flags.literal
+                && [r"\n", r"\r", r"\R"]
+                    .iter()
+                    .any(|name| pattern.contains(name)));
+        let replacement = if names_eol {
+            replacement
+        } else {
+            adapt_eol(state.current.as_bytes(), replacement).0
+        };
         // 호출 내 컴파일 결과 재사용
         let compiled = matchers
             .entry(MatcherKey {
@@ -375,11 +400,21 @@ fn plan_item(
         };
         let replaced = match isolated {
             Ok(Some(replaced)) => Ok(replaced),
-            Ok(None) => replace_with_matcher(&state.current, matcher, &template, limit, &budget),
+            Ok(None) => {
+                let mut splice = Splice::new(&state.current, limit);
+                splice.word_match = flags.word_match;
+                replace_with_matcher(splice, matcher, &template, &budget)
+            }
             Err(error) => Err(error),
         }
         .map_err(|error| format!("{error} ({})", state.display))?;
         (replaced, engine)
+    };
+
+    let hint = if replaced.count == 0 && bare_newline && state.current.contains("\r\n") {
+        " (the file ends lines with CRLF: write \\r?\\n for \\n)"
+    } else {
+        ""
     };
 
     // 4. 기대 개수 가드
@@ -398,50 +433,31 @@ fn plan_item(
             format!(" (lines {}{more})", listed.join(", "))
         };
         return Err(format!(
-            "Expected {expected} replacement(s) but found {}{lines} in {}; nothing was written",
+            "Expected {expected} replacement(s) but found {}{lines} in {}{hint}; nothing was written",
             replaced.count, state.display
         ));
     }
 
     // 5. 항목 diff와 상태 갱신
-    let diff = if replaced.count == 0 {
-        None
-    } else {
-        let spec = DiffSpec::default();
-        let summary = if state.current.len() >= SPAN_DIFF_MIN_BYTES {
-            replaced
-                .edits
-                .as_deref()
-                .and_then(|edits| {
-                    render_unified_diff_with_edits(
-                        &state.current,
-                        &replaced.text,
-                        edits,
-                        &state.display,
-                        &state.display,
-                        &spec,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    render_unified_diff(
-                        &state.current,
-                        &replaced.text,
-                        &state.display,
-                        &state.display,
-                        &spec,
-                    )
-                })
-        } else {
-            render_unified_diff(
-                &state.current,
-                &replaced.text,
-                &state.display,
-                &state.display,
-                &spec,
-            )
-        };
-        Some(summary)
-    };
+    let diff = (replaced.count > 0).then(|| {
+        let edits = replaced
+            .edits
+            .as_deref()
+            .filter(|_| state.current.len() >= SPAN_DIFF_MIN_BYTES);
+        edits
+            .and_then(|edits| {
+                render_window_diff(&state.current, &replaced.text, edits, &state.display)
+            })
+            .unwrap_or_else(|| {
+                render_unified_diff(
+                    &state.current,
+                    &replaced.text,
+                    &state.display,
+                    &state.display,
+                    &DiffSpec::default(),
+                )
+            })
+    });
     if replaced.count > 0 && replaced.text != state.current {
         state.current = replaced.text;
         state.changed = true;
@@ -453,59 +469,69 @@ fn plan_item(
         lines: replaced.lines,
         diff,
         isolated: replaced.isolated,
+        hint,
     })
 }
-fn load_file_state(path: PathBuf) -> Result<FileState, String> {
-    let (mut file, metadata) = match open_regular_file(&path) {
-        Ok(opened) => opened,
-        Err(OpenFailure::Missing) => {
-            return Err(format!("Path does not exist: {}", path.display()));
-        }
-        Err(OpenFailure::Directory) => {
-            return Err(format!("Path is a directory: {}", path.display()));
-        }
-        Err(OpenFailure::Unreadable(error)) => {
-            return Err(format!("Failed to read {}: {error}", path.display()));
-        }
-    };
-    if metadata.len() > MAX_FILE_BYTES {
-        return Err(format!(
-            "{} is {} bytes; file-replace edits files up to 64 MiB",
-            path.display(),
-            metadata.len()
-        ));
-    }
-    // 열린 핸들 판독 (기록 전 해제)
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    let read = file.read_to_end(&mut bytes);
-    drop(file);
-    read.map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+// 바뀐 줄 둘레만 잘라 diff 를 만들고 hunk 줄 번호를 옮긴다 (큰 파일의 전체 줄 분할 제거)
+fn render_window_diff(
+    old: &str,
+    new: &str,
+    edits: &[DiffEditSpan],
+    label: &str,
+) -> Option<DiffSummary> {
+    let spec = DiffSpec::default();
+    let (first, last) = (edits.first()?, edits.last()?);
 
-    // 레거시 인코딩 보존 디코드
-    let decoded = decode_bytes(bytes);
-    if decoded.lossy {
-        return Err(format!(
-            "{} is not valid UTF-8, UTF-16, or EUC-KR text; refusing to edit",
-            path.display()
-        ));
+    // 1. 앞뒤 문맥을 포함한 줄 경계 (경계 줄 하나 여유)
+    let bytes = old.as_bytes();
+    let start = memchr::memrchr_iter(b'\n', &bytes[..first.old_start])
+        .nth(spec.context + 1)
+        .map_or(0, |found| found + 1);
+    let end = memchr::memchr_iter(b'\n', &bytes[last.old_end..])
+        .nth(spec.context + 1)
+        .map_or(old.len(), |found| last.old_end + found + 1);
+    let new_end = new.len() - (old.len() - end);
+    let shifted: Vec<DiffEditSpan> = edits
+        .iter()
+        .map(|edit| DiffEditSpan {
+            old_start: edit.old_start - start,
+            old_end: edit.old_end - start,
+            new_start: edit.new_start - start,
+            new_end: edit.new_end - start,
+        })
+        .collect();
+    let (old_window, new_window) = (&old[start..end], &new[start..new_end]);
+    let whole = || render_unified_diff_with_edits(old, new, edits, label, label, &spec);
+    // 창 안에서 줄 끝 종류가 달라지면 파일 전체로 판정
+    if line_ending_style(old_window) != line_ending_style(new_window) {
+        return whole();
     }
-    // UTF-8 BOM 문자 분리 (첫 줄 ^ 매치)
-    let mut text = decoded.text;
-    let bom_char = text.starts_with(UTF8_BOM);
-    if bom_char {
-        text.drain(..UTF8_BOM.len_utf8());
+    let mut summary =
+        render_unified_diff_with_edits(old_window, new_window, &shifted, label, label, &spec)?;
+
+    // 2. hunk 머리글 줄 번호 보정
+    let skipped = memchr::memchr_iter(b'\n', &bytes[..start]).count();
+    if skipped == 0 || summary.unified.is_empty() {
+        return Some(summary);
     }
-    Ok(FileState {
-        display: path.display().to_string(),
-        path,
-        encoding: decoded.encoding,
-        bom: decoded.bom,
-        bom_char,
-        current: text,
-        changed: false,
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
-    })
+    let mut unified = String::with_capacity(summary.unified.len() + 64);
+    for line in summary.unified.split_inclusive('\n') {
+        let Some(header) = line.strip_prefix("@@ -") else {
+            unified.push_str(line);
+            continue;
+        };
+        let (old_range, rest) = header.split_once(" +")?;
+        let (new_range, rest) = rest.split_once(' ')?;
+        let mut shifted = Vec::with_capacity(2);
+        for range in [old_range, new_range] {
+            let digits = range.find(',').unwrap_or(range.len());
+            let line = range[..digits].parse::<usize>().ok()? + skipped;
+            shifted.push(format!("{line}{}", &range[digits..]));
+        }
+        unified.push_str(&format!("@@ -{} +{} {rest}", shifted[0], shifted[1]));
+    }
+    summary.unified = unified;
+    Some(summary)
 }
 
 // 4. Pattern compilation ------------------------------------------------------
@@ -514,7 +540,10 @@ fn compile_matcher(
     flags: &MatchFlags,
     crlf: bool,
 ) -> Result<(Matcher, &'static str), String> {
-    let body = if flags.literal {
+    let body = if flags.literal && crlf && !pattern.contains('\r') {
+        // LF 로 쓴 여러 줄 리터럴은 CRLF 줄 끝도 통째로 매치
+        regex::escape(pattern).replace('\n', r"\r?\n")
+    } else if flags.literal {
         regex::escape(pattern)
     } else {
         pattern.to_string()
@@ -526,9 +555,13 @@ fn compile_matcher(
         return Ok(compiled);
     }
 
-    // 2. wordMatch 래핑 ((?x) 주석 종료 개행)
-    match compile_source(&format!(r"\b(?:{body})\b"), flags, crlf) {
-        Err(_) if body.contains('#') => compile_source(&format!("\\b(?:{body}\n)\\b"), flags, crlf),
+    // 2. fs-search 와 같은 rg -w 래핑 ((?x) 주석 종료 개행)
+    let wrapped = format!(r"\b{{start-half}}(?:{body})\b{{end-half}}");
+    match compile_source(&wrapped, flags, crlf) {
+        Err(_) if body.contains('#') => {
+            let closed = format!("\\b{{start-half}}(?:{body}\n)\\b{{end-half}}");
+            compile_source(&closed, flags, crlf)
+        }
         wrapped => wrapped,
     }
 }
@@ -695,6 +728,8 @@ struct Splice<'t> {
     line_pos: usize,
     max_out: usize,
     edits: Option<Vec<DiffEditSpan>>,
+    // 줄 밖의 빈 매치 제외 (fs-search 는 싣지 않음)
+    word_match: bool,
 }
 impl<'t> Splice<'t> {
     fn new(text: &'t str, limit: usize) -> Self {
@@ -709,6 +744,7 @@ impl<'t> Splice<'t> {
             line_pos: 0,
             max_out: MAX_RESULT_BYTES,
             edits: Some(Vec::new()),
+            word_match: false,
         }
     }
     // 한도 도달 시 Ok(false), 겹침·역행 스팬 거부
@@ -725,6 +761,15 @@ impl<'t> Splice<'t> {
                 self.last
             ));
         };
+        // CR 과 LF 사이, 마지막 줄 끝 뒤
+        if self.word_match && start == end {
+            let (before, after) = text.split_at(start);
+            let splits_eol = before.ends_with('\r') && after.starts_with('\n');
+            let ends_file = after.is_empty() && (before.is_empty() || before.ends_with('\n'));
+            if splits_eol || ends_file {
+                return Ok(true);
+            }
+        }
         if self.lines.len() < MAX_LISTED_LINES {
             let counted = text
                 .as_bytes()
@@ -736,9 +781,21 @@ impl<'t> Splice<'t> {
                 self.lines.push(self.line);
             }
         }
+        // CRLF 의 LF 에서 시작한 매치는 CR 앞으로 옮겨 줄 끝을 가르지 않는다
+        let splits_crlf = gap.ends_with('\r') && text[start..].starts_with('\n');
+        let (gap, start, end) = if splits_crlf {
+            let end = if end == start { start - 1 } else { end };
+            (&gap[..gap.len() - 1], start - 1, end)
+        } else {
+            (gap, start, end)
+        };
         self.out.push_str(gap);
         let new_start = self.out.len();
         insert(&mut self.out);
+        if splits_crlf {
+            let paired = lf_to_crlf(&self.out[new_start..]);
+            self.out.replace_range(new_start.., &paired);
+        }
         if self.out.len() > self.max_out {
             return Err(format!(
                 "the replaced text would pass the {}-byte file-replace limit; nothing was written",
@@ -780,13 +837,12 @@ impl<'t> Splice<'t> {
     }
 }
 fn replace_with_matcher(
-    text: &str,
+    mut splice: Splice<'_>,
     matcher: &Matcher,
     template: &[Piece],
-    limit: usize,
     budget: &ItemBudget,
 ) -> Result<Replaced, String> {
-    let mut splice = Splice::new(text, limit);
+    let text = splice.text;
     let needs_groups = template
         .iter()
         .any(|piece| matches!(piece, Piece::Group(_)));
@@ -885,20 +941,25 @@ fn replace_in_worker(
     } else {
         0
     };
+    // 워커가 세는 매치에 CR 과 LF 사이 빈 매치가 섞이면 한도는 여기서만 적용
+    let counts_here = run.flags.word_match && run.crlf;
     let job = json!({
         "op": "fancy-spans",
         "pattern": run.regex.as_str(),
         "ignoreCase": run.flags.ignore_case,
         "dotAll": run.flags.dot_all,
         "crlf": run.crlf,
-        "limit": run.limit,
+        "limit": if counts_here { 0 } else { run.limit },
         "groups": needs_groups,
         "text": text
     });
     let remaining = budget.deadline.saturating_duration_since(Instant::now());
     let mut splice = Splice::new(text, run.limit);
+    splice.word_match = run.flags.word_match;
+    let mut full = false;
     let streamed = stream_fancy_spans(&job, groups, remaining, |found| {
-        splice_span(&mut splice, found, run.template)
+        full = full || !splice_span(&mut splice, found, run.template)?;
+        Ok(counts_here || !full)
     });
     match streamed {
         Ok(_) => {
@@ -978,36 +1039,18 @@ fn encode_files(files: &[FileState]) -> Result<Encoded<'_>, (usize, String)> {
             encoded.push(None);
             continue;
         }
-        let bytes = if state.bom_char {
-            let mut body = String::with_capacity(state.current.len() + UTF8_BOM.len_utf8());
-            body.push(UTF8_BOM);
-            body.push_str(&state.current);
-            encode_text(&body, state.encoding, state.bom)
-                .map(|bytes| Cow::Owned(bytes.into_owned()))
-        } else {
-            encode_text(&state.current, state.encoding, state.bom)
-        };
-        match bytes {
-            Ok(bytes) => encoded.push(Some(bytes)),
-            Err(error) => {
-                return Err((
-                    index,
-                    format!(
-                        "Failed to encode {}: {error}; nothing was written",
-                        state.display
-                    ),
-                ));
-            }
-        }
+        let bytes = state
+            .encode()
+            .map_err(|error| (index, format!("{error}; nothing was written")))?;
+        encoded.push(Some(bytes));
     }
     Ok(encoded)
 }
 fn commit_files(files: &[FileState], encoded: &[Option<Cow<'_, [u8]>>]) -> CommitOutcome {
     // 1. 판독 후 디스크 변경 감지
     for (index, state) in files.iter().enumerate().filter(|(_, state)| state.changed) {
-        let unchanged = fs::metadata(&state.path).is_ok_and(|metadata| {
-            metadata.len() == state.len && metadata.modified().ok() == state.modified
-        });
+        let unchanged =
+            fs::metadata(&state.real).is_ok_and(|metadata| FileStamp::of(&metadata) == state.stamp);
         if !unchanged {
             return CommitOutcome::Aborted {
                 file: index,
@@ -1023,6 +1066,7 @@ fn commit_files(files: &[FileState], encoded: &[Option<Cow<'_, [u8]>>]) -> Commi
     let mut outcomes: Vec<Result<Option<usize>, String>> = vec![Ok(None); files.len()];
     let mut written: Vec<&str> = Vec::new();
     let mut failure: Option<&str> = None;
+    let mut stamps: Vec<FileStamp> = files.iter().map(|state| state.stamp.clone()).collect();
     for (index, bytes) in encoded.iter().enumerate() {
         let Some(bytes) = bytes else {
             continue;
@@ -1034,10 +1078,19 @@ fn commit_files(files: &[FileState], encoded: &[Option<Cow<'_, [u8]>>]) -> Commi
             ));
             continue;
         }
-        match write_atomic(&state.path, bytes) {
+        match commit_file(&state.real, bytes, Some(&stamps[index])) {
             Ok(()) => {
                 outcomes[index] = Ok(Some(bytes.len()));
                 written.push(&state.display);
+                // 같은 파일의 남은 스트림은 방금 쓴 시각을 기준으로 비교
+                for (later, stamp) in stamps.iter_mut().enumerate().skip(index + 1) {
+                    let sibling = &files[later];
+                    if sibling.key == state.key
+                        && let Ok(metadata) = fs::metadata(&sibling.real)
+                    {
+                        stamp.follow_sibling(&metadata);
+                    }
+                }
             }
             Err(error) => {
                 let pending: Vec<&str> = encoded
@@ -1081,7 +1134,8 @@ fn render_item(
 
     // 1. 요약 줄과 항목 diff
     let mut text = if plan.replacements == 0 {
-        format!("No matches in {}", state.display)
+        let dry = if dry_run { " (dry run)" } else { "" };
+        format!("No matches in {}{dry}{}", state.display, plan.hint)
     } else {
         let verb = if dry_run { "Would replace" } else { "Replaced" };
         format!(
@@ -1139,8 +1193,11 @@ fn render_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::plant_missing_paths;
+    use crate::core::external::ast_grep_version;
     use crate::core::isolate::{PROTOCOL_VERSION, SpanStream, write_fancy_spans};
     use crate::tools::fs::make_temp_dir;
+    use crate::tools::search::handle_fs_search;
 
     fn run_items(items: Value) -> Vec<RawResult> {
         replace_items(items.as_array().unwrap())
@@ -1606,11 +1663,17 @@ mod tests {
         let (matcher, engine) = compile_matcher("a(?=b)", &plain_flags(), false).unwrap();
         assert_eq!(engine, "fancy-regex");
         let template = vec![Piece::Text("X".to_string())];
-        let expired = replace_with_matcher("ab ab", &matcher, &template, 0, &budget_ms(0));
+        let expired =
+            replace_with_matcher(Splice::new("ab ab", 0), &matcher, &template, &budget_ms(0));
         let message = expired.err().unwrap();
         assert!(message.contains("0 ms timeout_ms budget"), "{message}");
-        let replaced =
-            replace_with_matcher("ab ab", &matcher, &template, 0, &budget_ms(60_000)).unwrap();
+        let replaced = replace_with_matcher(
+            Splice::new("ab ab", 0),
+            &matcher,
+            &template,
+            &budget_ms(60_000),
+        )
+        .unwrap();
         assert_eq!(replaced.text, "Xb Xb");
         let dir = make_temp_dir("rust-fs-mcp-replace-deadline");
         let file = write_fixture(&dir, "a.txt", b"ab\n");
@@ -1664,8 +1727,13 @@ mod tests {
             };
             let names: Vec<Option<&str>> = regex.capture_names().collect();
             let template = parse_replacement(replacement, &names).unwrap();
-            let local =
-                replace_with_matcher(text, &matcher, &template, limit, &budget_ms(60_000)).unwrap();
+            let local = replace_with_matcher(
+                Splice::new(text, limit),
+                &matcher,
+                &template,
+                &budget_ms(60_000),
+            )
+            .unwrap();
             let output = worker_output(&json!({
                 "pattern": regex.as_str(),
                 "text": text,
@@ -1744,6 +1812,53 @@ mod tests {
         assert_eq!((unchanged.text.as_str(), unchanged.count), ("abc", 0));
     }
     #[test]
+    fn newline_that_misses_crlf_names_the_fix() {
+        let dir = make_temp_dir("rust-fs-mcp-replace-crlf-hint");
+        let crlf = write_fixture(&dir, "crlf.txt", b"a\r\nb\r\n");
+        let lf = write_fixture(&dir, "lf.txt", b"a\nc\n");
+        let hint = r"(the file ends lines with CRLF: write \r?\n for \n)";
+        let text_of = |item: Value| {
+            let answer = run_items(json!([item])).pop().unwrap();
+            answer.content[0]["text"].as_str().unwrap().to_string()
+        };
+        for pattern in [r"a\nb", "a\nb"] {
+            let text =
+                text_of(json!({ "file_path": crlf, "pattern": pattern, "replacement": "x" }));
+            assert_eq!(text, format!("No matches in {crlf} {hint}"));
+        }
+        let expected = text_of(
+            json!({ "file_path": crlf, "pattern": r"a\nb", "replacement": "x", "expectedReplacements": 1 }),
+        );
+        assert!(expected.contains(hint), "{expected}");
+        let dry = text_of(
+            json!({ "file_path": crlf, "pattern": "zzz", "replacement": "x", "dryRun": true }),
+        );
+        assert_eq!(dry, format!("No matches in {crlf} (dry run)"));
+        for (file, pattern) in [(&crlf, r"a\r?\nc"), (&crlf, r"a\\nb"), (&lf, r"a\nb")] {
+            let text =
+                text_of(json!({ "file_path": file, "pattern": pattern, "replacement": "x" }));
+            assert_eq!(text, format!("No matches in {file}"), "{pattern}");
+        }
+        assert_eq!(std::fs::read(&crlf).unwrap(), b"a\r\nb\r\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn ast_mode_refuses_a_variable_the_pattern_lacks() {
+        let dir = make_temp_dir("rust-fs-mcp-replace-ast-name");
+        let file = write_fixture(&dir, "a.js", b"foo(1);\n");
+        let answer = run_items(json!([
+            { "file_path": file, "mode": "ast", "pattern": "foo($A)", "replacement": "bar($ARG)" }
+        ]));
+        assert!(answer[0].is_error, "{answer:?}");
+        let text = answer[0].content[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("$ARG, but the pattern captures $A "),
+            "{text}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"foo(1);\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
     fn ast_mode_errors_propagate_without_writing() {
         let dir = make_temp_dir("rust-fs-mcp-replace-ast");
         let source = write_fixture(&dir, "a.rs", b"fn main() { foo(1); }\n");
@@ -1769,6 +1884,44 @@ mod tests {
         let text = chained[1].content[0]["text"].as_str().unwrap();
         assert!(text.contains("separate call"), "{text}");
         assert_eq!(std::fs::read(&source).unwrap(), b"fn main() { foo(1); }\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn ast_mode_applies_lang_to_an_unmapped_extension() {
+        if ast_grep_version().is_err() {
+            return;
+        }
+        let dir = make_temp_dir("rust-fs-mcp-replace-ast-lang");
+        let source = "fn 한글() {\r\n    // foo(1)\r\n    foo(값);\r\n}\r\n";
+        let item = |path: &str, lang: &str| json!([{ "file_path": path, "mode": "ast", "pattern": "foo($A)", "replacement": "bar($A)", "lang": lang }]);
+        let snippet = write_fixture(&dir, "snippet.txt", source.as_bytes());
+        let results = run_items(item(&snippet, "rust"));
+        assert!(!results[0].is_error, "{results:?}");
+        let expected = source.replace("foo(값)", "bar(값)");
+        assert_eq!(std::fs::read(&snippet).unwrap(), expected.as_bytes());
+
+        // 거절 시 원본 바이트 유지
+        let (euc, _, _) = encoding_rs::EUC_KR.encode(source);
+        let with_bom = format!("\u{feff}{source}");
+        for (name, bytes, lang, reason) in [
+            (
+                "misfit.txt",
+                source.as_bytes(),
+                "python",
+                "does not parse as python",
+            ),
+            ("bom.txt", with_bom.as_bytes(), "rust", "UTF-8 with BOM"),
+            ("euc.txt", &*euc, "rust", "UTF-8 file without BOM"),
+        ] {
+            let file = write_fixture(&dir, name, bytes);
+            let refused = run_items(item(&file, lang));
+            let text = refused[0].content[0]["text"].as_str().unwrap();
+            assert!(
+                refused[0].is_error && text.contains(reason),
+                "{name}: {text}"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), bytes, "{name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
@@ -1896,22 +2049,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
-    fn missing_and_directory_paths_keep_messages() {
+    fn missing_path_names_the_likely_place_and_directory_keeps_its_message() {
         let dir = make_temp_dir("rust-fs-mcp-replace-open");
-        let missing = dir.join("absent.txt").display().to_string();
         let folder = dir.display().to_string();
-        let results = run_items(json!([
-            { "file_path": missing, "pattern": "x", "replacement": "y" },
-            { "file_path": folder, "pattern": "x", "replacement": "y" }
-        ]));
-        assert_eq!(
-            results[0].content[0]["text"],
-            format!("Error: Path does not exist: {missing}")
-        );
-        assert_eq!(
-            results[1].content[0]["text"],
-            format!("Error: Path is a directory: {folder}")
-        );
+        for (missing, hint) in plant_missing_paths(&dir) {
+            let missing = missing.display().to_string();
+            let results = run_items(json!([
+                { "file_path": missing, "pattern": "x", "replacement": "y" },
+                { "file_path": folder, "pattern": "x", "replacement": "y" }
+            ]));
+            let text = results[0].content[0]["text"].as_str().unwrap();
+            let start =
+                format!("Error: Path does not exist: {missing}; nearest existing folder: {folder}");
+            assert!(text.starts_with(&start) && text.contains(&hint), "{text}");
+            assert_eq!(
+                results[1].content[0]["text"],
+                format!("Error: Path is a directory: {folder}")
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[cfg(windows)]
@@ -1939,6 +2094,294 @@ mod tests {
         );
         assert_eq!(std::fs::read(&first).unwrap(), b"two\n");
         assert_eq!(std::fs::read(&locked).unwrap(), b"one\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_stream_and_its_file_are_edited_apart_in_one_call() {
+        let dir = make_temp_dir("rust-fs-mcp-replace-stream");
+        let main = dir.join("a.txt").display().to_string();
+        let side = format!("{main}:st");
+        let edit = |file: &str, pattern: &str, replacement: &str| json!({ "file_path": file, "pattern": pattern, "replacement": replacement });
+        let to_side = edit(&side, "n=1", "n=2");
+        let to_main = edit(&main, r"n=\d", "n=9");
+        let to_side_again = edit(&format!("{side}:$DATA"), "n=2", "n=3");
+        let to_main_again = edit(&format!("{main}::$data"), "n=9", "n=10");
+        for (items, main_after, side_after) in [
+            (json!([to_side, to_main]), "main n=9", "side n=2"),
+            (json!([to_main, to_side]), "main n=9", "side n=2"),
+            // 같은 내용을 가리키는 다른 표기는 이어서 편집
+            (
+                json!([to_main, to_side, to_main_again, to_side_again]),
+                "main n=10",
+                "side n=3",
+            ),
+        ] {
+            std::fs::write(&main, "main n=1").unwrap();
+            std::fs::write(&side, "side n=1").unwrap();
+            for result in run_items(items.clone()) {
+                assert!(!result.is_error, "{items}: {result:?}");
+            }
+            let texts = [&main, &side].map(|file| std::fs::read_to_string(file).unwrap());
+            assert_eq!(texts, [main_after, side_after], "{items}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn crlf_files_take_lf_patterns_and_replacements() {
+        let dir = make_temp_dir("rust-fs-mcp-replace-crlf-lf");
+        let file = write_fixture(&dir, "a.txt", b"");
+        for (mode, pattern, replacement, after) in [
+            ("regex", "foo", "x\ny", "a\r\nx\r\ny\r\nb\r\n"),
+            ("regex", "(fo)o", "$1\n$1", "a\r\nfo\r\nfo\r\nb\r\n"),
+            ("literal", "foo\nb", "x\ny", "a\r\nx\r\ny\r\n"),
+            ("literal", "\nfoo", "", "a\r\nb\r\n"),
+            // LF 에서 시작하는 정규식 매치
+            ("regex", r"\nfoo", "", "a\r\nb\r\n"),
+            ("regex", r"\n(foo)", "\n$1\n$1", "a\r\nfoo\r\nfoo\r\nb\r\n"),
+            ("regex", r"\n", " ", "a foo b "),
+            ("regex", r"(?=\nfoo)", "!", "a!\r\nfoo\r\nb\r\n"),
+            // 줄 끝을 직접 가리키는 패턴은 교체문 그대로
+            ("literal", "\r\n", "\n", "a\nfoo\nb\n"),
+            ("regex", r"\r\n", "\n", "a\nfoo\nb\n"),
+        ] {
+            std::fs::write(&file, "a\r\nfoo\r\nb\r\n").unwrap();
+            let results = run_items(json!([
+                { "file_path": file, "mode": mode, "pattern": pattern, "replacement": replacement }
+            ]));
+            assert!(!results[0].is_error, "{:?}", results[0]);
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                after,
+                "{mode} {pattern:?}"
+            );
+        }
+        // LF 파일의 줄 끝 변환 요청
+        std::fs::write(&file, "a\nb\n").unwrap();
+        run_items(json!([
+            { "file_path": file, "mode": "literal", "pattern": "\n", "replacement": "\r\n" }
+        ]));
+        assert_eq!(std::fs::read(&file).unwrap(), b"a\r\nb\r\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn window_diff_matches_the_whole_file_diff() {
+        let spec = DiffSpec::default();
+        for eol in ["\n", "\r\n"] {
+            let old: String = (0..60).map(|line| format!("line {line:02}{eol}")).collect();
+            let old = old.trim_end().to_string();
+            for (pattern, replacement) in [
+                ("line 00", "first"),
+                ("line 30", "a\nb"),
+                ("line 3[05]", ""),
+                ("(?s)\r?\nline 29.*line 31", ""),
+                ("(?m)^line (0|59)", "X"),
+                ("(?s).+", "whole"),
+                (r"\z", "tail"),
+                (r"\A", "head\n"),
+            ] {
+                let regex = regex::Regex::new(pattern).unwrap();
+                let mut splice = Splice::new(&old, 0);
+                for found in regex.find_iter(&old) {
+                    let (start, end) = (found.start(), found.end());
+                    splice
+                        .push_match(start, end, |out| {
+                            out.push_str(&replacement.replace('\n', eol))
+                        })
+                        .unwrap();
+                }
+                let replaced = splice.finish().unwrap();
+                let edits = replaced.edits.unwrap();
+                let window = render_window_diff(&old, &replaced.text, &edits, "f").unwrap();
+                let whole =
+                    render_unified_diff_with_edits(&old, &replaced.text, &edits, "f", "f", &spec)
+                        .unwrap();
+                assert_eq!(window.unified, whole.unified, "{pattern:?} {eol:?}");
+                assert_eq!(
+                    (window.insertions, window.deletions, window.hunks),
+                    (whole.insertions, whole.deletions, whole.hunks)
+                );
+                assert_eq!(window.eol_changed, whole.eol_changed, "{pattern:?}");
+            }
+        }
+    }
+    // 검색이 싣는 줄과 바꾸는 자리의 일치 (flags: F=literal, i=ignoreCase, U=줄 넘김)
+    #[test]
+    fn word_match_replaces_exactly_what_the_search_lists() {
+        let dir = make_temp_dir("rust-fs-mcp-replace-word-agree");
+        let file = write_fixture(&dir, "a.txt", b"");
+        // 기대 결과의 <...> 가 바뀐 자리
+        let cases = [
+            // 1. 양 끝 기호
+            (
+                "",
+                "@Autowired",
+                "<@Autowired>\nx@Autowired @Autowiredx (<@Autowired>)\n",
+            ),
+            ("", "--flag", "<--flag> a--flag --flags\nnone\n[<--flag>]\n"),
+            ("", r"\$scope", "<$scope> = my$scope;\n$scopes\n"),
+            ("F", "$scope", "<$scope> = my$scope;\n$scopes\n"),
+            ("F", "(foo)", "<(foo)> bar(foo) (foo)bar\n(<(foo)>)\n"),
+            ("", "foo!", "<foo!> foo!bar <foo!>!\nfoo!1\n"),
+            ("", "foo|--bar", "<foo> <--bar> x--bar foobar\n--barx\n"),
+            // 2. 한글
+            ("", "가나", "<가나> 가나다 (<가나>) 한가나\n가나x\n가나_\n"),
+            ("", "@한글", "<@한글> @한글날 글@한글\n"),
+            ("F", "「가」", "<「가」> 나「가」 「가」나\n「가」1\n"),
+            // 3. 숫자와 밑줄
+            ("", "-1", "<-1> x-1 -12 3-1 _-1 (<-1>)\n-1_\n"),
+            (
+                "",
+                "foo",
+                "<foo> foo_bar foo1 <foo>-bar _foo\n1foo <foo>.\n",
+            ),
+            // 4. 빈 매치 (줄 밖 자리 제외)
+            ("", "o*", "foo\n<> <oo>\n<>\nx\n"),
+            ("", "o*", "foo\r\n<> <oo>\r\n<>\r\nx\r\n"),
+            ("", "o*", "a <>-<>"),
+            ("", "o*", ""),
+            ("", "o*(?!y)", "foo\r\n<> <oo>\r\n<>\r\ny\r\n"),
+            // 5. 대소문자 무시
+            (
+                "i",
+                "@autowired",
+                "<@AutoWired> x@AUTOWIRED\n<@AUTOWIRED>\n",
+            ),
+            ("i", "(?<=[(])@é", "(<@É>) @É x(<@é>)\n(@éa)\n"),
+            // 6. 줄 넘김
+            ("U", "@a.@b", "<@a\n@b> x@a\n@b\n@a\n@bx\n"),
+            (
+                "U",
+                r"\(foo\n--bar",
+                "<(foo\r\n--bar>\r\n(foo\r\n--barx\r\n",
+            ),
+            ("FU", "@a\n@b", "<@a\n@b> x@a\n@b\n"),
+            ("U", "o*", "foo\n<> <>-<>\nx\n"),
+            ("U", r"@a\n(?=@b)", "<@a\n>@b x@a\n@b\n"),
+            // 7. look-around, 역참조
+            ("", r"@(?=A)\w+", "<@Auto> x@Auto @auto <@A>\n"),
+            ("", r"(?<=\()--x", "(<--x>) --x (--xy\n"),
+            ("", r"--(\w)\1", "<--aa> --ab x--aa --aab\n"),
+            ("", "@가(?!나)", "<@가> @가나 @가다 x@가\n"),
+            // 8. 확장 모드 주석
+            ("", "(?x)@foo # note", "<@foo> x@foo\n@foox\n"),
+            ("", "(?x)@foo(?!-) # note", "<@foo> x@foo\n@foo-\n"),
+        ];
+        for (flags, pattern, expected) in cases {
+            let label = format!("{flags} {pattern} {expected:?}");
+            let source = expected.replace(['<', '>'], "");
+            let pattern = if source.contains("\r\n") {
+                pattern.replace(r"\n", r"\r\n")
+            } else {
+                pattern.to_string()
+            };
+            let has = |flag: char| flags.contains(flag);
+
+            // 1. 검색이 싣는 줄
+            std::fs::write(&file, &source).unwrap();
+            let found = handle_fs_search(&json!({ "items": [{
+                "path": file, "pattern": pattern, "wordMatch": true, "contextLines": 0,
+                "literal": has('F'), "ignoreCase": has('i'), "multiline": has('U')
+            }] }));
+            assert!(!found.is_error, "{label}: {found:?}");
+            let listed: Vec<usize> = found.content[0]["text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.split_once(':')?.0.parse().ok())
+                .collect();
+
+            // 2. 기대 결과가 가리키는 줄
+            let mut marked = Vec::new();
+            let mut starts = Vec::new();
+            for piece in expected.match_indices('<').map(|(at, _)| at) {
+                let length = expected[piece..].find('>').unwrap();
+                let first = expected[..piece].matches('\n').count() + 1;
+                let body = &expected[piece + 1..piece + length];
+                let inner = body.strip_suffix('\n').unwrap_or(body);
+                marked.extend(first..=first + inner.matches('\n').count());
+                starts.push(first);
+            }
+            marked.dedup();
+            starts.dedup();
+            assert_eq!(listed, marked, "search {label}");
+
+            // 3. 치환 결과
+            let replacement = if has('F') {
+                format!("<{pattern}>")
+            } else {
+                "<$0>".to_string()
+            };
+            let results = run_items(json!([{
+                "file_path": file, "pattern": pattern, "replacement": replacement, "wordMatch": true,
+                "mode": if has('F') { "literal" } else { "regex" },
+                "ignoreCase": has('i'), "dotAll": has('U')
+            }]));
+            assert!(!results[0].is_error, "{label}: {results:?}");
+            let written = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(written, expected, "replace {label}");
+            let data = results[0].structured.as_ref().unwrap();
+            assert_eq!(data["lines"], json!(starts), "{label}");
+            assert_eq!(
+                data["replacements"],
+                json!(expected.matches('<').count()),
+                "{label}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn word_match_keeps_group_numbers_and_limits() {
+        let dir = make_temp_dir("rust-fs-mcp-replace-word-groups");
+        let file = write_fixture(&dir, "a.txt", b"");
+        let cases = [
+            (r"(@)(\w+)", "$2$1", 0, "@ab x@ab @cd\n", "ab@ x@ab cd@\n"),
+            (
+                r"(-)(?P<tail>\w)\2(?!c)",
+                "${tail}$1",
+                0,
+                "-aa x-aa\n",
+                "a- x-aa\n",
+            ),
+            ("@a", "X", 1, "x@a @a @a\n", "x@a X @a\n"),
+            // 줄 밖의 빈 매치는 한도에 들지 않음
+            ("o*", "X", 1, "foo\r\n -\r\n", "foo\r\nX -\r\n"),
+            ("o*(?!y)", "X", 1, "foo\r\n -\r\n", "foo\r\nX -\r\n"),
+        ];
+        for (pattern, replacement, limit, source, expected) in cases {
+            std::fs::write(&file, source).unwrap();
+            let results = run_items(json!([{
+                "file_path": file, "pattern": pattern, "replacement": replacement,
+                "wordMatch": true, "maxReplacements": limit
+            }]));
+            assert!(!results[0].is_error, "{pattern}: {results:?}");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                expected,
+                "{pattern}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn text_outside_the_matches_stays() {
+        let dir = make_temp_dir("rust-fs-mcp-replace-neighbors");
+        let file = write_fixture(&dir, "a.txt", b"");
+        for (before, pattern, replacement, after) in [
+            // 줄 끝이 아닌 CR
+            ("a\rb\n", "b", "X", "a\rX\n"),
+            ("a\rb\r\nc\r\n", "b", "X", "a\rX\r\nc\r\n"),
+            // 빈 매치가 CR 과 LF 사이에도 놓인다
+            ("a\r\nb\r\n", "x*", "-", "-a--\r\n-b--\r\n-"),
+        ] {
+            std::fs::write(&file, before).unwrap();
+            let results = run_items(json!([
+                { "file_path": file, "pattern": pattern, "replacement": replacement }
+            ]));
+            assert!(!results[0].is_error, "{:?}", results[0]);
+            let written = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(written, after, "{before:?} {pattern:?}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

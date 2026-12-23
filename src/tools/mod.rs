@@ -47,11 +47,8 @@ use std::time::Instant;
 // 1. Tool dispatch ------------------------------------------------------------
 pub fn dispatch_tool_call(tool_name: &str, args: Option<Value>) -> Value {
     let started = Instant::now();
-    let result = match resolve_tool_args(args) {
-        Ok(args) => {
-            let args = absorb_arg_shape(tool_name, args);
-            dispatch_resolved(tool_name, &args)
-        }
+    let result = match resolve_tool_args(args).and_then(|args| absorb_arg_shape(tool_name, args)) {
+        Ok(args) => dispatch_resolved(tool_name, &args),
         Err(error) => RawResult::error(error),
     };
 

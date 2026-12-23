@@ -2,15 +2,16 @@
 //! tools::redis::gate
 //!
 //! redis-command gate: every command of a call is checked before anything is sent.
-//! Rejects server escape and admin changes (R1), streaming (R2), connection state changes (R3),
-//! Lua scripting (R4), blocking waits outside 1 ms to timeout_ms minus 500 ms (R5), and unpaired MULTI.
+//! Rejects server escape, admin changes, and commands that stall or swap data for every client (R1),
+//! streaming (R2), connection state changes (R3), Lua scripting (R4),
+//! blocking waits outside 1 ms to timeout_ms minus 500 ms (R5), and unpaired MULTI.
 //! Names compare case-insensitively; the subcommand is argv[1].
 //!
 
 use regex::Regex;
 use std::sync::LazyLock;
 
-const ESCAPE_COMMANDS: [&str; 9] = [
+const ESCAPE_COMMANDS: [&str; 11] = [
     "MIGRATE",
     "REPLICAOF",
     "SLAVEOF",
@@ -20,7 +21,13 @@ const ESCAPE_COMMANDS: [&str; 9] = [
     "REPLCONF",
     "SHUTDOWN",
     "DEBUG",
+    "SAVE",
+    "SWAPDB",
 ];
+const ACL_SUBS: [&str; 9] = [
+    "CAT", "DRYRUN", "GENPASS", "GETUSER", "HELP", "LIST", "LOG", "USERS", "WHOAMI",
+];
+const PAUSE_CLIENT_SUBS: [&str; 2] = ["PAUSE", "UNPAUSE"];
 const CONFIG_SUBS: [&str; 3] = ["GET", "HELP", "RESETSTAT"];
 const MODULE_SUBS: [&str; 2] = ["LIST", "HELP"];
 const CLUSTER_SUBS: [&str; 11] = [
@@ -68,8 +75,8 @@ const SCRIPT_COMMANDS: [&str; 6] = [
     "FCALL_RO",
 ];
 const SCRIPT_FUNCTION_SUBS: [&str; 2] = ["LOAD", "RESTORE"];
-const SUB_COMMANDS: [&str; 6] = [
-    "CONFIG", "MODULE", "CLUSTER", "CLIENT", "FUNCTION", "SENTINEL",
+const SUB_COMMANDS: [&str; 7] = [
+    "ACL", "CONFIG", "MODULE", "CLUSTER", "CLIENT", "FUNCTION", "SENTINEL",
 ];
 static BLOCK_TIME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]+(\.[0-9]+)?$").expect("valid block time pattern"));
@@ -132,13 +139,23 @@ pub(super) fn check_command_batch(commands: &[Vec<String>], timeout_ms: u64) -> 
             .get(1)
             .map(|word| word.to_ascii_uppercase())
             .unwrap_or_default();
-        let label = if SUB_COMMANDS.contains(&name.as_str()) && !sub.is_empty() {
+        let resets_acl_log = name == "ACL"
+            && sub == "LOG"
+            && argv
+                .get(2)
+                .is_some_and(|word| word.eq_ignore_ascii_case("RESET"));
+        let label = if resets_acl_log {
+            "ACL LOG RESET".to_string()
+        } else if SUB_COMMANDS.contains(&name.as_str()) && !sub.is_empty() {
             format!("{name} {sub}")
         } else {
             name.clone()
         };
         let sub = sub.as_str();
         let escapes = ESCAPE_COMMANDS.contains(&name.as_str())
+            || resets_acl_log
+            || (name == "ACL" && !ACL_SUBS.contains(&sub))
+            || (name == "CLIENT" && PAUSE_CLIENT_SUBS.contains(&sub))
             || (name == "CONFIG" && !CONFIG_SUBS.contains(&sub))
             || (name == "MODULE" && !MODULE_SUBS.contains(&sub))
             || (name == "CLUSTER" && !CLUSTER_SUBS.contains(&sub))
@@ -242,8 +259,43 @@ mod tests {
         );
     }
     #[test]
+    fn rejects_acl_changes_and_server_wide_stops() {
+        let rejected: &[(&[&str], &str)] = &[
+            (&["acl", "setuser", "u", "on"], "`ACL SETUSER` can make"),
+            (&["ACL", "DELUSER", "u"], "`ACL DELUSER` can make"),
+            (&["ACL", "SAVE"], "`ACL SAVE` can make"),
+            (&["ACL", "LOAD"], "`ACL LOAD` can make"),
+            (&["ACL"], "`ACL` can make"),
+            (&["ACL", "LOG", "reset"], "`ACL LOG RESET` can make"),
+            (&["client", "pause", "60000"], "`CLIENT PAUSE` can make"),
+            (&["CLIENT", "UNPAUSE"], "`CLIENT UNPAUSE` can make"),
+            (&["save"], "`SAVE` can make"),
+            (&["SWAPDB", "0", "1"], "`SWAPDB` can make"),
+        ];
+        for (argv, reason) in rejected {
+            let error = check_rows(&[argv], 3_000).expect_err(reason);
+            assert!(error.contains(reason), "{argv:?}: {error}");
+        }
+    }
+    #[test]
     fn allows_admin_reads_and_destructive_data_commands() {
         let allowed: &[&[&str]] = &[
+            &["GET", "한글:키"],
+            &["HGETALL", "user:1"],
+            &["SCAN", "0", "MATCH", "사용자:*"],
+            &["ZRANGE", "z", "0", "-1", "WITHSCORES"],
+            &["INFO"],
+            &["SLOWLOG", "GET", "5"],
+            &["CONFIG", "GET", "requirepass"],
+            &["ACL", "WHOAMI"],
+            &["acl", "list"],
+            &["ACL", "GETUSER", "default"],
+            &["ACL", "LOG", "10"],
+            &["ACL", "DRYRUN", "default", "GET", "k"],
+            &["CLIENT", "LIST"],
+            &["CLIENT", "INFO"],
+            &["BGSAVE"],
+            &["LASTSAVE"],
             &["config", "get", "maxmemory"],
             &["CLUSTER", "INFO"],
             &["MODULE", "LIST"],

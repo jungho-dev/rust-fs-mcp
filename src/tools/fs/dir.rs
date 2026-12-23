@@ -8,9 +8,9 @@ use super::shared::{path_touched, usize_field};
 use crate::core::batch::{
     create_batch_response, parallel_plan, run_batch_mutation, run_batch_parallel,
 };
-use crate::core::config::{ensure_path_allowed, target_path};
+use crate::core::config::{describe_nearby, target_path};
 use crate::core::response::RawResult;
-use crate::tools::args::common::{bool_field, path_in_heavy_dir};
+use crate::tools::args::common::{bool_field, path_in_heavy_dir, readable_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -64,7 +64,7 @@ fn list_dir_item(item: &Value, allow_missing: bool) -> RawResult {
         return RawResult::error("path must be a string");
     };
 
-    let path = match ensure_path_allowed(path) {
+    let path = match readable_path(path) {
         Ok(path) => path,
         Err(error) => return RawResult::error(error),
     };
@@ -75,7 +75,11 @@ fn list_dir_item(item: &Value, allow_missing: bool) -> RawResult {
                 json!({ "path": path.display().to_string(), "missing": true }),
             );
         }
-        return RawResult::error(format!("Directory does not exist: {}", path.display()));
+        return RawResult::error(format!(
+            "Directory does not exist: {}{}",
+            path.display(),
+            describe_nearby(&path)
+        ));
     };
     if !metadata.is_dir() {
         return RawResult::error(format!("Path is not a directory: {}", path.display()));
@@ -97,6 +101,7 @@ fn list_dir_item(item: &Value, allow_missing: bool) -> RawResult {
         .unwrap_or_default();
     // fs-search와 동일한 기본 제외: 대형 산출물 디렉터리는 리스팅 노이즈와
     // maxEntries 소진의 주범. 대상 경로가 그 내부이거나 noDefaultExcludes:true면 끈다.
+    let own_excludes = excludes.len();
     if !bool_field(item, "noDefaultExcludes", false) && !path_in_heavy_dir(&path) {
         excludes.extend(["node_modules/", "target/", ".git/"].map(str::to_string));
     }
@@ -118,7 +123,38 @@ fn list_dir_item(item: &Value, allow_missing: bool) -> RawResult {
     let truncated = entries.len() > max_entries;
     entries.truncate(max_entries);
 
-    dir_list_result(&path, entries, truncated, backend)
+    let note = if entries.is_empty() && depth > 0 {
+        let (asked, defaults) = excludes.split_at(own_excludes);
+        describe_unlisted(&path, &ExcludeSet::new(asked), &ExcludeSet::new(defaults))
+    } else {
+        None
+    };
+    let mut result = dir_list_result(&path, entries, truncated, backend);
+    if let Some(note) = note
+        && let Some(Value::String(text)) = result.content[0].get_mut("text")
+    {
+        text.push_str(&note);
+    }
+    result
+}
+// 빈 목록이 말하지 않은 기본 제외 폴더
+fn describe_unlisted(path: &Path, asked: &ExcludeSet, defaults: &ExcludeSet) -> Option<String> {
+    let mut names: Vec<String> = fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| defaults.matches(name, name, true) && !asked.matches(name, name, true))
+        .map(|name| format!("{name}/"))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort();
+    Some(format!(
+        "[0 entries, but {} hidden by default (noDefaultExcludes: true)]",
+        names.join(", ")
+    ))
 }
 fn dir_list_result(
     path: &Path,
@@ -206,8 +242,7 @@ fn collect_dir_entries(
         let path = entry.path();
         let file_type = entry.file_type().map_err(|error| error.to_string())?;
         let is_dir = file_type.is_dir();
-        let is_file = file_type.is_file();
-        let Some(rel) = native_entry_name(ctx.root, &path, is_dir) else {
+        let Some(mut rel) = native_entry_name(ctx.root, &path, is_dir) else {
             continue;
         };
         let name = path
@@ -222,7 +257,14 @@ fn collect_dir_entries(
             if current_depth < ctx.max_depth {
                 children.push(path);
             }
-        } else if ctx.include_files && is_file {
+        } else if file_type.is_symlink() {
+            // 링크는 들어가지 않는 항목 (폴더 목록에서는 파일 링크 제외)
+            let to_folder = || fs::metadata(&path).map_or(true, |target| target.is_dir());
+            if ctx.include_files || to_folder() {
+                rel.push('@');
+                entries.push(rel);
+            }
+        } else if ctx.include_files && file_type.is_file() {
             entries.push(rel);
         }
         if entries.len() >= ctx.max_entries {
@@ -404,6 +446,28 @@ mod tests {
     use crate::tools::fs::make_temp_dir;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    // 권한 없이 만드는 폴더 링크 (Windows는 junction)
+    #[cfg(windows)]
+    fn link_folder(target: &Path, link: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(unix)]
+    fn link_folder(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    #[cfg(windows)]
+    fn unlink_folder(link: &Path) {
+        fs::remove_dir(link).unwrap();
+    }
+    #[cfg(unix)]
+    fn unlink_folder(link: &Path) {
+        fs::remove_file(link).unwrap();
+    }
     #[test]
     fn dir_list_truncated_only_when_entries_exceed_max() {
         let dir = make_temp_dir("rust-fs-mcp-dirlist-trunc");
@@ -424,6 +488,25 @@ mod tests {
         let capped_meta = capped.structured.as_ref().unwrap();
         assert_eq!(capped_meta["truncated"], true, "{capped_meta:?}");
         assert_eq!(capped_meta["entryCount"], 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn missing_directory_names_the_closest_entries() {
+        let dir = make_temp_dir("rust-fs-mcp-dirlist-missing");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        let missing = dir.join("script").display().to_string();
+        let expected = format!(
+            "Error: Directory does not exist: {missing}; nearest existing folder: {}; closest entries: scripts/",
+            dir.display()
+        );
+        let result = list_dir_item(&json!({ "path": missing }), false);
+        assert!(result.is_error);
+        assert_eq!(result.content[0]["text"], expected);
+        let allowed = list_dir_item(&json!({ "path": missing }), true);
+        assert_eq!(
+            allowed.content[0]["text"],
+            format!("Missing directory: {missing}")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
@@ -465,6 +548,72 @@ mod tests {
         assert!(entries.contains("src/keep.txt"), "{text}");
         assert!(!entries.contains("target"), "{text}");
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn empty_listing_names_what_it_left_out() {
+        // target/ 밖이라야 기본 제외 적용
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let dir = std::env::temp_dir().join(format!("rfm-dir-unlisted-{}", stamp.as_nanos()));
+        fs::create_dir_all(dir.join("node_modules/x")).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        let root = dir.display().to_string();
+        let text_of = |item: Value| {
+            let listed = list_dir_item(&item, false);
+            listed.content[0]["text"].as_str().unwrap().to_string()
+        };
+        assert_eq!(
+            text_of(json!({ "path": root })),
+            format!(
+                "{root}:\n[0 entries, but .git/, node_modules/ hidden by default (noDefaultExcludes: true)]"
+            )
+        );
+        // 직접 뺀 이름은 안내하지 않음
+        let asked = json!({ "path": root, "excludePatterns": ["node_modules", ".git"] });
+        assert_eq!(text_of(asked), format!("{root}:\n"));
+        let empty = dir.join("node_modules").join("x").display().to_string();
+        assert_eq!(text_of(json!({ "path": empty })), format!("{empty}:\n"));
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        assert_eq!(text_of(json!({ "path": root })), format!("{root}:\na.txt"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn links_are_listed_with_a_mark_and_never_entered() {
+        let dir = make_temp_dir("rust-fs-mcp-dir-links");
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        fs::create_dir_all(dir.join("loop0/inside")).unwrap();
+        fs::create_dir_all(dir.join("gone")).unwrap();
+        for (link, target) in [("jn", "loop0"), ("loop", ""), ("dead", "gone")] {
+            link_folder(&dir.join(target), &dir.join(link));
+        }
+        fs::remove_dir(dir.join("gone")).unwrap();
+        let root = dir.display().to_string();
+        let listed = |extra: Value| {
+            let mut item = json!({ "path": root, "depth": 4 });
+            item.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let listed = list_dir_item(&item, false);
+            let count = listed.structured.as_ref().unwrap()["entryCount"].clone();
+            let text = listed.content[0]["text"].as_str().unwrap();
+            let entries = text.lines().skip(1).collect::<Vec<_>>().join(" ");
+            (entries, count.as_u64().unwrap())
+        };
+        assert_eq!(
+            listed(json!({})),
+            ("b.txt dead@ jn@ loop0/ loop0/inside/ loop@".to_string(), 6)
+        );
+        assert_eq!(
+            listed(json!({ "includeFiles": false })),
+            ("dead@ jn@ loop0/ loop0/inside/ loop@".to_string(), 5)
+        );
+        assert_eq!(
+            listed(json!({ "excludePatterns": ["jn", "loop*"] })),
+            ("b.txt dead@".to_string(), 2)
+        );
+        for link in ["jn", "loop", "dead"] {
+            unlink_folder(&dir.join(link));
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

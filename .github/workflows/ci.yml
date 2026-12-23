@@ -32,6 +32,7 @@ jobs:
   check:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +62,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Install BoringSSL prerequisites (Linux)
+        timeout-minutes: 20
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -71,21 +73,9 @@ jobs:
           test -n "$libclang"
           echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
 
-      - name: Install BoringSSL prerequisites (macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-        shell: bash
-        run: |
-          set -euo pipefail
-          brew install cmake ninja nasm llvm
-          if ! command -v perl >/dev/null 2>&1; then
-            brew install perl
-            echo "$(brew --prefix perl)/bin" >> "$GITHUB_PATH"
-          fi
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
-
+      # No macOS step: the image has cmake, perl, and libclang; Homebrew compiles LLVM on Intel
       - name: Install BoringSSL prerequisites (Windows)
+        timeout-minutes: 20
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -216,6 +206,7 @@ jobs:
   msrv:
     name: MSRV 1.98
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: '1.98.0'
     steps:
@@ -234,6 +225,7 @@ jobs:
           toolchain: '1.98.0'
 
       - name: Install BoringSSL prerequisites (Linux)
+        timeout-minutes: 20
         shell: bash
         run: |
           set -euo pipefail

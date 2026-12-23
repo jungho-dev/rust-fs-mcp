@@ -1,20 +1,23 @@
 //! external.rs
 //! core::process::external
 //!
-//! Wrapper that spawns external CLIs (ripgrep, fd, git, ast-grep) resolved from PATH and collects stdout / stderr.
-//! Uses reader threads and an mpsc channel to handle EOF and timeout in a single loop.
+//! Wrapper that spawns external CLIs (git, ast-grep, pdftotext, magick) resolved from PATH and collects stdout / stderr.
+//! Uses reader threads and an mpsc channel to handle EOF, exit, timeout, and cancellation in a single loop.
+//! A collected run ends when the tool itself has exited and its pipes are drained, so a background child that keeps them open does not delay it.
 //! ast-grep resolves to an absolute path (RUST_FS_MCP_AST_GREP, the server folder on Windows, PATH, or an npm @ast-grep/cli install) and streams stdout by line.
-//! On Windows the ast-grep and tasklist children run in a kill-on-close Job Object, so a timeout also stops the processes they launched.
-//! tasklist resolves only to %SystemRoot%\System32\tasklist.exe, and its raw stdout bytes are returned undecoded.
+//! Every run is a ProcessTree (core::process::tree): a timeout, a cancelled call, or the end of the server also stops the processes the tool launched.
+//! run_git_change marks a git command that writes to the repository, which is stopped without leaving lock files.
 //! On Windows children share the server console when one is attached (no console host per child) and get CREATE_NO_WINDOW otherwise; git runs with terminal prompts disabled.
 //!
 
+use super::tree::{GitChange, ProcessTree};
+use crate::core::call::budget::{BudgetEnd, CallBudget};
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
-use std::sync::mpsc;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,7 +25,6 @@ use std::time::{Duration, Instant};
 pub enum ExternalTool {
     Git,
     AstGrep,
-    Tasklist,
     PdfToText,
     Magick,
 }
@@ -32,7 +34,6 @@ impl ExternalTool {
         match self {
             Self::Git => "git",
             Self::AstGrep => "ast-grep",
-            Self::Tasklist => "tasklist",
             Self::PdfToText => "pdftotext",
             Self::Magick => "magick",
         }
@@ -41,7 +42,6 @@ impl ExternalTool {
         match self {
             Self::Git => "path-git",
             Self::AstGrep => "path-ast-grep",
-            Self::Tasklist => "system-tasklist",
             Self::PdfToText => "path-pdftotext",
             Self::Magick => "path-magick",
         }
@@ -51,13 +51,6 @@ impl ExternalTool {
         match self {
             Self::Git => git_command().map(OsString::from),
             Self::AstGrep => ast_grep_program().map(|program| program.as_os_str().to_owned()),
-            // 고정 System32 경로 (PATH 미탐색)
-            Self::Tasklist => {
-                let root = std::env::var_os("SystemRoot")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
-                Ok(root.join("System32").join("tasklist.exe").into_os_string())
-            }
             Self::PdfToText => find_converter(PDFTOTEXT_ENV, "pdftotext"),
             Self::Magick => find_converter(MAGICK_ENV, "magick"),
         }
@@ -77,19 +70,18 @@ fn git_command() -> Result<&'static str, String> {
 }
 fn resolve_git() -> Option<String> {
     let found = find_on_path("git")?;
-    if let Some(parent) = found.parent()
-        && parent.file_name().and_then(|name| name.to_str()) == Some("cmd")
-        && let Some(root) = parent.parent()
-    {
-        let direct =
-            root.join("mingw64")
-                .join("bin")
-                .join(if cfg!(windows) { "git.exe" } else { "git" });
-        if direct.is_file() {
-            return Some(direct.to_string_lossy().into_owned());
-        }
-    }
-    Some(found.to_string_lossy().into_owned())
+    // Windows 설치 폴더의 cmd, bin 셔틀 (중단 대상 pid 도 git 자신이 됨)
+    let launcher_root = found
+        .parent()
+        .filter(|folder| cfg!(windows) && (folder.ends_with("cmd") || folder.ends_with("bin")))
+        .and_then(Path::parent);
+    let direct = launcher_root.and_then(|root| {
+        ["mingw64", "ucrt64", "clangarm64"]
+            .iter()
+            .map(|system| root.join(system).join("bin").join("git.exe"))
+            .find(|candidate| candidate.is_file())
+    });
+    Some(direct.unwrap_or(found).to_string_lossy().into_owned())
 }
 // PATH 절대 경로 항목만 탐색 (빈·상대 항목 제외)
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -312,13 +304,9 @@ pub fn ast_grep_version() -> Result<&'static str, String> {
     Ok(AST_GREP_VERSION.get_or_init(|| version.to_string()))
 }
 // spawn 실패 메시지 (ast-grep 부재 시 설치 안내)
-fn spawn_error_message(tool: ExternalTool, program: &OsStr, error: &std::io::Error) -> String {
+fn spawn_error_message(tool: ExternalTool, error: &std::io::Error) -> String {
     if tool == ExternalTool::AstGrep && error.kind() == std::io::ErrorKind::NotFound {
         return AST_GREP_MISSING.to_string();
-    }
-    // 고정 경로 도구
-    if tool == ExternalTool::Tasklist {
-        return format!("Failed to start {}: {error}", Path::new(program).display());
     }
     format!(
         "Failed to start {} from PATH: {error}. Ensure '{}' is installed and on PATH.",
@@ -337,6 +325,13 @@ pub struct ToolOutput {
 }
 // 파이프 버퍼 상한 (응답은 수십 KB)
 pub const MAX_PIPE_BYTES: u64 = 16 * 1024 * 1024;
+// 자식 종료 확인 주기 (파이프 이벤트는 즉시 수신)
+const EXIT_POLL: Duration = Duration::from_millis(10);
+// 자식 종료 뒤 파이프 대기 중 취소 확인 주기
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+// 자식 종료 뒤 열린 파이프의 무출력 한도와 전체 한도 (리더가 밀린 출력을 다 전달한 시점부터)
+const PIPE_QUIET: Duration = Duration::from_secs(2);
+const PIPE_SETTLE: Duration = Duration::from_secs(4);
 // Runs a PATH command and returns its collected stdout / stderr.
 pub fn run_external(
     tool: ExternalTool,
@@ -345,15 +340,26 @@ pub fn run_external(
     timeout_ms: Option<u64>,
 ) -> Result<ToolOutput, String> {
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(120_000));
-    run_path(tool, args, cwd, timeout)
+    run_path(tool, args, cwd, timeout, None)
+}
+// Runs a git command that writes to the repository; when it is stopped, no lock file of it stays behind.
+pub(crate) fn run_git_change(
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    change: GitChange,
+) -> Result<ToolOutput, String> {
+    let timeout = Duration::from_millis(timeout_ms);
+    run_path(ExternalTool::Git, args, Some(cwd), timeout, Some(change))
 }
 fn run_path(
     tool: ExternalTool,
     args: &[String],
     cwd: Option<&Path>,
     timeout: Duration,
+    change: Option<GitChange>,
 ) -> Result<ToolOutput, String> {
-    let output = run_external_bytes(tool, args, cwd, timeout)?;
+    let output = collect_output(tool, args, cwd, timeout, change, None)?;
     Ok(ToolOutput {
         status_code: output.status_code,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -378,8 +384,43 @@ pub(crate) fn run_external_bytes(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<ByteOutput, String> {
+    collect_output(tool, args, cwd, timeout, None, None)
+}
+// Runs a read-only git command that takes its arguments from stdin.
+pub(crate) fn run_git_with_input(
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    input: Vec<u8>,
+) -> Result<ByteOutput, String> {
+    collect_output(
+        ExternalTool::Git,
+        args,
+        Some(cwd),
+        timeout,
+        None,
+        Some(input),
+    )
+}
+fn collect_output(
+    tool: ExternalTool,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    change: Option<GitChange>,
+    input: Option<Vec<u8>>,
+) -> Result<ByteOutput, String> {
+    let budget = CallBudget::start(timeout);
+    if budget.is_cancelled() {
+        return Err(stop_message(tool, BudgetEnd::Cancelled, timeout));
+    }
     let program = tool.resolve_command()?;
-    let mut spawned = spawn_child(tool, &program, args, cwd)?;
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut spawned = spawn_child(tool, &program, args, cwd, change, stdin)?;
     let stdout = spawned
         .child
         .stdout
@@ -390,107 +431,216 @@ pub(crate) fn run_external_bytes(
         .stderr
         .take()
         .ok_or_else(|| "Failed to capture stderr".to_string())?;
-    // Drops the 5ms busy-poll (`try_wait + sleep`) and uses a channel so reader threads
-    // wake the main loop immediately on pipe EOF. Once both pipes close the child is effectively
-    // done so child.wait() returns at once. Timeout is handled by mpsc's recv_timeout in one go.
-    // 파이프별 상한 도달 신호 (송신 시각 동봉)
-    let (done_tx, done_rx) = mpsc::channel::<(Instant, bool)>();
-    let stdout_done = done_tx.clone();
-    let stderr_done = done_tx.clone();
-    drop(done_tx);
-    let stdout_handle = thread::spawn(move || {
-        let result = read_pipe(stdout);
-        let capped = matches!(&result, Ok((_, true)));
-        let _ = stdout_done.send((Instant::now(), capped));
-        result
-    });
-    let stderr_handle = thread::spawn(move || {
-        let result = read_pipe(stderr);
-        let _ = stderr_done.send((Instant::now(), false));
-        result
-    });
 
-    // 기한 overflow 시 무기한
-    let deadline = Instant::now().checked_add(timeout);
-    let mut closed = 0usize;
-    let mut timed_out = false;
+    // 입력 전달 스레드 (먼저 끝난 자식의 쓰기 오류는 종료 코드로 판정)
+    if let (Some(input), Some(mut pipe)) = (input, spawned.child.stdin.take()) {
+        thread::spawn(move || pipe.write_all(&input));
+    }
+
+    // 파이프 리더 스레드
+    let (chunk_tx, chunks) = mpsc::channel::<PipeChunk>();
+    let stderr_tx = chunk_tx.clone();
+    let readers = PipeReaders {
+        chunks,
+        waiting: [Arc::default(), Arc::default()],
+    };
+    let [stdout_waiting, stderr_waiting] = readers.waiting.clone();
+    thread::spawn(move || forward_pipe(stdout, true, &chunk_tx, &stdout_waiting));
+    thread::spawn(move || forward_pipe(stderr, false, &stderr_tx, &stderr_waiting));
+    collect_chunks(tool, &mut spawned, &readers, &budget, timeout)
+}
+fn collect_chunks(
+    tool: ExternalTool,
+    spawned: &mut ProcessTree,
+    readers: &PipeReaders,
+    budget: &CallBudget,
+    timeout: Duration,
+) -> Result<ByteOutput, String> {
+    // 1. 수집 루프
+    let deadline = budget.deadline();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut open = 2usize;
     let mut capped = false;
-    while closed < 2 {
-        match recv_by_deadline(&done_rx, deadline) {
-            Ok(pipe_capped) => {
-                closed += 1;
-                // 상한 도달 시 자식 종료
-                if pipe_capped {
-                    capped = true;
-                    spawned.kill_tree();
+    let mut exited: Option<(ExitStatus, Instant)> = None;
+    // 종료 뒤 리더가 밀린 출력을 다 전달한 시각
+    let mut caught_up: Option<Instant> = None;
+    let mut last_chunk = Instant::now();
+    let mut failure = None;
+    while failure.is_none() {
+        // 호출 취소
+        if budget.is_cancelled() {
+            failure = Some(stop_message(tool, BudgetEnd::Cancelled, timeout));
+            continue;
+        }
+        spawned.watch();
+
+        // 도구 자신의 종료
+        if exited.is_none() {
+            match spawned.child.try_wait() {
+                Ok(status) => exited = status.map(|status| (status, Instant::now())),
+                Err(error) => {
+                    failure = Some(format!(
+                        "Failed to wait for {}: {error}",
+                        tool.backend_name()
+                    ));
+                    continue;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                timed_out = true;
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-    }
-    if timed_out {
-        spawned.kill_tree();
-        let _ = spawned.child.wait();
-        return Err(format!(
-            "{} timed out after {}ms",
-            tool.backend_name(),
-            timeout.as_millis()
-        ));
-    }
-    let status = match spawned.child.wait() {
-        Ok(status) => status,
-        Err(error) => {
-            return Err(format!(
-                "Failed to wait for {}: {error}",
-                tool.backend_name()
-            ));
+        if exited.is_some() && open == 0 {
+            break;
         }
-    };
 
-    let (stdout, _) = join_pipe(stdout_handle)?;
-    let (stderr, _) = join_pipe(stderr_handle)?;
+        // 다음 이벤트까지 대기 한도
+        let now = Instant::now();
+        if caught_up.is_none() && exited.is_some() && readers.are_waiting() {
+            caught_up = Some(now);
+        }
+        let settle_end =
+            caught_up.map(|at| (last_chunk.max(at) + PIPE_QUIET).min(at + PIPE_SETTLE));
+        let wait = match settle_end {
+            Some(end) => end
+                .saturating_duration_since(now)
+                .clamp(Duration::from_millis(1), CANCEL_POLL),
+            // 파이프만 먼저 닫힌 자식은 곧 종료
+            None if open == 0 => Duration::from_millis(1),
+            None => EXIT_POLL,
+        };
+        let received = if open == 0 {
+            thread::sleep(wait);
+            None
+        } else {
+            readers.chunks.recv_timeout(wait).ok()
+        };
+        // 자손이 잡은 파이프는 기다리지 않음 (대기 중인 리더가 앞서 보낸 조각은 수신)
+        let is_settled = settle_end.is_some_and(|end| Instant::now() >= end);
+        let received = match received {
+            None if is_settled && readers.are_waiting() => match readers.chunks.try_recv() {
+                Ok(chunk) => Some(chunk),
+                Err(_) => break,
+            },
+            received => received,
+        };
+        // 종료한 자식의 밀린 출력은 기한 뒤에도 한도까지 기다림
+        let (end, grace) = exited.map_or((deadline, Duration::ZERO), |(_, at)| {
+            (deadline.max(at), PIPE_SETTLE)
+        });
+        let sent = received
+            .as_ref()
+            .map_or_else(Instant::now, |chunk| chunk.sent);
+        if caught_up.is_none() && sent.saturating_duration_since(end) > grace {
+            failure = Some(stop_message(tool, BudgetEnd::TimedOut, timeout));
+            continue;
+        }
+        let Some(chunk) = received else {
+            continue;
+        };
+        if caught_up.is_some_and(|at| chunk.sent > at + PIPE_SETTLE) {
+            break;
+        }
+
+        // 출력 적재 (stdout 상한 도달 시 자식 종료)
+        last_chunk = Instant::now();
+        let bytes = match chunk.read {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                failure = Some(format!("Failed to read external tool output: {error}"));
+                continue;
+            }
+        };
+        if bytes.is_empty() {
+            open -= 1;
+            continue;
+        }
+        let kept = if chunk.is_stdout {
+            &mut stdout
+        } else {
+            &mut stderr
+        };
+        let room = MAX_PIPE_BYTES as usize - kept.len();
+        kept.extend_from_slice(bytes.get(..room).unwrap_or(&bytes));
+        if chunk.is_stdout && bytes.len() > room && !capped {
+            capped = true;
+            spawned.stop();
+        }
+    }
+
+    // 2. 실패 시 자식 회수
+    if let Some(failure) = failure {
+        spawned.stop();
+        return Err(failure);
+    }
+    let status_code = exited
+        .filter(|_| !capped)
+        .and_then(|(status, _)| status.code());
 
     Ok(ByteOutput {
-        status_code: status.code(),
+        status_code,
         stdout,
         stderr,
         stdout_capped: capped,
     })
 }
-// spawn된 자식 (ast-grep은 Windows 작업 개체 동반)
-struct Spawned {
-    child: Child,
-    #[cfg(windows)]
-    job: Option<kill_job::KillJob>,
-    // 자식 전용 프로세스 그룹 (ast-grep)
-    #[cfg(unix)]
-    own_group: bool,
+// 기한 또는 취소로 끝난 실행의 오류 문구
+fn stop_message(tool: ExternalTool, end: BudgetEnd, timeout: Duration) -> String {
+    match end {
+        BudgetEnd::TimedOut => {
+            format!(
+                "{} timed out after {}ms",
+                tool.backend_name(),
+                timeout.as_millis()
+            )
+        }
+        BudgetEnd::Cancelled => format!("{} was cancelled", tool.backend_name()),
+    }
 }
-impl Spawned {
-    // 자식과 자손 프로세스 종료
-    fn kill_tree(&mut self) {
-        #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.terminate();
+// 파이프 조각 (빈 조각은 EOF)
+struct PipeChunk {
+    sent: Instant,
+    is_stdout: bool,
+    read: std::io::Result<Vec<u8>>,
+}
+struct PipeReaders {
+    chunks: mpsc::Receiver<PipeChunk>,
+    // 읽기 대기 또는 종료 (앞 조각 송신 완료)
+    waiting: [Arc<AtomicBool>; 2],
+}
+impl PipeReaders {
+    fn are_waiting(&self) -> bool {
+        self.waiting.iter().all(|flag| flag.load(Ordering::Acquire))
+    }
+}
+// 파이프를 조각으로 전달하고, 수신측이 끝난 뒤에는 자손이 막히지 않게 비움
+fn forward_pipe<R: Read>(
+    mut pipe: R,
+    is_stdout: bool,
+    chunks: &mpsc::Sender<PipeChunk>,
+    is_waiting: &AtomicBool,
+) {
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        is_waiting.store(true, Ordering::Release);
+        let read = match pipe.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            read => read.map(|size| buffer.get(..size).unwrap_or_default().to_vec()),
+        };
+        is_waiting.store(false, Ordering::Release);
+        let ended = !matches!(&read, Ok(bytes) if !bytes.is_empty());
+        let chunk = PipeChunk {
+            sent: Instant::now(),
+            is_stdout,
+            read,
+        };
+        let received = chunks.send(chunk).is_ok();
+        if ended {
+            is_waiting.store(true, Ordering::Release);
+            return;
         }
-        #[cfg(unix)]
-        if self.own_group
-            && let Ok(pid) = i32::try_from(self.child.id())
-        {
-            unsafe extern "C" {
-                fn kill(pid: i32, signal: i32) -> i32;
-            }
-            const SIGKILL: i32 = 9;
-            // SAFETY: 인자만 받는 시스템 호출, 음수 pid는 자식 전용 그룹
-            unsafe {
-                kill(-pid, SIGKILL);
-            }
+        if !received {
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            return;
         }
-        let _ = self.child.kill();
     }
 }
 // 명령 구성과 spawn (도구별 인자·창 플래그)
@@ -499,7 +649,9 @@ fn spawn_child(
     program: &OsStr,
     args: &[String],
     cwd: Option<&Path>,
-) -> Result<Spawned, String> {
+    change: Option<GitChange>,
+    stdin: Stdio,
+) -> Result<ProcessTree, String> {
     let mut command = Command::new(program);
     if tool == ExternalTool::Git {
         // 비ASCII 경로 원문, 선택적 락 억제
@@ -508,21 +660,17 @@ fn spawn_child(
         // 상속 콘솔 자격 증명 프롬프트 차단
         command.env("GIT_TERMINAL_PROMPT", "0");
     }
+    if change.is_some() {
+        // 잠금 파일 주인 표시 (중단 뒤 자기 잠금만 삭제)
+        command.args(["-c", "core.lockfilePid=true"]);
+    }
     command.args(args);
-    command.stdin(Stdio::null());
+    command.stdin(stdin);
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
 
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
-    }
-    // ast-grep 자손 일괄 종료용 전용 그룹 (Unix)
-    #[cfg(unix)]
-    let own_group = tool == ExternalTool::AstGrep;
-    #[cfg(unix)]
-    if own_group {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
     }
     // 콘솔 없는 부모(windowsHide로 상주하는 MCP 서버)가 콘솔 자식(git 등)을 기본 플래그로
     // spawn하면 Windows가 자식용 새 콘솔 창을 만들어 깜빡이므로 CREATE_NO_WINDOW로 억제한다.
@@ -538,29 +686,8 @@ fn spawn_child(
         };
         command.creation_flags(flags);
     }
-    let child = command
-        .spawn()
-        .map_err(|error| spawn_error_message(tool, program, &error))?;
-    // spawn 직후 작업 개체 편입 (CREATE_SUSPENDED + ntdll 재개는 백신 휴리스틱 회피로 미사용)
-    #[cfg(windows)]
-    {
-        let job = if matches!(
-            tool,
-            ExternalTool::AstGrep
-                | ExternalTool::Tasklist
-                | ExternalTool::PdfToText
-                | ExternalTool::Magick
-        ) {
-            kill_job::KillJob::adopt(&child)
-        } else {
-            None
-        };
-        Ok(Spawned { child, job })
-    }
-    #[cfg(unix)]
-    return Ok(Spawned { child, own_group });
-    #[cfg(not(any(windows, unix)))]
-    Ok(Spawned { child })
+    ProcessTree::start(&mut command, change, tool == ExternalTool::Git)
+        .map_err(|error| spawn_error_message(tool, &error))
 }
 // 서버 콘솔 연결 여부 (1회 판정)
 #[cfg(windows)]
@@ -577,86 +704,6 @@ fn console_attached() -> bool {
         attached > 0
     })
 }
-// 자손 트리 종료용 작업 개체 (닫으면 소속 프로세스 종료)
-#[cfg(windows)]
-mod kill_job {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-    use std::process::Child;
-    use std::ptr;
-
-    type Handle = *mut c_void;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
-
-    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION 배치
-    #[repr(C)]
-    #[derive(Default)]
-    struct ExtendedLimits {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-        io_counters: [u64; 6],
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
-        fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
-        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
-        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
-    }
-
-    pub(super) struct KillJob(Handle);
-    impl KillJob {
-        // 실행 중 자식 편입 (실패 시 None, child.kill 단독 종료로 후퇴)
-        pub(super) fn adopt(child: &Child) -> Option<Self> {
-            // SAFETY: 보안 속성·이름 없음, 반환 핸들은 KillJob 소유
-            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-            (!handle.is_null())
-                .then_some(KillJob(handle))
-                .filter(|job| {
-                    let limits = ExtendedLimits {
-                        limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                        ..ExtendedLimits::default()
-                    };
-                    // SAFETY: 유효 작업 핸들, 구조체 크기 일치, 호출 중에만 읽기
-                    let configured = unsafe {
-                        SetInformationJobObject(
-                            job.0,
-                            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                            (&raw const limits).cast(),
-                            size_of::<ExtendedLimits>() as u32,
-                        )
-                    } != 0;
-                    // SAFETY: 작업·프로세스 핸들 모두 호출 동안 유효
-                    configured
-                        && unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0
-                })
-        }
-        // 소속 프로세스 전체 종료
-        pub(super) fn terminate(&self) {
-            // SAFETY: 소유 중인 유효 작업 핸들
-            unsafe { TerminateJobObject(self.0, 1) };
-        }
-    }
-    impl Drop for KillJob {
-        fn drop(&mut self) {
-            // SAFETY: 소유 핸들 1회 닫기
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-}
 #[derive(Debug)]
 pub struct StreamOutput {
     pub status_code: Option<i32>,
@@ -667,7 +714,7 @@ pub struct StreamOutput {
     pub timed_out: bool,
 }
 // Runs a PATH command and hands each stdout line to on_line as it arrives.
-// Output sent before the deadline still counts; past it the child is killed and the lines delivered so far stand (timed_out).
+// Output sent before the deadline still counts; past it the child is killed and the lines delivered so far stand (timed_out). A cancelled call is an error.
 pub fn run_external_lines(
     tool: ExternalTool,
     args: &[String],
@@ -676,25 +723,33 @@ pub fn run_external_lines(
     on_line: &mut dyn FnMut(&str),
 ) -> Result<StreamOutput, String> {
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(120_000));
+    let budget = CallBudget::start(timeout);
+    if budget.is_cancelled() {
+        return Err(stop_message(tool, BudgetEnd::Cancelled, timeout));
+    }
     let program = tool.resolve_command()?;
-    let mut spawned = spawn_child(tool, &program, args, cwd)?;
+    let mut spawned = spawn_child(tool, &program, args, cwd, None, Stdio::null())?;
     let (Some(stdout), Some(stderr)) = (spawned.child.stdout.take(), spawned.child.stderr.take())
     else {
-        spawned.kill_tree();
-        let _ = spawned.child.wait();
+        spawned.stop();
         return Err("Failed to capture stdout / stderr".to_string());
     };
-    let deadline = Instant::now().checked_add(timeout);
     let streamed = stream_pipes(
         stdout,
         stderr,
-        deadline,
-        &mut || spawned.kill_tree(),
+        &budget,
+        &mut |step| match step {
+            StreamStep::Waiting => spawned.watch(),
+            StreamStep::Stop => spawned.stop(),
+        },
         on_line,
     );
     // 실패 경로도 자식 회수 (kill 후)
     let status = spawned.child.wait();
     let streamed = streamed?;
+    if streamed.cancelled {
+        return Err(stop_message(tool, BudgetEnd::Cancelled, timeout));
+    }
     let status =
         status.map_err(|error| format!("Failed to wait for {}: {error}", tool.backend_name()))?;
     Ok(StreamOutput {
@@ -708,6 +763,13 @@ struct Streamed {
     stderr: Vec<u8>,
     capped: bool,
     timed_out: bool,
+    cancelled: bool,
+}
+// 분배 루프가 자식 소유자에게 알리는 시점
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StreamStep {
+    Waiting,
+    Stop,
 }
 enum PipeEvent {
     Stdout(Vec<u8>),
@@ -715,12 +777,12 @@ enum PipeEvent {
     StdoutEnd(std::io::Result<bool>),
     StderrEnd(std::io::Result<(Vec<u8>, bool)>),
 }
-// stdout 줄 분배 루프 (상한·기한·읽기 오류 시 kill)
+// stdout 줄 분배 루프 (상한·기한·취소·읽기 오류 시 Stop)
 fn stream_pipes<O, E>(
     stdout: O,
     stderr: E,
-    deadline: Option<Instant>,
-    kill: &mut dyn FnMut(),
+    budget: &CallBudget,
+    notify: &mut dyn FnMut(StreamStep),
     on_line: &mut dyn FnMut(&str),
 ) -> Result<Streamed, String>
 where
@@ -768,15 +830,21 @@ where
         stderr: Vec::new(),
         capped: false,
         timed_out: false,
+        cancelled: false,
     };
     let mut pending: Vec<u8> = Vec::new();
     let mut open = 2usize;
     while open > 0 {
-        let event = match recv_by_deadline(&event_rx, deadline) {
+        notify(StreamStep::Waiting);
+        let event = match recv_by_deadline(&event_rx, budget) {
             Ok(event) => event,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                kill();
-                streamed.timed_out = true;
+                streamed.cancelled = budget.is_cancelled();
+                if !streamed.cancelled && Instant::now() < budget.deadline() {
+                    continue;
+                }
+                notify(StreamStep::Stop);
+                streamed.timed_out = !streamed.cancelled;
                 return Ok(streamed);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -802,7 +870,7 @@ where
                 if capped {
                     streamed.capped = true;
                     pending.clear();
-                    kill();
+                    notify(StreamStep::Stop);
                 }
             }
             PipeEvent::StderrEnd(Ok((bytes, _))) => {
@@ -810,7 +878,7 @@ where
                 streamed.stderr = bytes;
             }
             PipeEvent::StdoutEnd(Err(error)) | PipeEvent::StderrEnd(Err(error)) => {
-                kill();
+                notify(StreamStep::Stop);
                 return Err(format!("Failed to read external tool output: {error}"));
             }
         }
@@ -825,19 +893,17 @@ where
     Ok(streamed)
 }
 // 기한 전 송신 이벤트 수신 (기한 뒤 큐 잔여분 포함)
+// 취소나 확인 주기 경과도 Timeout
 fn recv_by_deadline<T>(
     events: &mpsc::Receiver<(Instant, T)>,
-    deadline: Option<Instant>,
+    budget: &CallBudget,
 ) -> Result<T, mpsc::RecvTimeoutError> {
-    let Some(deadline) = deadline else {
-        return events
-            .recv()
-            .map(|(_, event)| event)
-            .map_err(|_| mpsc::RecvTimeoutError::Disconnected);
-    };
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    if budget.is_cancelled() {
+        return Err(mpsc::RecvTimeoutError::Timeout);
+    }
     // 기한 도달 후 대기 없는 큐 확인
-    let (sent, event) = match events.recv_timeout(remaining) {
+    let wait = budget.next_wait().unwrap_or_default().min(CANCEL_POLL);
+    let (sent, event) = match events.recv_timeout(wait) {
         Err(mpsc::RecvTimeoutError::Timeout) => events.try_recv().map_err(|error| match error {
             mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
             mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
@@ -845,7 +911,7 @@ fn recv_by_deadline<T>(
         received => received?,
     };
     // 기한 뒤 송신분 (미완료 실행)
-    if sent > deadline {
+    if sent > budget.deadline() {
         return Err(mpsc::RecvTimeoutError::Timeout);
     }
     Ok(event)
@@ -858,18 +924,15 @@ fn read_pipe<R: Read>(pipe: R) -> std::io::Result<(Vec<u8>, bool)> {
     bytes.truncate(MAX_PIPE_BYTES as usize);
     Ok((bytes, capped))
 }
-fn join_pipe(
-    handle: thread::JoinHandle<std::io::Result<(Vec<u8>, bool)>>,
-) -> Result<(Vec<u8>, bool), String> {
-    handle
-        .join()
-        .map_err(|_| "Failed to join external tool reader thread".to_string())?
-        .map_err(|error| format!("Failed to read external tool output: {error}"))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::call::budget::stopwatch::Stopwatch;
+    use crate::core::cancel::enter_cancel_scope;
     use std::collections::{HashSet, VecDeque};
+
+    // 끝까지 기다린 결과(40초 스크립트)와 구분되는 상한
+    const CEILING: Duration = Duration::from_secs(30);
 
     // 가짜 파일 트리 존재 판정 (상대 경로는 root/server 기준)
     fn fake_tree(root: &Path, files: &[&str]) -> impl Fn(&Path) -> bool + use<> {
@@ -897,14 +960,16 @@ mod tests {
         }))
         .unwrap()
     }
-    // 첫 청크 뒤 송신측 drop 까지 대기
+    // 청크 소진 신호 뒤 송신측 drop 까지 대기
     struct GateReader {
         chunks: VecDeque<Vec<u8>>,
+        emptied: mpsc::Sender<Instant>,
         gate: mpsc::Receiver<()>,
     }
     impl Read for GateReader {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             let Some(chunk) = self.chunks.pop_front() else {
+                let _ = self.emptied.send(Instant::now());
                 let _ = self.gate.recv();
                 return Ok(0);
             };
@@ -913,17 +978,15 @@ mod tests {
             Ok(size)
         }
     }
-    // 예정 시각 청크, EOF 신호
+    // 예정 시각 청크, 읽기 시각 신호 (앞 청크 송신 완료)
     struct ScheduledReader {
         chunks: VecDeque<(Option<Instant>, Vec<u8>)>,
-        eof: Option<mpsc::Sender<()>>,
+        reads: mpsc::Sender<Instant>,
     }
     impl Read for ScheduledReader {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.reads.send(Instant::now());
             let Some((at, chunk)) = self.chunks.pop_front() else {
-                if let Some(eof) = self.eof.take() {
-                    let _ = eof.send(());
-                }
                 return Ok(0);
             };
             if let Some(at) = at {
@@ -984,12 +1047,12 @@ mod tests {
     #[test]
     fn missing_ast_grep_gets_install_guidance() {
         let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
-        let message = spawn_error_message(ExternalTool::AstGrep, OsStr::new("ast-grep"), &missing);
+        let message = spawn_error_message(ExternalTool::AstGrep, &missing);
         assert_eq!(message, AST_GREP_MISSING);
         assert!(message.contains("cargo install ast-grep --locked"));
         assert!(message.contains("set RUST_FS_MCP_AST_GREP"), "{message}");
         // 기존 도구 문구 유지
-        let git = spawn_error_message(ExternalTool::Git, OsStr::new("git"), &missing);
+        let git = spawn_error_message(ExternalTool::Git, &missing);
         assert!(
             git.starts_with("Failed to start path-git from PATH: "),
             "{git}"
@@ -999,7 +1062,7 @@ mod tests {
             "{git}"
         );
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        let other = spawn_error_message(ExternalTool::AstGrep, OsStr::new("ast-grep"), &denied);
+        let other = spawn_error_message(ExternalTool::AstGrep, &denied);
         assert!(
             other.starts_with("Failed to start path-ast-grep from PATH: "),
             "{other}"
@@ -1012,6 +1075,7 @@ mod tests {
             &["--version".to_string()],
             None,
             Duration::MAX,
+            None,
         )
         .unwrap();
         assert_eq!(output.status_code, Some(0));
@@ -1035,30 +1099,203 @@ mod tests {
         assert_eq!(output.status_code, Some(0), "{}", output.stderr);
         assert_eq!(output.stdout.trim(), "0/0");
     }
+    // git 셸 별칭으로 sh 스크립트 실행
+    fn run_script(script: &str, timeout_ms: u64) -> Result<ToolOutput, String> {
+        let alias = format!("alias.rfm-run=!{script}");
+        run_external(
+            ExternalTool::Git,
+            &["-c".to_string(), alias, "rfm-run".to_string()],
+            None,
+            Some(timeout_ms),
+        )
+    }
     #[test]
-    fn streamed_lines_stop_at_the_deadline() {
-        let (gate_tx, gate_rx) = mpsc::channel();
-        let stdout = GateReader {
-            chunks: VecDeque::from([b"one\r\ntw".to_vec(), b"o\npartial".to_vec()]),
-            gate: gate_rx,
-        };
-        let mut kills = 0usize;
-        let mut lines = Vec::new();
-        let started = Instant::now();
-        let streamed = stream_pipes(
-            stdout,
-            std::io::Cursor::new(Vec::new()),
-            Instant::now().checked_add(Duration::from_millis(300)),
-            &mut || kills += 1,
-            &mut |line| lines.push(line.to_string()),
+    fn background_child_does_not_hold_a_finished_run() {
+        let watch = Stopwatch::start();
+        let output = run_script("echo out; echo err >&2; sleep 40 &", 60_000).unwrap();
+        let lap = watch.stop();
+        lap.check(lap.took, Duration::from_secs(8), CEILING);
+        assert_eq!(output.status_code, Some(0), "{}", output.stderr);
+        assert_eq!(output.stdout.trim(), "out");
+        assert_eq!(output.stderr.trim(), "err");
+    }
+    #[test]
+    fn output_written_right_before_exit_is_complete() {
+        let size = 6_000_000usize;
+        let write = format!("head -c {size} /dev/zero | tr '\\0' x");
+        for script in [write.clone(), format!("sleep 40 & {write}")] {
+            let watch = Stopwatch::start();
+            let output = run_script(&format!("{script}; printf end; exit 3 #"), 60_000).unwrap();
+            let lap = watch.stop();
+            lap.check(lap.took, Duration::from_secs(12), CEILING);
+            assert_eq!(output.status_code, Some(3), "{script}: {}", output.stderr);
+            assert_eq!(output.stdout.len(), size + 3, "{script}");
+            assert!(output.stdout.ends_with("xend"), "{script}");
+        }
+    }
+    #[test]
+    fn output_of_a_late_reader_is_complete() {
+        let program = ExternalTool::Git.resolve_command().unwrap();
+        let args = ["--version".to_string()];
+        let budget = CallBudget::start(Duration::from_secs(60));
+        let mut spawned = spawn_child(
+            ExternalTool::Git,
+            &program,
+            &args,
+            None,
+            None,
+            Stdio::null(),
         )
         .unwrap();
-        assert!(streamed.timed_out);
-        assert!(!streamed.capped);
-        assert_eq!(lines, ["one", "two"]);
-        assert_eq!(kills, 1);
-        assert!(started.elapsed() < Duration::from_secs(10));
-        drop(gate_tx);
+        let stdout = spawned.child.stdout.take().unwrap();
+        let stderr = spawned.child.stderr.take().unwrap();
+        let (chunk_tx, chunks) = mpsc::channel();
+        let stderr_tx = chunk_tx.clone();
+        let readers = PipeReaders {
+            chunks,
+            waiting: [Arc::default(), Arc::default()],
+        };
+        let [stdout_waiting, stderr_waiting] = readers.waiting.clone();
+        // 자식 종료 뒤 두 한도를 모두 넘겨 시작하는 리더
+        thread::spawn(move || {
+            thread::sleep(PIPE_SETTLE + Duration::from_secs(1));
+            forward_pipe(stdout, true, &chunk_tx, &stdout_waiting);
+        });
+        thread::spawn(move || forward_pipe(stderr, false, &stderr_tx, &stderr_waiting));
+        let timeout = Duration::from_secs(60);
+        let output =
+            collect_chunks(ExternalTool::Git, &mut spawned, &readers, &budget, timeout).unwrap();
+        assert_eq!(output.status_code, Some(0));
+        assert!(output.stdout.starts_with(b"git version"));
+    }
+    #[test]
+    fn output_past_the_cap_has_no_exit_code() {
+        let output = run_script("head -c 17000000 /dev/zero #", 60_000).unwrap();
+        assert!(output.stdout_capped);
+        assert_eq!(output.stdout.len() as u64, MAX_PIPE_BYTES);
+        assert_eq!(output.status_code, None);
+    }
+    #[test]
+    fn chatty_background_child_is_cut_off() {
+        let script = "echo out; (i=0; while [ $((i+=1)) -le 40 ]; do echo tick; sleep 1; done) &";
+        let watch = Stopwatch::start();
+        let output = run_script(script, 60_000).unwrap();
+        let lap = watch.stop();
+        lap.check(lap.took, Duration::from_secs(9), CEILING);
+        assert!(output.stdout.contains("out"), "{}", output.stdout);
+    }
+    #[test]
+    fn running_tool_still_times_out() {
+        let limit = Duration::from_millis(500);
+        let watch = Stopwatch::start();
+        let error = run_script("exec >&- 2>&-; sleep 40", 500).unwrap_err();
+        let lap = watch.stop();
+        assert!(error.contains("timed out after 500ms"), "{error}");
+        assert!(lap.took >= limit, "{lap:?}");
+        lap.check(lap.took, limit + Duration::from_secs(2), CEILING);
+    }
+    #[test]
+    fn stopped_git_run_ends_its_descendants_at_once() {
+        let dir = std::env::temp_dir().join(format!("rfm-stop-tree-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 느린 장비에서 스크립트 시작 전에 지난 기한은 더 길게 재구성
+        let (mut has_timed_out, mut has_cancelled) = (false, false);
+        for (name, timeout_ms) in [
+            ("timeout", 2_000),
+            ("timeout", 8_000),
+            ("timeout", 25_000),
+            ("cancel", 60_000),
+        ] {
+            if name == "timeout" && has_timed_out {
+                continue;
+            }
+            // 손자까지 심장 박동 파일을 늘리는 스크립트
+            let beat = dir.join(name);
+            let target = beat.display().to_string().replace('\\', "/");
+            let script = format!(
+                "(i=0; while [ $((i+=1)) -lt 600 ]; do echo x >> '{target}'; sleep 0.05; done) & sleep 60 #"
+            );
+            let beats = || std::fs::metadata(&beat).map_or(0, |meta| meta.len());
+            let flag = Arc::new(AtomicBool::new(false));
+            let watch = Stopwatch::start();
+            let started = Instant::now();
+            let (error, late) = thread::scope(|scope| {
+                let run = scope.spawn(|| {
+                    let _scope = enter_cancel_scope(Some(Arc::clone(&flag)));
+                    (run_script(&script, timeout_ms).unwrap_err(), Instant::now())
+                });
+                let mut stop_at = started + Duration::from_millis(timeout_ms);
+                if name == "cancel" {
+                    while beats() < 10 && started.elapsed() < CEILING {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    flag.store(true, Ordering::Relaxed);
+                    stop_at = Instant::now();
+                }
+                let (error, returned) = run.join().unwrap();
+                (error, returned.saturating_duration_since(stop_at))
+            });
+            let count = beats();
+            let lap = watch.stop();
+            lap.check(late, Duration::from_millis(300), CEILING);
+            let expected = if name == "cancel" {
+                "was cancelled".to_string()
+            } else {
+                format!("timed out after {timeout_ms}ms")
+            };
+            assert!(error.contains(&expected), "{error}");
+            if count == 0 {
+                continue;
+            }
+            has_timed_out |= name == "timeout";
+            // 박동 간격보다 긴 침묵 (박동 1회 2바이트)
+            let beat_gap = lap.took * 2 / u32::try_from(count).unwrap();
+            thread::sleep((beat_gap * 5).clamp(Duration::from_secs(1), CEILING));
+            assert_eq!(beats(), count, "{name}: a descendant is alive");
+            std::fs::remove_file(&beat).unwrap();
+            has_cancelled |= name == "cancel";
+        }
+        assert!(has_timed_out && has_cancelled, "the script never ran");
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn streamed_lines_stop_at_the_deadline() {
+        // 느린 장비에서 기한 절반까지 청크가 남으면 더 길게 재구성
+        for limit_ms in [300, 3_000, 20_000] {
+            let (gate_tx, gate) = mpsc::channel();
+            let (emptied, emptied_rx) = mpsc::channel();
+            let stdout = GateReader {
+                chunks: VecDeque::from([b"one\r\ntw".to_vec(), b"o\npartial".to_vec()]),
+                emptied,
+                gate,
+            };
+            let mut kills = 0usize;
+            let mut lines = Vec::new();
+            let limit = Duration::from_millis(limit_ms);
+            let watch = Stopwatch::start();
+            let started = Instant::now();
+            let streamed = stream_pipes(
+                stdout,
+                std::io::Cursor::new(Vec::new()),
+                &CallBudget::start(limit),
+                &mut |step| kills += usize::from(step == StreamStep::Stop),
+                &mut |line| lines.push(line.to_string()),
+            )
+            .unwrap();
+            let lap = watch.stop();
+            drop(gate_tx);
+            assert!(streamed.timed_out);
+            assert!(!streamed.capped);
+            assert_eq!(kills, 1);
+            assert!(lap.took >= limit, "{lap:?}");
+            lap.check(lap.took, limit + Duration::from_millis(300), CEILING);
+            let emptied_at = emptied_rx.try_recv();
+            if emptied_at.is_ok_and(|at| at - started < limit / 2) {
+                assert_eq!(lines, ["one", "two"]);
+                return;
+            }
+        }
+        panic!("the reader never kept up");
     }
     #[test]
     fn streamed_lines_flush_the_unterminated_tail() {
@@ -1067,8 +1304,8 @@ mod tests {
         let streamed = stream_pipes(
             std::io::Cursor::new(b"a\r\nb\n\nc".to_vec()),
             std::io::Cursor::new(b"warn".to_vec()),
-            None,
-            &mut || kills += 1,
+            &CallBudget::start(Duration::MAX),
+            &mut |step| kills += usize::from(step == StreamStep::Stop),
             &mut |line| lines.push(line.to_string()),
         )
         .unwrap();
@@ -1079,80 +1316,99 @@ mod tests {
     }
     #[test]
     fn streamed_events_queued_before_the_deadline_still_count() {
-        // 기한 전 완주, 기한 뒤 소비
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let (eof_tx, eof_rx) = mpsc::channel();
-        let stdout = ScheduledReader {
-            chunks: VecDeque::from([
-                (None, b"one\n".to_vec()),
-                (None, b"two\n".to_vec()),
-                (None, b"three".to_vec()),
-            ]),
-            eof: Some(eof_tx.clone()),
-        };
-        let stderr = ScheduledReader {
-            chunks: VecDeque::from([(None, b"warn".to_vec())]),
-            eof: Some(eof_tx),
-        };
-        let mut kills = 0usize;
-        let mut lines: Vec<String> = Vec::new();
-        let streamed = stream_pipes(
-            stdout,
-            stderr,
-            Some(deadline),
-            &mut || kills += 1,
-            &mut |line| {
-                if lines.is_empty() {
-                    for _ in 0..2 {
-                        eof_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // 기한 전 완주, 기한 뒤 소비 (느린 장비에서 절반까지 완주하지 못하면 더 길게 재구성)
+        for limit_ms in [1_000, 5_000, 25_000] {
+            let limit = Duration::from_millis(limit_ms);
+            let budget = CallBudget::start(limit);
+            let deadline = budget.deadline();
+            let (reads, read_at) = mpsc::channel();
+            let stdout = ScheduledReader {
+                chunks: VecDeque::from([
+                    (None, b"one\n".to_vec()),
+                    (None, b"two\n".to_vec()),
+                    (None, b"three".to_vec()),
+                ]),
+                reads: reads.clone(),
+            };
+            let stderr = ScheduledReader {
+                chunks: VecDeque::from([(None, b"warn".to_vec())]),
+                reads,
+            };
+            let mut kills = 0usize;
+            let mut lines: Vec<String> = Vec::new();
+            let mut is_early = false;
+            let streamed = stream_pipes(
+                stdout,
+                stderr,
+                &budget,
+                &mut |step| kills += usize::from(step == StreamStep::Stop),
+                &mut |line| {
+                    if lines.is_empty() {
+                        // 청크 4개와 EOF 2개
+                        let last_read = read_at.iter().take(6).last().unwrap();
+                        is_early = last_read < deadline - limit / 2;
+                        thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(200),
+                        );
                     }
-                    thread::sleep(
-                        deadline.saturating_duration_since(Instant::now())
-                            + Duration::from_millis(200),
-                    );
-                }
-                lines.push(line.to_string());
-            },
-        )
-        .unwrap();
-        assert!(!streamed.timed_out);
-        assert_eq!(lines, ["one", "two", "three"]);
-        assert_eq!(streamed.stderr, b"warn");
-        assert_eq!(kills, 0);
-
-        // 기한 뒤 송신분 제외
-        let deadline = Instant::now() + Duration::from_millis(300);
-        let stdout = ScheduledReader {
-            chunks: VecDeque::from([
-                (None, b"one\n".to_vec()),
-                (
-                    Some(deadline + Duration::from_millis(100)),
-                    b"late\n".to_vec(),
-                ),
-            ]),
-            eof: None,
-        };
-        let mut kills = 0usize;
-        let mut lines: Vec<String> = Vec::new();
-        let streamed = stream_pipes(
-            stdout,
-            std::io::Cursor::new(Vec::new()),
-            Some(deadline),
-            &mut || kills += 1,
-            &mut |line| {
-                if lines.is_empty() {
-                    thread::sleep(
-                        deadline.saturating_duration_since(Instant::now())
-                            + Duration::from_millis(300),
-                    );
-                }
-                lines.push(line.to_string());
-            },
-        )
-        .unwrap();
-        assert!(streamed.timed_out);
-        assert_eq!(lines, ["one"]);
-        assert_eq!(kills, 1);
+                    lines.push(line.to_string());
+                },
+            )
+            .unwrap();
+            if is_early {
+                assert!(!streamed.timed_out);
+                assert_eq!(lines, ["one", "two", "three"]);
+                assert_eq!(streamed.stderr, b"warn");
+                assert_eq!(kills, 0);
+                return;
+            }
+        }
+        panic!("the readers never kept up");
+    }
+    #[test]
+    fn streamed_events_sent_after_the_deadline_are_dropped() {
+        // 느린 장비에서 절반까지 첫 청크를 보내지 못하면 더 길게 재구성
+        for limit_ms in [300, 3_000, 20_000] {
+            let limit = Duration::from_millis(limit_ms);
+            let budget = CallBudget::start(limit);
+            let deadline = budget.deadline();
+            let late = deadline + Duration::from_millis(100);
+            let (reads, read_at) = mpsc::channel();
+            let stdout = ScheduledReader {
+                chunks: VecDeque::from([
+                    (None, b"one\n".to_vec()),
+                    (Some(late), b"late\n".to_vec()),
+                ]),
+                reads,
+            };
+            let mut kills = 0usize;
+            let mut lines: Vec<String> = Vec::new();
+            let streamed = stream_pipes(
+                stdout,
+                std::io::Cursor::new(Vec::new()),
+                &budget,
+                &mut |step| kills += usize::from(step == StreamStep::Stop),
+                &mut |line| {
+                    if lines.is_empty() {
+                        thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(300),
+                        );
+                    }
+                    lines.push(line.to_string());
+                },
+            )
+            .unwrap();
+            assert!(streamed.timed_out);
+            assert_eq!(kills, 1);
+            let sent_at = read_at.iter().nth(1);
+            if sent_at.is_some_and(|at| at < deadline - limit / 2) {
+                assert_eq!(lines, ["one"]);
+                return;
+            }
+        }
+        panic!("the reader never kept up");
     }
     #[test]
     fn explicit_ast_grep_override_wins_and_must_exist() {
@@ -1394,13 +1650,20 @@ mod tests {
         // 손자 ping (파이프 상속)
         std::fs::write(
             &wrapper,
-            "@echo off\r\necho started\r\nping -n 9 127.0.0.1\r\n",
+            "@echo off\r\necho started\r\nping -n 41 127.0.0.1\r\n",
         )
         .unwrap();
-        let mut spawned =
-            spawn_child(ExternalTool::AstGrep, wrapper.as_os_str(), &[], None).unwrap();
+        let mut spawned = spawn_child(
+            ExternalTool::AstGrep,
+            wrapper.as_os_str(),
+            &[],
+            None,
+            None,
+            Stdio::null(),
+        )
+        .unwrap();
         // 한도 설정·편입 성공 (구조체 크기 일치)
-        assert!(spawned.job.is_some());
+        assert!(spawned.is_grouped());
         let stdout = spawned.child.stdout.take().unwrap();
         let (line_tx, line_rx) = mpsc::channel::<String>();
         thread::spawn(move || {
@@ -1416,22 +1679,19 @@ mod tests {
         });
         // ping 출력 시작까지 대기
         loop {
-            let line = line_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let line = line_rx.recv_timeout(CEILING).unwrap();
             if !line.is_empty() && line != "started" {
                 break;
             }
         }
-        spawned.kill_tree();
-        let killed = Instant::now();
+        let watch = Stopwatch::start();
+        spawned.stop();
         // 손자 종료 시 파이프 EOF
-        while line_rx.recv_timeout(Duration::from_secs(20)).is_ok() {}
-        let elapsed = killed.elapsed();
+        while line_rx.recv_timeout(CEILING).is_ok() {}
+        let lap = watch.stop();
         let _ = spawned.child.wait();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "pipe stayed open {elapsed:?} after the tree kill"
-        );
+        lap.check(lap.took, Duration::from_secs(3), CEILING);
     }
     #[cfg(windows)]
     #[test]

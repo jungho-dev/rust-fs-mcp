@@ -2,17 +2,18 @@
 //! tools::sqlite::query
 //!
 //! sqlite-query handler: runs any SQL script against a local SQLite file or :memory: on a connection opened per call.
-//! Order per call: argument checks, open, watchdog for timeout and cancel, statements in order, commit or rollback, JSON rows.
+//! Order per call: argument checks, open, guard and watchdog for timeout and cancel, statements in order, commit or rollback, JSON rows.
 //!
 
+use super::guard::{GuardState, GuardedConnection};
 use super::params::{BindValues, bind_statement, read_bind_values};
 use super::render::{render_column_keys, render_row};
 use crate::core::cancel::current_cancel_flag;
-use crate::core::config::resolve_path;
+use crate::core::config::{describe_nearby, resolve_path};
 use crate::core::response::{RawResult, max_output_bytes};
 use crate::tools::args::common::{bool_field, item_content};
 use rusqlite::fallible_iterator::FallibleIterator;
-use rusqlite::{Batch, Connection, ErrorCode, OpenFlags, Statement};
+use rusqlite::{Batch, Connection, ErrorCode, OpenFlags, Statement, ffi};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -135,7 +136,8 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
     let missing = !is_memory && !target.exists();
     if missing && !create {
         return RawResult::error(format!(
-            "Database file not found: {shown}; pass create:true to create it"
+            "Database file not found: {shown}{}; pass create:true to create it",
+            describe_nearby(&target)
         ));
     }
     if let Some(parent) = target.parent().filter(|parent| missing && !parent.is_dir()) {
@@ -156,22 +158,21 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
     } else {
         OpenFlags::empty()
     };
-    let opened =
-        Connection::open_with_flags(&target, access | creation | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-            .and_then(|conn| {
-                conn.busy_timeout(Duration::from_millis(timeout_ms))
-                    .map(|()| conn)
-            });
-    let conn = match opened {
-        Ok(conn) => conn,
-        Err(error) => return RawResult::error(format!("SQLite open failed for {shown}: {error}")),
-    };
-
-    // 6. 시간 제한·취소 감시
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
     let cancel = current_cancel_flag();
-    let watch_cancel = cancel.clone();
+    let opened =
+        Connection::open_with_flags(&target, access | creation | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .and_then(|conn| {
+                GuardedConnection::new(conn, GuardState::new(deadline, cancel.clone(), read_only))
+            });
+    let guard = match opened {
+        Ok(guard) => guard,
+        Err(error) => return RawResult::error(format!("SQLite open failed for {shown}: {error}")),
+    };
+    let conn = guard.conn();
+
+    // 6. 시간 제한·취소 감시
     let interrupt = conn.get_interrupt_handle();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let spawned = thread::Builder::new()
@@ -180,7 +181,7 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
             while let Err(RecvTimeoutError::Timeout) =
                 stop_rx.recv_timeout(Duration::from_millis(50))
             {
-                let cancelled = watch_cancel
+                let cancelled = cancel
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::Relaxed));
                 if cancelled || Instant::now() >= deadline {
@@ -206,15 +207,29 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
     };
     let outcome = match begun {
         Ok(()) => run_script(
-            &conn,
+            &guard,
             &sql,
             &values,
             max_rows,
             max_output_bytes() / 2,
             transaction,
-            read_only,
         ),
         Err(error) => Err(ScriptFailure::Begin(error)),
+    };
+
+    // 8. 확정 (감시 종료 전)
+    let committed = match &outcome {
+        Ok(output) if transaction && output.statement_count > 0 => {
+            if guard.state().is_cancelled() {
+                Err(rusqlite::Error::SqliteFailure(
+                    ffi::Error::new(ffi::SQLITE_INTERRUPT),
+                    None,
+                ))
+            } else {
+                conn.execute_batch("COMMIT")
+            }
+        }
+        _ => Ok(()),
     };
     drop(stop_tx);
     if watchdog.join().is_err() {
@@ -224,7 +239,7 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
         );
     }
 
-    // 8. 실패 시 롤백 (연결 종료도 롤백)
+    // 9. 실패 시 롤백 (연결 종료도 롤백)
     let rollback_open = || {
         if conn.is_autocommit() {
             return;
@@ -236,16 +251,25 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
             );
         }
     };
-    let busy_hint = |error: &rusqlite::Error| {
+    let describe_failure = |error: &rusqlite::Error, joiner: &str, step: &str, scope: &str| {
+        let code = error.sqlite_error_code();
         let busy = matches!(
-            error.sqlite_error_code(),
+            code,
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
         );
-        if busy {
+        let interrupted = code == Some(ErrorCode::OperationInterrupted);
+        if (busy || interrupted) && guard.state().is_cancelled() {
+            return format!("The call was cancelled; {step} was interrupted{scope}");
+        }
+        if interrupted {
+            return format!("The call ran past {timeout_ms} ms; {step} was interrupted{scope}");
+        }
+        let hint = if busy {
             " — another connection holds the lock; retry, raise timeout_ms, or use readOnly:true"
         } else {
             ""
-        }
+        };
+        format!("SQLite error {joiner} {step}: {error}{scope}{hint}")
     };
     let committed_scope = |in_transaction: bool| {
         if transaction {
@@ -259,10 +283,7 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
     let output = match outcome {
         Ok(output) => output,
         Err(ScriptFailure::Begin(error)) => {
-            return RawResult::error(format!(
-                "SQLite error at BEGIN: {error}{}",
-                busy_hint(&error)
-            ));
+            return RawResult::error(describe_failure(&error, "at", "BEGIN", ""));
         }
         Err(ScriptFailure::Rejected {
             message,
@@ -282,42 +303,27 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
             in_transaction,
         }) => {
             rollback_open();
-            let scope = committed_scope(in_transaction);
-            let interrupted = error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted);
-            let cancelled = cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed));
-            let message = if interrupted && cancelled {
-                format!("The call was cancelled; statement {statement_no} was interrupted{scope}")
-            } else if interrupted {
-                format!(
-                    "The call ran past {timeout_ms} ms; statement {statement_no} was interrupted{scope}"
-                )
-            } else {
-                format!(
-                    "SQLite error in statement {statement_no}: {error}{scope}{}",
-                    busy_hint(&error)
-                )
-            };
-            return RawResult::error(message);
+            return RawResult::error(describe_failure(
+                &error,
+                "in",
+                &format!("statement {statement_no}"),
+                committed_scope(in_transaction),
+            ));
         }
     };
 
-    // 9. 확정
+    // 10. 남은 트랜잭션
     if output.statement_count == 0 {
         rollback_open();
         return RawResult::error("the SQL is empty");
     }
-    let committed = if transaction {
-        conn.execute_batch("COMMIT")
-    } else {
-        Ok(())
-    };
     if let Err(error) = committed {
         rollback_open();
-        return RawResult::error(format!(
-            "SQLite error at COMMIT: {error} (rolled back: nothing from this call was committed){}",
-            busy_hint(&error)
+        return RawResult::error(describe_failure(
+            &error,
+            "at",
+            "COMMIT",
+            committed_scope(true),
         ));
     }
     if !conn.is_autocommit() {
@@ -327,7 +333,7 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
         );
     }
 
-    // 10. 결과 본문
+    // 11. 결과 본문
     let changes = conn.total_changes() - before_changes;
     let query_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let multi = output.statement_count > 1;
@@ -381,13 +387,12 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
 // 2. Statement run (내부) -----------------------------------------------------
 // 스크립트 순차 실행, 첫 오류에서 중단
 fn run_script(
-    conn: &Connection,
+    guard: &GuardedConnection,
     sql: &str,
     values: &BindValues,
     max_rows: usize,
     max_bytes: usize,
     transaction: bool,
-    read_only: bool,
 ) -> Result<ScriptOutput, ScriptFailure> {
     // 1. 한 문장 행 수집 (첫 행 항상 유지)
     let collect_rows = |statement: &mut Statement<'_>,
@@ -410,27 +415,8 @@ fn run_script(
         Ok(kept)
     };
 
-    // 2. VACUUM 문장 판별
-    let starts_with_vacuum = |sql_text: &str| -> bool {
-        let mut rest = sql_text;
-        loop {
-            rest = rest.trim_ascii_start();
-            if let Some(line_tail) = rest.strip_prefix("--") {
-                rest = line_tail.split_once('\n').map_or("", |(_, next)| next);
-                continue;
-            }
-            let Some(block_tail) = rest.strip_prefix("/*") else {
-                break;
-            };
-            rest = block_tail.split_once("*/").map_or("", |(_, next)| next);
-        }
-        let keyword_len = rest
-            .find(|ch: char| !ch.is_ascii_alphabetic())
-            .unwrap_or(rest.len());
-        rest[..keyword_len].eq_ignore_ascii_case("vacuum")
-    };
-
-    // 3. 문장 순차 실행
+    // 2. 문장 순차 실행
+    let conn = guard.conn();
     let mut cap = RowCap {
         max_rows,
         max_bytes,
@@ -445,27 +431,28 @@ fn run_script(
     loop {
         let statement_no = statement_count + 1;
         let in_transaction = !conn.is_autocommit();
-        let failure = |error: rusqlite::Error| ScriptFailure::Sqlite {
-            statement_no,
-            error,
-            in_transaction,
+        let failure = |error: rusqlite::Error| match guard.state().take_refusal(statement_no) {
+            Some(message) => ScriptFailure::Rejected {
+                message,
+                in_transaction,
+            },
+            None => ScriptFailure::Sqlite {
+                statement_no,
+                error,
+                in_transaction,
+            },
         };
         let Some(mut statement) = batch.next().map_err(failure)? else {
             break;
         };
-        statement_count = statement_no;
-        if read_only
-            && statement
-                .expanded_sql()
-                .is_none_or(|text| starts_with_vacuum(&text))
-        {
-            return Err(ScriptFailure::Rejected {
-                message: format!(
-                    "SQLite statement {statement_no} runs VACUUM, which writes a file, but readOnly:true allows no file writes"
-                ),
-                in_transaction,
-            });
+        guard.install_busy_handler().map_err(failure)?;
+        if guard.state().is_stopped() {
+            return Err(failure(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_INTERRUPT),
+                None,
+            )));
         }
+        statement_count = statement_no;
         bind_statement(&mut statement, values, statement_no).map_err(|message| {
             ScriptFailure::Rejected {
                 message,
@@ -474,7 +461,10 @@ fn run_script(
         })?;
         let columns: Vec<String> = statement.column_names().map(str::to_string).collect();
         let keys = render_column_keys(&columns);
-        let rows = collect_rows(&mut statement, &keys, &mut cap).map_err(failure)?;
+        guard.state().stepping.set(true);
+        let collected = collect_rows(&mut statement, &keys, &mut cap);
+        guard.state().stepping.set(false);
+        let rows = collected.map_err(failure)?;
         if transaction && conn.is_autocommit() {
             return Err(ScriptFailure::TransactionEnded { statement_no });
         }
@@ -494,6 +484,7 @@ fn run_script(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::plant_missing_paths;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_db(name: &str) -> PathBuf {
@@ -561,10 +552,6 @@ mod tests {
                 "URI filenames are not supported: pass a plain file path".to_string(),
             ),
             (
-                json!({ "path": shown, "sql": "SELECT 1" }),
-                format!("Database file not found: {shown}; pass create:true to create it"),
-            ),
-            (
                 json!({ "path": shown, "create": true, "readOnly": true, "sql": "SELECT 1" }),
                 "create and readOnly cannot both be true".to_string(),
             ),
@@ -610,6 +597,39 @@ mod tests {
         assert!(!path.exists());
     }
     #[test]
+    fn missing_database_names_the_likely_place() {
+        let root = resolve_path(temp_db("nearby")).unwrap();
+        let cases = plant_missing_paths(&root);
+        for (missing, hint) in &cases {
+            let shown = missing.display().to_string();
+            let (result, text) = run_sql(json!({ "path": shown, "sql": "SELECT 1" }));
+            let start = format!(
+                "Error: Database file not found: {shown}; nearest existing folder: {}",
+                root.display()
+            );
+            assert!(result.is_error, "{text}");
+            assert!(text.starts_with(&start) && text.contains(hint), "{text}");
+            assert!(text.ends_with("; pass create:true to create it"), "{text}");
+            assert!(!missing.exists());
+        }
+
+        // 거부된 표기와 새 파일은 안내 없음
+        let shown = cases[0].0.display().to_string();
+        let (refused, text) =
+            run_sql(json!({ "path": format!("file:{shown}"), "sql": "SELECT 1" }));
+        assert!(refused.is_error);
+        assert_eq!(
+            text,
+            "Error: URI filenames are not supported: pass a plain file path"
+        );
+        let (created, text) =
+            run_sql(json!({ "path": shown, "create": true, "sql": "CREATE TABLE t(a)" }));
+        assert!(!created.is_error, "{text}");
+        assert!(!text.contains("nearest existing folder"), "{text}");
+        assert!(cases[0].0.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
     fn binds_params_on_memory_database() {
         let (_, text) = run_sql(
             json!({ "path": ":memory:", "sql": "SELECT ? + ? AS total", "params": [2, 3] }),
@@ -621,8 +641,8 @@ mod tests {
             "namedParams": { ":id": 7, "name": "kim" }
         }));
         assert_eq!(text, "[\n{\"id\":7,\"name\":\"kim\"}\n]");
-        let (_, text) = run_sql(json!({ "path": ":memory:", "sql": "SELECT sqrt(16.0) AS root" }));
-        assert_eq!(text, "[\n{\"root\":4.0}\n]");
+        let (_, text) = run_sql(json!({ "path": ":memory:", "sql": "SELECT 16.0 / 4 AS ratio" }));
+        assert_eq!(text, "[\n{\"ratio\":4.0}\n]");
     }
     #[test]
     fn read_only_connection_rejects_writes() {

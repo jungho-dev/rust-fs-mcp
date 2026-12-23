@@ -5,9 +5,12 @@
 //! A `None` reply sends nothing for that command; the server runs until the client closes.
 //!
 
+use crate::core::call::budget::loopback::accept_client;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 // 1. Fake Redis server --------------------------------------------------------
 pub(crate) fn spawn_fake_redis(
@@ -35,7 +38,7 @@ pub(crate) fn spawn_fake_redis(
         };
 
         // 2. 수신 기록 및 응답 재생
-        let (stream, _) = listener.accept().unwrap();
+        let stream = accept_client(&listener).expect("no client connected");
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
         let mut replies = replies.into_iter();
@@ -51,4 +54,38 @@ pub(crate) fn spawn_fake_redis(
         commands
     });
     (port, server)
+}
+// 응답 없는 서버 (첫 명령 수신 신호, 연결이 닫히면 채널 종료)
+pub(crate) fn spawn_silent_redis() -> (u16, mpsc::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (command_tx, commands) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stream = accept_client(&listener).expect("no client connected");
+        let mut command = [0u8; 256];
+        while matches!(stream.read(&mut command), Ok(read) if read > 0) {
+            let _ = command_tx.send(());
+        }
+    });
+    (port, commands)
+}
+// 첫 명령 뒤 100 ms 당 1바이트 응답 (300초 분량)
+pub(crate) fn spawn_trickling_redis() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut stream = accept_client(&listener).expect("no client connected");
+        let mut command = [0u8; 256];
+        // 명령 없이 끝난 연결
+        if !matches!(stream.read(&mut command), Ok(read) if read > 0) {
+            return;
+        }
+        for byte in format!("$3000\r\n{}\r\n", "a".repeat(3_000)).bytes() {
+            if stream.write_all(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    port
 }

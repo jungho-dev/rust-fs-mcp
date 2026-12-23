@@ -1,15 +1,14 @@
 //! connection.rs
 //! core::sql::connection
 //!
-//! MySQL connection over plain TCP: connect, accessors, I/O timeout, and close (`COM_QUIT` on drop).
+//! MySQL connection over plain TCP: connect, accessors, call budget, and close (`COM_QUIT` on drop).
 //! An `Io` or `Protocol` error, a truncated result, or a refused request leaves the connection not reusable.
 //!
 
 use super::error::MysqlError;
 use super::types::ConnectOptions;
-use std::io::{self, BufReader, ErrorKind, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use crate::core::call::budget::{BudgetedStream, CallBudget};
+use std::io::BufReader;
 
 pub(super) const COM_QUIT: u8 = 0x01;
 const READ_BUFFER_BYTES: usize = 64 * 1024;
@@ -17,7 +16,7 @@ const READ_BUFFER_BYTES: usize = 64 * 1024;
 // 1. Connection ---------------------------------------------------------------
 #[derive(Debug)]
 pub struct Connection {
-    pub(super) reader: BufReader<TcpStream>,
+    pub(super) reader: BufReader<BudgetedStream>,
     // 다음 패킷 순번
     pub(super) sequence: u8,
     pub(super) server_version: String,
@@ -29,24 +28,12 @@ pub struct Connection {
 impl Connection {
     pub fn connect(options: &ConnectOptions) -> Result<Connection, MysqlError> {
         // 1. TCP 연결
-        let mut stream = None;
-        let mut last_error =
-            io::Error::new(ErrorKind::AddrNotAvailable, "host resolved to no address");
-        for address in (options.host.as_str(), options.port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&address, options.connect_timeout) {
-                Ok(connected) => {
-                    stream = Some(connected);
-                    break;
-                }
-                Err(error) => last_error = error,
-            }
-        }
-        let Some(stream) = stream else {
-            return Err(MysqlError::Io(last_error));
-        };
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(options.io_timeout))?;
-        stream.set_write_timeout(Some(options.io_timeout))?;
+        let stream = BudgetedStream::connect(
+            &options.host,
+            options.port,
+            options.connect_timeout,
+            &options.budget,
+        )?;
         let mut connection = Connection {
             reader: BufReader::with_capacity(READ_BUFFER_BYTES, stream),
             sequence: 0,
@@ -68,15 +55,9 @@ impl Connection {
     pub fn connection_id(&self) -> u32 {
         self.connection_id
     }
-    pub fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), MysqlError> {
-        let stream = self.reader.get_ref();
-        let applied = stream
-            .set_read_timeout(Some(timeout))
-            .and_then(|()| stream.set_write_timeout(Some(timeout)));
-        if applied.is_err() {
-            self.reusable = false;
-        }
-        applied.map_err(MysqlError::Io)
+    // 재사용 연결의 새 호출 예산
+    pub fn set_budget(&mut self, budget: CallBudget) {
+        self.reader.get_mut().set_budget(budget);
     }
     pub fn is_reusable(&self) -> bool {
         self.reusable
@@ -89,14 +70,14 @@ impl Connection {
     pub(super) fn send_quit(&mut self) {
         if !self.quit_sent {
             self.quit_sent = true;
-            let _ = self.reader.get_mut().write_all(&[1, 0, 0, 0, COM_QUIT]);
+            let _ = self.reader.get_ref().send_once(&[1, 0, 0, 0, COM_QUIT]);
         }
     }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
         self.send_quit();
-        let _ = self.reader.get_mut().shutdown(Shutdown::Both);
+        let _ = self.reader.get_ref().shutdown();
     }
 }
 #[cfg(test)]
@@ -113,6 +94,7 @@ mod tests {
     use super::super::types::column_type;
     use super::super::types::{ColumnMeta, FLAG_BINARY, StatementOutcome, StatementSummary};
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn connects_and_reads_statements() {
@@ -203,9 +185,7 @@ mod tests {
 
         // 1. 무응답 서버 읽기 시간 초과
         let mut connection = Connection::connect(&options).unwrap();
-        connection
-            .set_io_timeout(Duration::from_millis(200))
-            .unwrap();
+        connection.set_budget(CallBudget::start(Duration::from_millis(200)));
         let error = connection
             .run_statement("SELECT SLEEP(9)", &UNLIMITED)
             .unwrap_err();

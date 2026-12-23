@@ -2,16 +2,18 @@
 //! tools::fs::read
 //!
 //! file-read handler: text windows, legacy encodings, directories, images, binaries, and isUrl reads.
+//! An isUrl response without readable text (non-2xx, challenge, binary, empty) is an error.
 //!
 
 use super::convert::{image_to_webp, parse_pages, pdf_text};
 use super::shared::{OpenFailure, open_regular_file, read_items, usize_field, window_line_count};
 use crate::core::args_ref::read_text_slice;
 use crate::core::batch::{BatchItem, READ_PLAN, create_batch_response, run_batch_parallel};
-use crate::core::config::ensure_path_allowed;
+use crate::core::config::describe_nearby;
 use crate::core::encoding::{decode_bytes, looks_utf16};
 use crate::core::response::RawResult;
-use crate::tools::args::common::{bool_field, char_byte_index};
+use crate::core::web::{DumpMode, FetchOptions, FetchedPage, binary_body, http_fetch, render_html};
+use crate::tools::args::common::{bool_field, char_byte_index, readable_path};
 use base64::{Engine as _, engine::general_purpose};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
@@ -23,6 +25,8 @@ use std::path::Path;
 const NATIVE_IMAGE_MAX_BYTES: usize = 5_000_000;
 // 호출 1건의 이미지 원본 합계 상한: base64 약 12 MB 로 클라이언트 stdio 한 줄 한도(16 MiB) 아래를 유지
 const IMAGE_CALL_MAX_BYTES: usize = 9_000_000;
+// isUrl 오류에 싣는 본문 앞부분 글자 수
+const URL_SNIPPET_CHARS: usize = 600;
 
 enum SliceRead {
     Text {
@@ -131,7 +135,7 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
         return RawResult::error("path must be a string");
     };
 
-    let path = match ensure_path_allowed(path) {
+    let path = match readable_path(path) {
         Ok(path) => path,
         Err(error) => return RawResult::error(error),
     };
@@ -144,7 +148,11 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
             );
         }
         Err(OpenFailure::Missing) => {
-            return RawResult::error(format!("Path does not exist: {}", path.display()));
+            return RawResult::error(format!(
+                "Path does not exist: {}{}",
+                path.display(),
+                describe_nearby(&path)
+            ));
         }
         Err(OpenFailure::Directory) => return read_directory(&path),
         Err(OpenFailure::Unreadable(error)) => {
@@ -414,20 +422,20 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
 
     RawResult::structured(body, structured)
 }
-// isUrl now routes through core::web: TLS-capable (HTTPS works), SSRF-guarded, and body-capped.
+// isUrl routes through core::web: TLS-capable (HTTPS works), SSRF-guarded, and body-capped.
+// Only a 2xx text body is a result; anything else is an error that names the next step.
 fn read_url_item(item: &Value) -> RawResult {
     let Some(url) = item.get("path").and_then(Value::as_str) else {
         return RawResult::error("path must be a URL string");
     };
 
-    let page = match crate::core::web::http_fetch(
-        url,
-        &crate::core::web::FetchOptions::default(),
-        false,
-    ) {
+    let page = match http_fetch(url, &FetchOptions::default(), false) {
         Ok(page) => page,
         Err(error) => return RawResult::error(error),
     };
+    if let Some(problem) = url_page_problem(&page) {
+        return RawResult::error(problem);
+    }
     let content = page.body_text();
     let offset = usize_field(item, "offset", 0);
     let sliced = slice_chars(
@@ -449,6 +457,56 @@ fn read_url_item(item: &Value) -> RawResult {
         structured["offset"] = json!(offset);
     }
     RawResult::structured(format!("{url}:\n{sliced}"), structured)
+}
+// 읽을 글이 없는 응답의 원인과 다음 행동 (정상 글이면 None)
+fn url_page_problem(page: &FetchedPage) -> Option<String> {
+    let origin = format!("HTTP {} from {}", page.status, page.final_url);
+    let binary = binary_body(&page.content_type, &page.body);
+    if page.challenge.is_some() || !(200..300).contains(&page.status) {
+        let mut text = origin;
+        if let Some(label) = page.challenge {
+            text.push_str(&format!("\nBlocked by: {label}"));
+        }
+        text.push_str(match (page.status, page.challenge) {
+            (_, Some(_)) => {
+                "\nHint: retry with web-fetch, which also tries alternate sources."
+            }
+            (401, None) => "\nHint: the resource requires authentication.",
+            (403 | 429 | 503, None) => {
+                "\nHint: likely a bot filter or rate limit; retry with web-fetch, which also tries alternate sources."
+            }
+            _ => "",
+        });
+        if binary.is_none() {
+            let body = page.body_text();
+            let readable = if page.is_html() {
+                render_html(DumpMode::Text, &body, None).unwrap_or_default()
+            } else {
+                body
+            };
+            let readable = readable.trim();
+            let snippet = &readable[..char_byte_index(readable, URL_SNIPPET_CHARS)];
+            if !snippet.is_empty() {
+                let mark = if snippet.len() < readable.len() {
+                    "…"
+                } else {
+                    ""
+                };
+                text.push_str(&format!("\nBody snippet:\n{snippet}{mark}"));
+            }
+        }
+        return Some(text);
+    }
+    if let Some(kind) = binary {
+        return Some(format!(
+            "{origin} is {kind} ({} bytes, {}), not text; save it with download-to-file, then open it with file-read",
+            page.body.len(),
+            page.content_type
+        ));
+    }
+    page.body_text().trim().is_empty().then(|| {
+        format!("{origin} has nothing to read: the body is empty; check the URL, or retry with web-fetch and another userAgent")
+    })
 }
 fn read_directory(path: &Path) -> RawResult {
     let entries = match fs::read_dir(path) {
@@ -698,6 +756,22 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
+    fn missing_file_names_the_closest_entries() {
+        let dir = make_temp_dir("rust-fs-mcp-read-missing");
+        std::fs::write(dir.join("report-final.md"), "x").unwrap();
+        let missing = dir.join("report.md").display().to_string();
+        let result = read_item(&json!({ "path": missing }), false);
+        assert!(result.is_error);
+        assert_eq!(
+            result.content[0]["text"],
+            format!(
+                "Error: Path does not exist: {missing}; nearest existing folder: {}; closest entries: report-final.md",
+                dir.display()
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
     fn read_honors_item_level_allow_missing() {
         let missing = std::env::current_dir()
             .unwrap()
@@ -720,5 +794,97 @@ mod tests {
         assert!(!result.is_error, "{result:?}");
         let text = serde_json::to_string(&result.content).unwrap();
         assert!(text.contains("hello"), "{text}");
+    }
+    #[test]
+    fn url_reads_without_text_are_errors_with_a_next_step() {
+        let long_page = format!(
+            "<html><body><p>No such page</p>{}</body></html>",
+            "x".repeat(900)
+        );
+        let cases: [(&str, &str, &str, &[&str]); 7] = [
+            (
+                "404 Not Found",
+                "text/html",
+                &long_page,
+                &[
+                    "HTTP 404 from http://",
+                    "\nBody snippet:\nNo such page",
+                    "…",
+                ],
+            ),
+            (
+                "503 Service Unavailable",
+                "text/plain",
+                "busy",
+                &["HTTP 503", "web-fetch", "busy"],
+            ),
+            (
+                "401 Unauthorized",
+                "text/plain",
+                "",
+                &["HTTP 401", "requires authentication"],
+            ),
+            (
+                "500 Internal Server Error",
+                "image/png",
+                "\u{1}\0\0",
+                &["HTTP 500"],
+            ),
+            (
+                "200 OK",
+                "application/pdf",
+                "%PDF-1.7\n1 0 obj",
+                &[
+                    "HTTP 200",
+                    "is a PDF document (16 bytes, application/pdf)",
+                    "download-to-file",
+                ],
+            ),
+            (
+                "200 OK",
+                "application/octet-stream",
+                "MZ\0\u{1}\0",
+                &["is binary data (5 bytes", "download-to-file"],
+            ),
+            (
+                "200 OK",
+                "text/html",
+                " \n",
+                &["HTTP 200", "the body is empty", "web-fetch"],
+            ),
+        ];
+        for (status, content_type, body, expected) in cases {
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (url, server) = crate::core::web::serve_loopback_http(0, move |_| response);
+            let result = read_item(&json!({ "path": url, "isUrl": true }), false);
+            server.join().unwrap();
+            let text = result.content[0]["text"].as_str().unwrap();
+            assert!(result.is_error, "{status} {content_type}: {text}");
+            for part in expected {
+                assert!(text.contains(part), "{part:?} is missing in {text}");
+            }
+            assert!(!text.contains('\0') && text.len() < 1_000, "{text}");
+        }
+    }
+    #[test]
+    fn url_challenge_page_with_200_is_an_error() {
+        let (url, server) = crate::core::web::serve_loopback_http(0, |_| {
+            let body = "<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={}</script></body></html>";
+            format!(
+                "HTTP/1.1 200 OK\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let result = read_item(&json!({ "path": url, "isUrl": true }), false);
+        server.join().unwrap();
+        let text = result.content[0]["text"].as_str().unwrap();
+        assert!(result.is_error, "{text}");
+        assert!(
+            text.contains("Blocked by: ") && text.contains("web-fetch"),
+            "{text}"
+        );
     }
 }

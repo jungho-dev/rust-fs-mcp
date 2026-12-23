@@ -17,6 +17,7 @@ use super::http::DEFAULT_USER_AGENT;
 pub(super) enum Profile {
     Chrome148,
     Chrome149,
+    Safari26,
 }
 impl Profile {
     pub(super) fn parse(raw: &str) -> Self {
@@ -29,18 +30,21 @@ impl Profile {
         match self {
             Self::Chrome148 => Self::Chrome149,
             Self::Chrome149 => Self::Chrome148,
+            Self::Safari26 => Self::Chrome149,
         }
     }
     pub(super) fn util(self) -> UtilProfile {
         match self {
             Self::Chrome148 => UtilProfile::Chrome148,
             Self::Chrome149 => UtilProfile::Chrome149,
+            Self::Safari26 => UtilProfile::Safari26_4,
         }
     }
     pub(super) fn key(self) -> &'static str {
         match self {
             Self::Chrome148 => "chrome148",
             Self::Chrome149 => "chrome149",
+            Self::Safari26 => "safari26",
         }
     }
 }
@@ -58,7 +62,7 @@ pub(super) struct ResolvedHeaders {
     pub profile: Profile,
 }
 
-// 커스텀 UA가 아는 Chrome 메이저와 맞으면 그 프로필 힌트를 유지하고,
+// 커스텀 UA가 아는 Chrome 메이저나 Safari 26과 맞으면 그 프로필 힌트를 유지하고,
 // 아니면 클라이언트 힌트 세 헤더를 지운다.
 pub(super) fn resolve_headers(
     profile: Profile,
@@ -86,7 +90,7 @@ pub(super) fn resolve_headers(
     let matched = match chrome_major(agent) {
         Some(148) => Some(Profile::Chrome148),
         Some(149) => Some(Profile::Chrome149),
-        _ => None,
+        _ => is_desktop_safari26(agent).then_some(Profile::Safari26),
     };
     if let Some(matched) = matched {
         let mut resolved = ResolvedHeaders {
@@ -123,6 +127,11 @@ fn chrome_major(agent: &str) -> Option<u16> {
     }
     digits.parse::<u16>().ok()
 }
+fn is_desktop_safari26(agent: &str) -> bool {
+    agent.starts_with("Mozilla/5.0 (Macintosh;")
+        && agent.contains(" Version/26.")
+        && agent.contains(" Safari/")
+}
 pub(super) fn profile_headers(profile: Profile) -> ResolvedHeaders {
     ResolvedHeaders {
         headers: base_headers(profile).clone(),
@@ -132,11 +141,13 @@ pub(super) fn profile_headers(profile: Profile) -> ResolvedHeaders {
 }
 static BASE_CHROME148: OnceLock<HeaderMap> = OnceLock::new();
 static BASE_CHROME149: OnceLock<HeaderMap> = OnceLock::new();
+static BASE_SAFARI26: OnceLock<HeaderMap> = OnceLock::new();
 
 fn base_headers(profile: Profile) -> &'static HeaderMap {
     let bucket = match profile {
         Profile::Chrome148 => &BASE_CHROME148,
         Profile::Chrome149 => &BASE_CHROME149,
+        Profile::Safari26 => &BASE_SAFARI26,
     };
     bucket.get_or_init(|| {
         let emulation = UtilEmulation::builder()
@@ -152,6 +163,7 @@ fn base_headers(profile: Profile) -> &'static HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::web::fallback::SECOND_USER_AGENT;
 
     #[test]
     fn profile_headers_match_chrome_major_hints() {
@@ -346,6 +358,32 @@ mod tests {
                 .unwrap(),
             "\"Windows\""
         );
+    }
+    #[test]
+    fn second_identity_is_a_coherent_safari() {
+        let resolved = resolve_headers(Profile::Chrome149, Some(SECOND_USER_AGENT)).unwrap();
+        assert_eq!(
+            resolved.source,
+            HeaderSource::CustomMatched(Profile::Safari26)
+        );
+        assert_eq!(resolved.profile, Profile::Safari26);
+        let base_agent = base_headers(Profile::Safari26).get("user-agent").unwrap();
+        assert_eq!(base_agent, SECOND_USER_AGENT);
+        assert_eq!(resolved.headers.get("user-agent").unwrap(), base_agent);
+        assert!(
+            resolved
+                .headers
+                .keys()
+                .all(|key| !key.as_str().starts_with("sec-ch-ua"))
+        );
+        // iPhone Safari와 다른 메이저는 데스크톱 Safari 26으로 보지 않는다
+        for agent in [
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+        ] {
+            let resolved = resolve_headers(Profile::Chrome149, Some(agent)).unwrap();
+            assert_eq!(resolved.source, HeaderSource::CustomUnmatched, "{agent}");
+        }
     }
     #[test]
     fn rejects_user_agent_header_injection() {

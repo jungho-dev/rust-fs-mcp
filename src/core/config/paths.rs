@@ -7,6 +7,7 @@
 //! (fixed runtime model - the MCP host owns permissioning).
 //!
 
+use super::nearby::describe_nearby;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -41,7 +42,11 @@ pub fn ensure_path_allowed(path: impl AsRef<Path>) -> Result<PathBuf, String> {
 pub fn existing_path(path: impl AsRef<Path>) -> Result<PathBuf, String> {
     let resolved = ensure_path_allowed(path)?;
     if !resolved.exists() {
-        return Err(format!("Path does not exist: {}", resolved.display()));
+        return Err(format!(
+            "Path does not exist: {}{}",
+            resolved.display(),
+            describe_nearby(&resolved)
+        ));
     }
     Ok(resolved)
 }
@@ -139,9 +144,36 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     }
     normalized
 }
+// 2. Test fixture -------------------------------------------------------------
+// Missing paths below root with the hint part each must show: near name, moved item, nothing similar.
+#[cfg(test)]
+pub fn plant_missing_paths(root: &Path) -> [(PathBuf, String); 3] {
+    let archive = root.join("archive");
+    fs::create_dir_all(&archive).unwrap();
+    fs::write(archive.join("plan.md"), "x").unwrap();
+    fs::write(root.join("report-final.md"), "x").unwrap();
+    for index in 1..=6 {
+        fs::write(root.join(format!("a{index}.txt")), "x").unwrap();
+    }
+    [
+        (
+            root.join("report.md"),
+            "; closest entries: report-final.md".to_string(),
+        ),
+        (
+            root.join("plan.md"),
+            format!("; same name at: {}", archive.join("plan.md").display()),
+        ),
+        (
+            root.join("zzzz"),
+            "; no similar name among 8 entries".to_string(),
+        ),
+    ]
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process;
 
     #[test]
     fn resolves_relative_path() {
@@ -177,5 +209,24 @@ mod tests {
         // 상대 경로 유지
         let relative = resolve_path("\"name\"").unwrap();
         assert!(relative.to_string_lossy().ends_with("\"name\""));
+    }
+    #[test]
+    fn existing_path_names_the_likely_place() {
+        let root = env::temp_dir().join(format!("rust-fs-mcp-existing-{}", process::id()));
+        let root = resolve_path(root).unwrap();
+        for (missing, hint) in plant_missing_paths(&root) {
+            let error = existing_path(&missing).unwrap_err();
+            let start = format!(
+                "Path does not exist: {}; nearest existing folder: {}",
+                missing.display(),
+                root.display()
+            );
+            assert!(
+                error.starts_with(&start) && error.contains(&hint),
+                "{error}"
+            );
+        }
+        assert_eq!(existing_path(&root).unwrap(), root);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

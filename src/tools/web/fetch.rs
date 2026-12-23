@@ -2,17 +2,31 @@
 //! tools::web::fetch
 //!
 //! web-fetch handler: native HTTPS fetch, bot-challenge fallback sources, dump rendering,
-//! char-window paging, and 4xx/5xx errors.
+//! char-window paging over recently rendered pages, and errors for every response that carries
+//! no readable content (non-2xx, challenge, login wall, binary, empty). A nearly empty page that
+//! could not be completed carries a note.
 //!
 
 use super::{fetch_options, opt_bool, opt_str, opt_u64};
 use crate::core::batch::{FETCH_PLAN, create_batch_response, run_batch_parallel};
+use crate::core::cancel::{current_cancel_flag, enter_cancel_scope};
 use crate::core::response::RawResult;
 use crate::core::web::{
-    DumpMode, FetchOptions, FetchedPage, fetch_alternate, http_fetch, parse_dump, render_html,
+    AlternatePage, DumpMode, FetchOptions, FetchWatch, FetchedPage, LOGIN_WALL, binary_body,
+    empty_render_reason, fetch_alternate, finish_page, http_fetch, is_script_shell, parse_dump,
+    render_html, sanitize_detail, thin_page_note,
 };
 use crate::tools::args::common::char_byte_index;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// offset 페이징용 렌더 결과 보관 한도
+const PAGE_CACHE_TTL: Duration = Duration::from_secs(300);
+const PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+static PAGE_CACHE: Mutex<VecDeque<CachedPage>> = Mutex::new(VecDeque::new());
 
 // 1. web-fetch (TIER-1 native HTTPS) ------------------------------------------
 // 렌더 결과 페이징 창 (문자 단위)
@@ -21,6 +35,36 @@ struct PageWindow {
     offset: u64,
     max_chars: Option<u64>,
     fallback: bool,
+}
+
+// 다운로드 옵션과 무관하게 같은 렌더 결과를 가리키는 키
+#[derive(Clone, PartialEq, Eq)]
+struct PageKey {
+    url: String,
+    mode: DumpMode,
+    user_agent: String,
+    fallback: bool,
+}
+struct RenderedPage {
+    text: String,
+    final_url: String,
+    status: u16,
+    content_type: String,
+    bytes: usize,
+    alternate: Option<AlternateSource>,
+    note: Option<String>,
+}
+struct AlternateSource {
+    via: String,
+    source_url: String,
+    // 순환 이동으로 끝난 원 요청은 상태 없음
+    origin_status: Option<u16>,
+    origin_blocked_by: Option<&'static str>,
+}
+struct CachedPage {
+    key: PageKey,
+    page: Arc<RenderedPage>,
+    stored: Instant,
 }
 
 pub fn handle_web_fetch(args: &Value) -> RawResult {
@@ -77,66 +121,47 @@ fn fetch_one(
         opts.user_agent = value.to_string();
     }
 
-    let page = match http_fetch(url, &opts, allow_private) {
-        Ok(page) => page,
-        Err(error) => return RawResult::error(error),
-    };
-    // 봇 챌린지·403/429/503은 Wayback snapshot으로 재시도하고,
-    // 성공하면 출처 라벨을, 실패하면 소스별 실패 사유를 결과에 싣는다.
-    let blocked_status = page.status;
-    let blocked_by = page.challenge;
-    let blocked = blocked_by.is_some() || matches!(blocked_status, 403 | 429 | 503);
-    let fallback = opt_bool(item, "fallback", window.fallback);
-    let mut alternate_source: Option<(String, String)> = None;
-    let mut fallback_failures: Vec<String> = Vec::new();
-    let page = if blocked && fallback {
-        match fetch_alternate(url, &opts, allow_private) {
-            Ok(alternate) => {
-                alternate_source = Some((alternate.via, alternate.source_url));
-                alternate.page
-            }
-            Err(failures) => {
-                fallback_failures = failures;
-                page
-            }
-        }
-    } else {
-        page
-    };
-    let rendered = match render_page(&page, mode) {
-        Ok(rendered) => rendered,
-        Err(error) => {
-            if page.status >= 400 {
-                return RawResult::error(http_failure_text(&page, "", &fallback_failures));
-            }
-            return RawResult::error(error);
-        }
-    };
-    // 4xx/5xx·챌린지 본문을 정상 텍스트로 흘리면 에이전트가 차단 페이지를 콘텐츠로 오인한다.
-    // 상태·차단 판정·스니펫·대체 소스 시도·다음 행동을 한 에러 메시지에 묶는다.
-    if page.status >= 400 || page.challenge.is_some() {
-        return RawResult::error(http_failure_text(&page, &rendered, &fallback_failures));
-    }
-
     let offset = opt_u64(item, "offset").unwrap_or(window.offset) as usize;
     let max_chars = opt_u64(item, "maxChars")
         .or(window.max_chars)
         .map(|value| value as usize);
+    let key = PageKey {
+        url: url.to_string(),
+        mode,
+        user_agent: opts.user_agent.clone(),
+        fallback: opt_bool(item, "fallback", window.fallback),
+    };
+    let cached = (offset > 0).then(|| cached_page(&key)).flatten();
+    let page = match cached {
+        Some(page) => page,
+        None => match load_page(&key, &opts, allow_private) {
+            Ok(page) => store_page(key, page),
+            Err(error) => return RawResult::error(error),
+        },
+    };
+
+    let rendered = page.text.as_str();
     let total_chars = rendered.chars().count();
-    let start = char_byte_index(&rendered, offset);
+    let start = char_byte_index(rendered, offset);
     let end = max_chars.map_or(rendered.len(), |count| {
         start + char_byte_index(&rendered[start..], count)
     });
     let page_text = &rendered[start..end];
     let returned_chars = page_text.chars().count();
-    let mut body = match &alternate_source {
-        Some((via, _)) => {
-            let gate = blocked_by
+    let mut body = match &page.alternate {
+        Some(source) => {
+            let gate = source
+                .origin_blocked_by
                 .map(|label| format!(": {label}"))
                 .unwrap_or_default();
+            let origin = source
+                .origin_status
+                .map_or("redirected in a loop".to_string(), |status| {
+                    format!("returned HTTP {status}{gate}")
+                });
             format!(
-                "{} (via {via}; origin returned HTTP {blocked_status}{gate}):\n{page_text}",
-                page.final_url
+                "{} (via {}; origin {origin}):\n{page_text}",
+                page.final_url, source.via
             )
         }
         None => format!("{}:\n{}", page.final_url, page_text),
@@ -147,51 +172,205 @@ fn fetch_one(
             "\n[more: next offset={next} of {total_chars} chars]"
         ));
     }
+    if offset >= total_chars {
+        body.push_str(&format!(
+            "[end: offset={offset} is past the last of {total_chars} chars]"
+        ));
+    }
+    if let Some(note) = &page.note {
+        body.push_str(&format!("\n{note}"));
+    }
     let mut structured = json!({
         "url": url,
         "finalUrl": page.final_url,
         "status": page.status,
         "contentType": page.content_type,
-        "bytes": page.body.len(),
+        "bytes": page.bytes,
         "dump": dump_str,
         "totalChars": total_chars
     });
     if offset > 0 {
         structured["offset"] = json!(offset);
     }
-    if let Some((via, source_url)) = alternate_source {
-        structured["via"] = json!(via);
-        structured["sourceUrl"] = json!(source_url);
-        structured["originStatus"] = json!(blocked_status);
-        if let Some(label) = blocked_by {
+    if let Some(note) = &page.note {
+        structured["note"] = json!(note);
+    }
+    if let Some(source) = &page.alternate {
+        structured["via"] = json!(source.via);
+        structured["sourceUrl"] = json!(source.source_url);
+        structured["originStatus"] = json!(source.origin_status);
+        if let Some(label) = source.origin_blocked_by {
             structured["originBlockedBy"] = json!(label);
         }
     }
     RawResult::structured(body, structured)
 }
 
-// Non-HTML bodies (JSON, plain text) cannot be extracted, so they pass through as raw text.
-fn render_page(page: &FetchedPage, mode: DumpMode) -> Result<String, String> {
-    if matches!(mode, DumpMode::Html) {
-        return Ok(page.body_text());
+// 2. Page loading -------------------------------------------------------------
+// 원 응답과 대체 소스가 timeoutMs 하나를 나눠 쓴다.
+fn load_page(
+    key: &PageKey,
+    opts: &FetchOptions,
+    allow_private: bool,
+) -> Result<RenderedPage, String> {
+    let started = Instant::now();
+    let time_left = || FetchOptions {
+        timeout_ms: opts
+            .timeout_ms
+            .saturating_sub(started.elapsed().as_millis() as u64),
+        ..opts.clone()
+    };
+    let origin = match http_fetch(&key.url, opts, allow_private) {
+        Ok(page) => page,
+        // 쿠키 점검의 순환 이동은 다른 신원이나 브라우저로 끝날 수 있음
+        Err(error) if key.fallback && error.contains("Too many HTTP redirects") => {
+            return load_alternate(&key.url, &time_left(), allow_private)
+                .and_then(|alternate| render_alternate(alternate, key.mode, None))
+                .map_err(|failures| {
+                    format!("{error}\nFallback tried:\n- {}", failures.join("\n- "))
+                });
+        }
+        Err(error) => return Err(error),
+    };
+
+    // 봇 챌린지·로그인 이동·403/429/503은 대체 소스로 재시도하고,
+    // 성공하면 출처 라벨을, 실패하면 소스별 실패 사유를 결과에 싣는다.
+    let is_refused = origin.challenge.is_some() || matches!(origin.status, 403 | 429 | 503);
+    if key.fallback && is_refused {
+        // 읽을 수 없는 대체본은 실패 사유가 되고, 원 응답 오류가 결과로 남는다.
+        return load_alternate(&key.url, &time_left(), allow_private)
+            .and_then(|alternate| render_alternate(alternate, key.mode, Some(&origin)))
+            .or_else(|failures| render_page(&origin, key.mode, None, &failures));
     }
-    let body = page.body_text();
-    if page.is_html() {
-        render_html(mode, &body, Some(&page.final_url))
-    } else {
-        Ok(body)
+
+    // 글이 없는 스크립트 껍데기는 완성본으로, 완성하지 못하면 원 응답에 안내를 붙임
+    let is_shell = key.mode != DumpMode::Html && is_script_shell(&origin);
+    if key.fallback && is_shell {
+        let (shell, limits) = (origin.clone(), time_left());
+        let finished = run_watched(&time_left(), move || {
+            finish_page(&shell, &limits, allow_private)
+        });
+        let finished = finished
+            .ok()
+            .flatten()
+            .map(|page| render_alternate(page, key.mode, Some(&origin)));
+        if let Some(Ok(page)) = finished {
+            return Ok(page);
+        }
     }
+    let mut page = render_page(&origin, key.mode, None, &[])?;
+    page.note = is_shell.then(|| thin_page_note(&origin, false)).flatten();
+    Ok(page)
+}
+fn render_alternate(
+    alternate: AlternatePage,
+    mode: DumpMode,
+    origin: Option<&FetchedPage>,
+) -> Result<RenderedPage, Vec<String>> {
+    let source = AlternateSource {
+        via: alternate.via,
+        source_url: alternate.source_url,
+        origin_status: origin.map(|page| page.status),
+        origin_blocked_by: origin.and_then(|page| page.challenge),
+    };
+    let mut page =
+        render_page(&alternate.page, mode, Some(source), &[]).map_err(|error| vec![error])?;
+    if mode != DumpMode::Html {
+        page.note = thin_page_note(&alternate.page, true);
+    }
+    Ok(page)
+}
+fn load_alternate(
+    url: &str,
+    opts: &FetchOptions,
+    allow_private: bool,
+) -> Result<AlternatePage, Vec<String>> {
+    let (target, limits) = (url.to_string(), opts.clone());
+    run_watched(opts, move || {
+        fetch_alternate(&target, &limits, allow_private)
+    })
+    .unwrap_or_else(|error| Err(vec![error]))
+}
+// 별도 스레드라 그 안의 어떤 블로킹(DNS 포함)도 제한 시간·취소를 넘겨 호출자를 붙잡지 못한다.
+fn run_watched<T: Send + 'static>(
+    opts: &FetchOptions,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let watch = FetchWatch::start(opts.timeout_ms);
+    let (sender, inbox) = mpsc::sync_channel(1);
+    let cancel = current_cancel_flag();
+    thread::Builder::new()
+        .name("web-fallback".to_string())
+        .spawn(move || {
+            let _scope = enter_cancel_scope(cancel);
+            let _ = sender.send(work());
+        })
+        .map_err(|error| format!("Failed to start the fallback thread: {error}"))?;
+    watch.receive(&inbox)
 }
 
-// 4xx/5xx 에러 텍스트: 상태코드 + 차단 판정 + 봇차단/인증 힌트 + 대체 소스 시도 + 본문 스니펫.
-fn http_failure_text(page: &FetchedPage, rendered: &str, fallback_failures: &[String]) -> String {
-    let mut text = format!("HTTP {} from {}", page.status, page.final_url);
-    if let Some(label) = page.challenge {
-        text.push_str(&format!(
-            "\nBlocked by: {label} (a browser-only JavaScript/cookie check this client cannot pass)."
+// 읽을 수 있는 2xx 본문만 결과가 되고, 나머지는 원인·다음 행동을 담은 오류가 된다.
+// Non-HTML bodies (JSON, plain text) cannot be extracted, so they pass through as raw text.
+fn render_page(
+    page: &FetchedPage,
+    mode: DumpMode,
+    alternate: Option<AlternateSource>,
+    fallback_failures: &[String],
+) -> Result<RenderedPage, String> {
+    let binary = binary_body(&page.content_type, &page.body);
+    let body = match binary {
+        Some(_) => String::new(),
+        None => page.body_text(),
+    };
+    let mode = if page.is_html() { mode } else { DumpMode::Html };
+    let base = Some(page.final_url.as_str());
+    let failed = page.challenge.is_some() || !(200..300).contains(&page.status);
+    let rendered = render_html(mode, &body, base);
+    if failed {
+        let snippet = rendered.unwrap_or_default();
+        return Err(http_failure_text(page, &snippet, fallback_failures));
+    }
+    let origin = format!(
+        "HTTP {} from {}",
+        page.status,
+        sanitize_detail(&page.final_url)
+    );
+    if let Some(kind) = binary {
+        return Err(format!(
+            "{origin} is {kind} ({} bytes, {}), not text; save it with download-to-file, then open it with file-read",
+            page.body.len(),
+            page.content_type
         ));
     }
+    let text = rendered?;
+    if let Some(reason) = empty_render_reason(mode, &body, &text, base) {
+        return Err(format!("{origin} has nothing to read: {reason}"));
+    }
+    Ok(RenderedPage {
+        text,
+        final_url: page.final_url.clone(),
+        status: page.status,
+        content_type: page.content_type.clone(),
+        bytes: page.body.len(),
+        alternate,
+        note: None,
+    })
+}
+
+// non-2xx 에러 텍스트: 상태코드 + 차단 판정 + 봇차단/인증 힌트 + 대체 소스 시도 + 본문 스니펫.
+fn http_failure_text(page: &FetchedPage, rendered: &str, fallback_failures: &[String]) -> String {
+    let mut text = format!(
+        "HTTP {} from {}",
+        page.status,
+        sanitize_detail(&page.final_url)
+    );
+    if let Some(label) = page.challenge {
+        text.push_str(&format!("\nBlocked by: {label}."));
+    }
     let hint = match (page.status, page.challenge) {
+        (_, Some(LOGIN_WALL)) => {
+            "\nHint: the site sent this request to its login page, so the requested page was not read; use the site's API or another public URL. To read the login page itself, fetch the address above."
+        }
         (_, Some(_)) | (403 | 429 | 503, None) => {
             "\nHint: likely a bot filter or rate limit; fetch the site's official API or raw source URL instead (REST/JSON API, raw.githubusercontent.com, package registry)."
         }
@@ -214,6 +393,35 @@ fn http_failure_text(page: &FetchedPage, rendered: &str, fallback_failures: &[St
         text.push_str(&format!("\nBody snippet:\n{snippet}"));
     }
     text
+}
+
+// 3. Rendered page cache ------------------------------------------------------
+fn cached_page(key: &PageKey) -> Option<Arc<RenderedPage>> {
+    let mut cache = PAGE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|entry| entry.stored.elapsed() < PAGE_CACHE_TTL);
+    let entry = cache.iter().find(|entry| entry.key == *key)?;
+    Some(entry.page.clone())
+}
+// 오래된 항목부터 밀어내 전체 바이트를 한도 안에 둔다.
+fn store_page(key: PageKey, page: RenderedPage) -> Arc<RenderedPage> {
+    let page = Arc::new(page);
+    if page.text.len() > PAGE_CACHE_BYTES {
+        return page;
+    }
+    let mut cache = PAGE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|entry| entry.key != key && entry.stored.elapsed() < PAGE_CACHE_TTL);
+    cache.push_back(CachedPage {
+        key,
+        page: page.clone(),
+        stored: Instant::now(),
+    });
+    let mut held: usize = cache.iter().map(|entry| entry.page.text.len()).sum();
+    while held > PAGE_CACHE_BYTES
+        && let Some(evicted) = cache.pop_front()
+    {
+        held -= evicted.page.text.len();
+    }
+    page
 }
 
 #[cfg(test)]
@@ -362,7 +570,10 @@ mod tests {
             assert_eq!(outcomes[index]["ok"], true, "{dump}");
         }
         let text = result.content[0]["text"].as_str().unwrap_or_default();
-        assert!(text.contains("[deep](/x)\n\ntail"), "markdown");
+        assert!(
+            text.contains("[deep](https://ex.com/x)\n\ntail"),
+            "markdown"
+        );
         assert!(text.contains("https://ex.com/x"), "links");
     }
 }

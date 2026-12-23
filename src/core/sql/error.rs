@@ -2,7 +2,7 @@
 //! core::sql::error
 //!
 //! Error type of the MySQL client: socket, server-reported, protocol, and authentication failures.
-//! `is_timeout` marks a read or write that ran past the connection's I/O timeout.
+//! `is_timeout` marks a connect, read, or write that ran past the call budget.
 //!
 
 use std::fmt;

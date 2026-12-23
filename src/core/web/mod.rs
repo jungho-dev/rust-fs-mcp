@@ -2,12 +2,18 @@
 //! core::web::mod
 //!
 //! Web layer: the SSRF-guarded HTTP client, bot-challenge detection, fallback sources for
-//! challenged pages, search-engine backends, and the dependency-free HTML converters.
+//! challenged pages (second identity, headless browser, archive), search-engine backends, and the dependency-free HTML converters.
 //! The http, challenge, fallback, and search items stay reachable as core::web::<item> through glob re-exports.
 //!
 
+mod browser;
 mod challenge;
+mod devtools;
+mod dom;
+mod entities;
 mod fallback;
+mod gate;
+mod host_memory;
 pub mod html;
 mod http;
 #[cfg(feature = "web-wreq")]

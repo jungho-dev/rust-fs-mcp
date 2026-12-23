@@ -4,22 +4,28 @@
 //! JSON-RPC processing loop over stdin / stdout one line at a time.
 //! Routes the initialize, ping, logging/setLevel, tools/list, tools/call, resources/list, and resources/templates/list methods.
 //! initialize records the client host (core::client), sends no instructions, and logs one stderr line.
+//! Batch arrays are answered only after negotiating 2025-03-26; other invalid messages get -32600.
+//! Past the limit of running calls, further calls wait in a bounded queue while the reader keeps reading cancels and the end of input.
+//! After stdin closes, running calls get a grace period, then a cancel; only calls that write files are waited out.
 //! tools/list responses splice the pre-serialized catalog bytes straight into the envelope.
 //!
 
-use crate::core::cancel::{CancelRegistration, cancel_request};
-use crate::core::cancel::{enter_cancel_scope, register_request};
+use crate::core::cancel::{CancelRegistration, active_tools, cancel_active_requests};
+use crate::core::cancel::{cancel_request, enter_cancel_scope, register_request};
 use crate::core::client::record_client;
-use crate::protocol::catalog::wire_tools_json;
+use crate::protocol::catalog::{tool_catalog, wire_tools_json};
 use crate::tools::dispatch_tool_call;
 use crate::tools::redis::close_idle_redis_session;
 use crate::tools::sql::close_idle_session;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 
 // RFC 5424 로그 레벨
 const LOG_LEVELS: &[&str] = &[
@@ -35,6 +41,8 @@ const LOG_LEVELS: &[&str] = &[
 // MCP 버전 협상: 아는 버전이면 에코, 모르는 버전이면 서버가 지원하는 최신 버전을 제안한다.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
+// 배열 수신이 필수인 유일한 버전 (2025-06-18 에서 제거)
+const BATCH_PROTOCOL_VERSION: &str = "2025-03-26";
 
 // 응답 분류: tools/list는 사전 직렬화된 카탈로그 바이트를 그대로 쓰고(재직렬화 0),
 // 나머지는 기존처럼 Value 응답을 직렬화한다.
@@ -42,21 +50,164 @@ enum LineReply {
     Full(Value),
     CachedToolsList(Value),
 }
+impl LineReply {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Full(response) => response,
+            Self::CachedToolsList(id) => {
+                let tools: Value = serde_json::from_str(wire_tools_json())
+                    .unwrap_or_else(|_| json!({ "tools": [] }));
+                success_response(id, tools)
+            }
+        }
+    }
+}
 // 1. Run server ---------------------------------------------------------------
 // tools/call은 요청별 워커 스레드로 디스패치해 느린 도구(web-fetch, 대형 검색, git)가
 // 다른 요청을 막지 않는다. 응답 쓰기는 공유 뮤텍스로 직렬화하고(JSON-RPC는 id 매칭이라
 // 순서 무관), 가베운 메서드(initialize, tools/list 등)는 기존처럼 인라인 즉답한다.
 type SharedWriter = Arc<Mutex<io::BufWriter<io::Stdout>>>;
 const MAX_INFLIGHT_CALLS: usize = 64;
+// 실행 자리를 기다리는 호출 상한 (넘으면 바로 거절)
+const MAX_WAITING_CALLS: usize = 256;
+const MAX_WAITING_BYTES: usize = 64 * 1024 * 1024;
+const SERVER_BUSY: i64 = -32000;
 // 상주 디스패치 워커 수: 요청당 thread::spawn(~130µs 실측)을 짧은 호출에서 제거한다.
 // 워커가 전부 장기 작업(web-fetch, git 등)에 점유되면 spawn으로 폴백해 동시성을 유지한다.
 const DISPATCH_WORKERS: usize = 4;
 // 응답 한 줄 상한: Claude Code 는 16 MiB 넘는 stdout 한 줄을 받으면 연결을 끊는다
 const WIRE_LINE_MAX_BYTES: usize = 15 * 1024 * 1024;
+// 재사용할 요청 줄 버퍼 용량 상한
+const LINE_BUFFER_KEEP_BYTES: usize = 1024 * 1024;
+// stdin 종료 뒤 유예와 취소 대기: 합계는 MCP SDK 강제 종료 시점(2초) 미만
+const EOF_GRACE: Duration = Duration::from_millis(1_000);
+const CANCEL_WAIT: Duration = Duration::from_millis(700);
+const WRITE_POLL: Duration = Duration::from_millis(20);
+// 쓰기 도구 중 도중 종료에도 기존 데이터가 남는 것 (저널, 서버 측 실행, 임시 파일)
+const EXIT_SAFE_TOOLS: [&str; 3] = ["sqlite-query", "redis-command", "download-to-file"];
 
-struct InFlight {
-    count: Mutex<usize>,
+#[derive(Default)]
+pub(super) struct InFlight {
+    slots: Mutex<CallSlots>,
     done: Condvar,
+}
+#[derive(Default)]
+struct CallSlots {
+    running: usize,
+    // running 이 상한일 때만 채워지는 대기열
+    waiting: VecDeque<ToolJob>,
+    waiting_bytes: usize,
+}
+// 실행 자리 요청 결과
+enum Admission {
+    Run(ToolJob),
+    Queued,
+    Refused(ToolJob),
+}
+impl InFlight {
+    #[cfg(test)]
+    pub(super) fn start_one(&self) {
+        self.lock_slots().running += 1;
+    }
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        self.lock_slots().running == 0
+    }
+    fn lock_slots(&self) -> MutexGuard<'_, CallSlots> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    fn admit(&self, job: ToolJob) -> Admission {
+        let mut slots = self.lock_slots();
+        if slots.running < MAX_INFLIGHT_CALLS {
+            slots.running += 1;
+            return Admission::Run(job);
+        }
+        // 큰 요청 하나는 빈 대기열에 허용
+        let has_room = slots.waiting.is_empty()
+            || (slots.waiting.len() < MAX_WAITING_CALLS
+                && slots.waiting_bytes + job.bytes <= MAX_WAITING_BYTES);
+        if !has_room {
+            return Admission::Refused(job);
+        }
+        slots.waiting_bytes += job.bytes;
+        slots.waiting.push_back(job);
+        Admission::Queued
+    }
+    // 끝난 호출의 자리를 다음 대기 호출에 넘기거나 반납
+    pub(super) fn finish_one(&self) -> Option<ToolJob> {
+        let mut slots = self.lock_slots();
+        if let Some(job) = slots.waiting.pop_front() {
+            slots.waiting_bytes -= job.bytes;
+            return Some(job);
+        }
+        slots.running -= 1;
+        if slots.running == 0 {
+            self.done.notify_all();
+        }
+        None
+    }
+    // 취소된 대기 호출 제거 (배열 응답을 쓸 수 있는 drop 은 잠금 밖)
+    fn drop_cancelled(&self) {
+        let mut slots = self.lock_slots();
+        let (cancelled, waiting): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut slots.waiting)
+            .into_iter()
+            .partition(|job| job.registration.is_cancelled());
+        slots.waiting_bytes = waiting.iter().map(|job| job.bytes).sum();
+        slots.waiting = waiting;
+        drop(slots);
+        drop(cancelled);
+    }
+}
+// 배열 요청 1건의 응답 모음: 마지막 소유자가 놓을 때 한 줄로 내보낸다
+struct BatchReplies {
+    writer: SharedWriter,
+    replies: Mutex<Vec<Value>>,
+}
+impl BatchReplies {
+    fn push_reply(&self, reply: LineReply) {
+        self.replies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(reply.into_value());
+    }
+}
+impl Drop for BatchReplies {
+    fn drop(&mut self) {
+        let replies = std::mem::take(
+            self.replies
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        // 알림뿐이거나 전부 취소된 배열은 무응답
+        if !replies.is_empty() {
+            // 쓰기 실패(stdout 닫힘)는 종료 국면
+            let _ = write_reply(&self.writer, LineReply::Full(Value::Array(replies)));
+        }
+    }
+}
+pub(super) struct ToolJob {
+    request: Value,
+    // 요청 줄에서 차지한 크기
+    bytes: usize,
+    registration: CancelRegistration,
+    // 배열 원소인 경우
+    batch: Option<Arc<BatchReplies>>,
+}
+impl ToolJob {
+    // 취소 알림은 같은 reader 스레드가 다음 줄에서 읽으므로, 디스패치 전 등록이면 놓치지 않는다
+    fn register(request: Value, bytes: usize, batch: Option<Arc<BatchReplies>>) -> Self {
+        let id = request.get("id").unwrap_or(&Value::Null);
+        let tool = request["params"]["name"].as_str().unwrap_or("");
+        let registration = register_request(id, tool);
+        Self {
+            request,
+            bytes,
+            registration,
+            batch,
+        }
+    }
 }
 pub fn run() -> Result<(), String> {
     let stdin = io::stdin();
@@ -67,13 +218,10 @@ pub fn run() -> Result<(), String> {
     let mut reader = stdin.lock();
     // 요청 줄 버퍼는 프로세스 수명 동안 재사용(줄마다 String 할당 제거, 용량 유지).
     let mut line = String::new();
-    let in_flight = Arc::new(InFlight {
-        count: Mutex::new(0),
-        done: Condvar::new(),
-    });
+    let in_flight = Arc::new(InFlight::default());
     // 상주 워커는 단일 Receiver를 뮤텍스로 나눠 잡고, idle 카운터로 "지금 받을 수 있는
     // 워커가 있는지"를 디스패처에 알린다. 채널은 run 종료 시 drop되어 워커를 회수한다.
-    let (call_tx, call_rx) = mpsc::channel::<(Value, CancelRegistration)>();
+    let (call_tx, call_rx) = mpsc::channel::<ToolJob>();
     let call_rx = Arc::new(Mutex::new(call_rx));
     let idle_workers = Arc::new(AtomicUsize::new(0));
     for _ in 0..DISPATCH_WORKERS {
@@ -91,72 +239,189 @@ pub fn run() -> Result<(), String> {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .recv();
-                    let Ok((request, registration)) = received else {
+                    let Ok(job) = received else {
                         break;
                     };
-                    answer_tool_call(request, registration, &worker_writer);
-                    finish_in_flight(&worker_flight);
+                    answer_calls(job, &worker_writer, &worker_flight);
                 }
             });
     }
-    loop {
+    let mut session = ProtocolSession::default();
+    // 쓰기 실패(stdout 닫힘)도 stdin 종료와 같은 마무리를 거친다
+    let outcome = loop {
+        if line.capacity() > LINE_BUFFER_KEEP_BYTES {
+            line = String::new();
+        }
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) => break,
+            Ok(0) => break Ok(()),
             Ok(_) => {}
             // 비 UTF-8 입력 한 줄은 서버를 죽이지 않고 파스 에러로 응답 후 계속 처리.
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 let response =
                     error_response(Value::Null, -32700, &format!("Parse error: {error}"));
-                write_reply(&writer, LineReply::Full(response))?;
+                if let Err(error) = write_reply(&writer, LineReply::Full(response)) {
+                    break Err(error);
+                }
                 continue;
             }
-            Err(_) => break,
+            Err(_) => break Ok(()),
         }
         if line.trim().is_empty() {
             continue;
         }
-        match classify_line(&line) {
-            Inbound::Ignore => {}
-            Inbound::Reply(reply) => write_reply(&writer, reply)?,
+        let written = match session.classify_line(&line) {
+            Inbound::Ignore => Ok(()),
+            Inbound::Cancel => {
+                in_flight.drop_cancelled();
+                Ok(())
+            }
+            Inbound::Reply(reply) => write_reply(&writer, reply),
             Inbound::ToolCall(request) => {
-                dispatch_tool_request(request, &writer, &in_flight, &call_tx, &idle_workers)
+                let job = ToolJob::register(request, line.len(), None);
+                dispatch_tool_job(job, &writer, &in_flight, &call_tx, &idle_workers);
+                Ok(())
+            }
+            Inbound::Batch(messages) => {
+                let batch = Arc::new(BatchReplies {
+                    writer: Arc::clone(&writer),
+                    replies: Mutex::new(Vec::new()),
+                });
+                let member_bytes = line.len() / messages.len().max(1);
+                for message in messages {
+                    match classify_batch_member(message) {
+                        Inbound::Reply(reply) => batch.push_reply(reply),
+                        Inbound::ToolCall(request) => {
+                            let batch = Some(Arc::clone(&batch));
+                            let job = ToolJob::register(request, member_bytes, batch);
+                            dispatch_tool_job(job, &writer, &in_flight, &call_tx, &idle_workers);
+                        }
+                        Inbound::Cancel => in_flight.drop_cancelled(),
+                        Inbound::Ignore | Inbound::Batch(_) => {}
+                    }
+                }
+                Ok(())
+            }
+        };
+        if let Err(error) = written {
+            break Err(error);
+        }
+    };
+    drain_running_calls(&in_flight);
+    close_idle_session();
+    close_idle_redis_session();
+    outcome
+}
+// 1-0. stdin 종료 뒤 마무리: 유예, 전체 취소, 파일 쓰기 도구만 완료 대기 ------
+pub(super) fn drain_running_calls(in_flight: &InFlight) {
+    let is_drained = |limit: Duration| {
+        let (slots, _) = in_flight
+            .done
+            .wait_timeout_while(in_flight.lock_slots(), limit, |slots| slots.running > 0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slots.running == 0
+    };
+    if is_drained(EOF_GRACE) {
+        return;
+    }
+    let _ = writeln!(
+        io::stderr().lock(),
+        "rust-fs-mcp: stdin closed, cancelling running calls: {}",
+        active_tools().join(", ")
+    );
+    cancel_active_requests();
+    // 시작 전 쓰기 도구는 완료를 기다리지 않음
+    in_flight.drop_cancelled();
+    if is_drained(CANCEL_WAIT) {
+        return;
+    }
+    // 반쯤 쓴 파일 방지 (읽기 도구와 도중 종료가 안전한 쓰기 도구 제외)
+    let catalog = tool_catalog();
+    let is_writer = |name: &String| {
+        !EXIT_SAFE_TOOLS.contains(&name.as_str())
+            && catalog.iter().any(|tool| {
+                tool["name"] == name.as_str() && tool["annotations"]["readOnlyHint"] == false
+            })
+    };
+    while active_tools().iter().any(is_writer) && !is_drained(WRITE_POLL) {}
+}
+// 1-1. 인바운드 분류: tools/call만 워커로, 나머지는 인라인 즉답 ---------------
+enum Inbound {
+    Ignore,
+    // 취소 플래그 반영 완료
+    Cancel,
+    Reply(LineReply),
+    ToolCall(Value),
+    Batch(Vec<Value>),
+}
+#[derive(Default)]
+struct ProtocolSession {
+    // initialize 에서 배열 지원 버전을 협상한 경우
+    accepts_batches: bool,
+}
+impl ProtocolSession {
+    fn classify_line(&mut self, line: &str) -> Inbound {
+        let message: Value = match serde_json::from_str(line) {
+            Ok(message) => message,
+            Err(error) => {
+                return Inbound::Reply(LineReply::Full(error_response(
+                    Value::Null,
+                    -32700,
+                    &format!("Parse error: {error}"),
+                )));
+            }
+        };
+        match message {
+            Value::Array(messages) if self.accepts_batches && !messages.is_empty() => {
+                Inbound::Batch(messages)
+            }
+            Value::Array(messages) => {
+                let reason = if messages.is_empty() {
+                    "empty batch".to_string()
+                } else {
+                    format!("batches need protocol version {BATCH_PROTOCOL_VERSION}")
+                };
+                refuse_message(Value::Null, &reason)
+            }
+            request => {
+                if request["method"] == "initialize" {
+                    self.accepts_batches = negotiate_version(&request) == BATCH_PROTOCOL_VERSION;
+                }
+                classify_message(request)
             }
         }
     }
-    // EOF 후에도 진행 중인 tools/call 응답이 모두 나갈 때까지 기다린다.
-    let mut count = in_flight
-        .count
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    while *count > 0 {
-        count = in_flight
-            .done
-            .wait(count)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+}
+fn classify_batch_member(message: Value) -> Inbound {
+    if message["method"] == "initialize" {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        return refuse_message(id, "initialize must not be part of a batch");
     }
-    drop(count);
-    close_idle_session();
-    close_idle_redis_session();
-    Ok(())
+    classify_message(message)
 }
-// 1-0. 인바운드 분류: tools/call만 워커로, 나머지는 인라인 즉답 ---------------
-enum Inbound {
-    Ignore,
-    Reply(LineReply),
-    ToolCall(Value),
+fn refuse_message(id: Value, reason: &str) -> Inbound {
+    let message = format!("Invalid Request: {reason}");
+    Inbound::Reply(LineReply::Full(error_response(id, -32600, &message)))
 }
-fn classify_line(line: &str) -> Inbound {
-    let request: Value = match serde_json::from_str(line) {
-        Ok(value) => value,
-        Err(error) => {
-            return Inbound::Reply(LineReply::Full(error_response(
-                Value::Null,
-                -32700,
-                &format!("Parse error: {error}"),
-            )));
-        }
-    };
+fn classify_message(request: Value) -> Inbound {
+    // 형식 검사: 응답 메시지는 무시한다(서버는 요청을 보내지 않고, 오류에 오류로 답하면 순환한다).
+    if !request.is_object() {
+        return refuse_message(Value::Null, "a message must be an object");
+    }
+    let id = request.get("id").cloned();
+    if matches!(
+        id,
+        Some(Value::Object(_) | Value::Array(_) | Value::Bool(_))
+    ) {
+        return refuse_message(Value::Null, "id must be a string or a number");
+    }
+    let is_response = request.get("result").is_some() || request.get("error").is_some();
+    if request.get("method").is_none() && is_response {
+        return Inbound::Ignore;
+    }
+    if !request["method"].is_string() {
+        return refuse_message(id.unwrap_or(Value::Null), "method must be a string");
+    }
     // 알림(notification)은 id 없는 request. 응답 금지(JSON-RPC 2.0). id 있는 request는 반드시 응답.
     // notifications/cancelled 는 진행 중 tools/call 의 취소 플래그를 켠다(MCP cancellation).
     let is_notification = request.get("id").is_none();
@@ -164,6 +429,7 @@ fn classify_line(line: &str) -> Inbound {
         && request.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
     {
         cancel_request(&request["params"]["requestId"]);
+        return Inbound::Cancel;
     }
     if is_notification {
         return Inbound::Ignore;
@@ -173,93 +439,90 @@ fn classify_line(line: &str) -> Inbound {
     }
     Inbound::Reply(handle_request_reply(request))
 }
-fn dispatch_tool_request(
-    request: Value,
+fn dispatch_tool_job(
+    job: ToolJob,
     writer: &SharedWriter,
     in_flight: &Arc<InFlight>,
-    call_tx: &mpsc::Sender<(Value, CancelRegistration)>,
+    call_tx: &mpsc::Sender<ToolJob>,
     idle_workers: &Arc<AtomicUsize>,
 ) {
-    // 취소 알림은 같은 reader 스레드가 다음 줄에서 읽으므로, 디스패치 전 등록이면 놓치지 않는다.
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
-    let registration = register_request(&id);
-    // 폭주 방어: 동시 tools/call이 상한이면 인라인 처리로 자연 백프레셔.
-    {
-        let mut count = in_flight
-            .count
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *count >= MAX_INFLIGHT_CALLS {
-            drop(count);
-            answer_tool_call(request, registration, writer);
+    // 상한이면 대기열로 보내 reader 가 취소와 입력 종료를 계속 읽는다
+    let job = match in_flight.admit(job) {
+        Admission::Run(job) => job,
+        Admission::Queued => return,
+        Admission::Refused(job) => {
+            let id = job.request.get("id").cloned().unwrap_or(Value::Null);
+            let message = format!(
+                "Server busy: {MAX_INFLIGHT_CALLS} calls are running and the waiting queue is full; retry after some calls finish"
+            );
+            let reply = LineReply::Full(error_response(id, SERVER_BUSY, &message));
+            deliver_reply(reply, job.batch.as_deref(), writer);
             return;
         }
-        *count += 1;
-    }
+    };
     // 유휴 상주 워커가 있으면 채널로(스폰 없음), 전부 바쁘면 spawn으로 동시성 유지.
     // 슬롯을 원자적으로 선점해 유휴 워커 수보다 많은 요청이 채널에 쌓이지 않게 한다.
-    // fetch_update는 Rust 1.99+에서 deprecated, 대체 try_update는 MSRV 1.88에 없어 CAS 루프로 쓴다.
-    let mut idle = idle_workers.load(Ordering::Acquire);
-    let has_idle_worker = loop {
-        let Some(next_idle) = idle.checked_sub(1) else {
-            break false;
-        };
-        match idle_workers.compare_exchange_weak(
-            idle,
-            next_idle,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break true,
-            Err(current) => idle = current,
-        }
-    };
-    let (request, registration) = if has_idle_worker {
-        match call_tx.send((request, registration)) {
+    let has_idle_worker = idle_workers
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |idle| {
+            idle.checked_sub(1)
+        })
+        .is_ok();
+    let job = if has_idle_worker {
+        match call_tx.send(job) {
             Ok(()) => return,
             Err(mpsc::SendError(job)) => job,
         }
     } else {
-        (request, registration)
+        job
     };
+    let id = job.request.get("id").cloned().unwrap_or(Value::Null);
+    let batch = job.batch.clone();
     let job_writer = Arc::clone(writer);
     let job_flight = Arc::clone(in_flight);
     let spawned = thread::Builder::new()
         .name("fs-mcp-call".to_string())
         .spawn(move || {
-            answer_tool_call(request, registration, &job_writer);
-            finish_in_flight(&job_flight);
+            answer_calls(job, &job_writer, &job_flight);
         });
     if spawned.is_err() {
-        // 스레드 생성 실패(극한 자원 고갈) 시 카운터 원복 후 에러 응답으로 행 방지.
-        finish_in_flight(in_flight);
+        // 스레드 생성 실패(극한 자원 고갈) 시 자리 반납 후 에러 응답으로 행 방지.
+        // 대기열은 이 reader 만 채우고 자리가 있으면 비어 있어 이어받을 호출이 없음
+        drop(in_flight.finish_one());
         let response = error_response(id, -32603, "Failed to spawn tool worker");
-        let _ = write_reply(writer, LineReply::Full(response));
+        deliver_reply(LineReply::Full(response), batch.as_deref(), writer);
+    }
+}
+// 호출 1건과 그 자리를 이어받은 대기 호출
+fn answer_calls(job: ToolJob, writer: &SharedWriter, in_flight: &InFlight) {
+    let mut next = Some(job);
+    while let Some(job) = next {
+        answer_tool_call(job, writer);
+        next = in_flight.finish_one();
     }
 }
 // tools/call 1건 처리: 요청의 취소 플래그를 스레드 범위에 올리고, 취소된 요청은 응답하지 않는다
 // (MCP: receiver SHOULD NOT send a response for a cancelled request). 등록은 응답 뒤 해제된다.
-fn answer_tool_call(request: Value, registration: CancelRegistration, writer: &SharedWriter) {
-    let scope = enter_cancel_scope(Some(registration.flag()));
-    let reply = handle_request_reply(request);
-    drop(scope);
-    if registration.is_cancelled() {
+fn answer_tool_call(job: ToolJob, writer: &SharedWriter) {
+    // 시작 전 취소
+    if job.registration.is_cancelled() {
         return;
     }
-    // 워커의 쓰기 실패(stdout 닫힘)는 종료 국면이므로 무시한다.
-    let _ = write_reply(writer, reply);
+    let scope = enter_cancel_scope(Some(job.registration.flag()));
+    let reply = handle_request_reply(job.request);
+    drop(scope);
+    if job.registration.is_cancelled() {
+        return;
+    }
+    deliver_reply(reply, job.batch.as_deref(), writer);
 }
-fn finish_in_flight(in_flight: &InFlight) {
-    let mut count = in_flight
-        .count
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *count -= 1;
-    if *count == 0 {
-        in_flight.done.notify_all();
+fn deliver_reply(reply: LineReply, batch: Option<&BatchReplies>, writer: &SharedWriter) {
+    match batch {
+        Some(batch) => batch.push_reply(reply),
+        // 워커의 쓰기 실패(stdout 닫힘)는 종료 국면이므로 무시한다.
+        None => drop(write_reply(writer, reply)),
     }
 }
-// 1-1. 응답 1건 직렬화·flush: 직렬화(100KB당 ~70µs 실측)는 락 밖 버퍼에서 끝내고,
+// 1-2. 응답 1건 직렬화·flush: 직렬화(100KB당 ~70µs 실측)는 락 밖 버퍼에서 끝내고,
 // 공유 라이터 잠금은 완성된 바이트의 write_all+flush 동안만 잡는다(병렬 응답 경합 제거).
 fn write_reply(writer: &SharedWriter, reply: LineReply) -> Result<(), String> {
     let buffer = encode_reply(reply)?;
@@ -288,17 +551,32 @@ fn encode_reply(reply: LineReply) -> Result<Vec<u8>, String> {
 
     let size = buffer.len();
     eprintln!("rust-fs-mcp: oversize response dropped bytes={size} limit={WIRE_LINE_MAX_BYTES}");
-    let message = format!(
-        "Response of {size} bytes exceeds the {WIRE_LINE_MAX_BYTES}-byte stdio line limit and was dropped to keep the connection open; request fewer or smaller items per call."
-    );
-    let replacement = json!({
-      "jsonrpc": "2.0",
-      "id": response["id"],
-      "result": {
-        "content": [{ "type": "text", "text": message }],
-        "isError": true
-      }
-    });
+    let build_replacement = |id: &Value, size: usize| {
+        let message = format!(
+            "Response of {size} bytes exceeds the {WIRE_LINE_MAX_BYTES}-byte stdio line limit and was dropped to keep the connection open; request fewer or smaller items per call."
+        );
+        json!({
+          "jsonrpc": "2.0",
+          "id": id,
+          "result": {
+            "content": [{ "type": "text", "text": message }],
+            "isError": true
+          }
+        })
+    };
+    // 배열은 균등 몫을 넘는 원소만 교체
+    let replacement = match response {
+        Value::Array(mut replies) => {
+            let share = WIRE_LINE_MAX_BYTES / replies.len().max(1);
+            for reply in &mut replies {
+                if reply.to_string().len() >= share {
+                    *reply = build_replacement(&reply["id"], size);
+                }
+            }
+            Value::Array(replies)
+        }
+        single => build_replacement(&single["id"], size),
+    };
     buffer.clear();
     encode_response(&mut buffer, &replacement)?;
     Ok(buffer)
@@ -308,7 +586,7 @@ fn encode_response(buffer: &mut Vec<u8>, response: &Value) -> Result<(), String>
     buffer.push(b'\n');
     Ok(())
 }
-// 1-2. tools/list 원시 카탈로그 스플라이스 ------------------------------------
+// 1-3. tools/list 원시 카탈로그 스플라이스 ------------------------------------
 fn encode_tools_list(buffer: &mut Vec<u8>, id: &Value) -> Result<(), String> {
     buffer.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
     serde_json::to_writer(&mut *buffer, id).map_err(|error| error.to_string())?;
@@ -319,14 +597,35 @@ fn encode_tools_list(buffer: &mut Vec<u8>, id: &Value) -> Result<(), String> {
 }
 // 2. Handle protocol line -----------------------------------------------------
 // 동기 경로(테스트·임베더)와 워커 경로가 같은 classify/handle을 공유한다.
-fn handle_line_reply(line: &str) -> Option<LineReply> {
-    match classify_line(line) {
-        Inbound::Ignore => None,
-        Inbound::Reply(reply) => Some(reply),
-        Inbound::ToolCall(request) => Some(handle_request_reply(request)),
+fn answer_inline(message: Inbound) -> Option<Value> {
+    match message {
+        Inbound::Ignore | Inbound::Cancel => None,
+        Inbound::Reply(reply) => Some(reply.into_value()),
+        Inbound::ToolCall(request) => Some(handle_request_reply(request).into_value()),
+        Inbound::Batch(messages) => {
+            let replies: Vec<Value> = messages
+                .into_iter()
+                .filter_map(|message| answer_inline(classify_batch_member(message)))
+                .collect();
+            (!replies.is_empty()).then_some(Value::Array(replies))
+        }
     }
 }
+// panic한 호출도 응답으로 마무리 (panic 문구는 stderr 전용)
 fn handle_request_reply(request: Value) -> LineReply {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let subject = match request["params"]["name"].as_str() {
+        Some(tool) => format!("Tool {tool}"),
+        None => "The request".to_string(),
+    };
+    catch_unwind(AssertUnwindSafe(|| build_reply(request))).unwrap_or_else(|_| {
+        let message = format!(
+            "{subject} stopped on an internal error (a panic; details are in the server's stderr). The server is still running. Anything the call changed before that point is not undone, so check it before retrying"
+        );
+        LineReply::Full(error_response(id, -32603, &message))
+    })
+}
+fn build_reply(request: Value) -> LineReply {
     // method 를 owned 로 뽑아 request 참조와 분리한다: tools/call 분기에서 request 를
     // owned 로 그대로 넘겨 call_tool_result 의 arguments clone 을 없앤다.
     let method = request
@@ -377,28 +676,23 @@ fn handle_request_reply(request: Value) -> LineReply {
 }
 // 테스트·임베더 호환 경로: 캐시된 tools/list 바이트를 Value로 재구성해 완성 응답을 돌려준다.
 pub fn handle_line(line: &str) -> Option<Value> {
-    match handle_line_reply(line)? {
-        LineReply::Full(response) => Some(response),
-        LineReply::CachedToolsList(id) => {
-            let tools: Value =
-                serde_json::from_str(wire_tools_json()).unwrap_or_else(|_| json!({ "tools": [] }));
-            Some(success_response(id, tools))
-        }
-    }
+    answer_inline(ProtocolSession::default().classify_line(line))
 }
 // 3. Initialize result --------------------------------------------------------
-fn initialize_result(request: &Value) -> Value {
-    let protocol_version = match request["params"]["protocolVersion"].as_str() {
+fn negotiate_version(request: &Value) -> &str {
+    match request["params"]["protocolVersion"].as_str() {
         Some(version) if SUPPORTED_PROTOCOL_VERSIONS.contains(&version) => version,
         _ => LATEST_PROTOCOL_VERSION,
-    };
+    }
+}
+fn initialize_result(request: &Value) -> Value {
     json!({
       "capabilities": {
         "logging": {},
         "resources": {},
         "tools": {}
       },
-      "protocolVersion": protocol_version,
+      "protocolVersion": negotiate_version(request),
       "serverInfo": {
         "name":
           "rust-fs-mcp",
@@ -414,6 +708,8 @@ fn call_tool_result(mut request: Value) -> Value {
         .get_mut("params")
         .and_then(|params| params.get_mut("arguments"))
         .map(Value::take);
+    #[cfg(test)]
+    super::panic_tests::panic_on_request(&name);
     dispatch_tool_call(&name, args)
 }
 // 5. Success response ---------------------------------------------------------
@@ -490,12 +786,68 @@ mod tests {
     }
     #[test]
     fn cancel_notification_flips_registered_request() {
-        let target = register_request(&json!("cancel-target-1"));
-        let bystander = register_request(&json!("cancel-bystander-1"));
+        let target = register_request(&json!("cancel-target-1"), "fs-search");
+        let bystander = register_request(&json!("cancel-bystander-1"), "fs-search");
         let notice = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-target-1","reason":"user"}}"#;
         assert!(handle_line(notice).is_none());
         assert!(target.is_cancelled());
         assert!(!bystander.is_cancelled());
+    }
+    #[test]
+    fn malformed_messages_get_invalid_request() {
+        for (line, id) in [
+            ("42", Value::Null),
+            ("\"text\"", Value::Null),
+            ("null", Value::Null),
+            ("{}", Value::Null),
+            ("[]", Value::Null),
+            (r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, Value::Null),
+            (r#"{"jsonrpc":"2.0","id":3}"#, json!(3)),
+            (r#"{"jsonrpc":"2.0","id":4,"method":7}"#, json!(4)),
+            (r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#, Value::Null),
+        ] {
+            let response = handle_line(line).unwrap_or_else(|| panic!("no reply to {line}"));
+            assert_eq!(response["error"]["code"], -32600, "{line}");
+            assert_eq!(response["id"], id, "{line}");
+        }
+        // 응답 메시지는 무시
+        assert!(handle_line(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#).is_none());
+        assert!(handle_line(r#"{"jsonrpc":"2.0","error":{"code":1,"message":"x"}}"#).is_none());
+    }
+    #[test]
+    fn batches_follow_the_negotiated_version() {
+        let mut session = ProtocolSession::default();
+        let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"tools/list"},5,{"jsonrpc":"2.0","id":6,"method":"initialize"}]"#;
+        let initialize = |version: &str| {
+            json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": version } })
+                .to_string()
+        };
+        session.classify_line(&initialize("2025-03-26"));
+        let replies = answer_inline(session.classify_line(batch)).unwrap();
+        let replies = replies.as_array().unwrap();
+        assert_eq!(replies.len(), 4);
+        assert_eq!(replies[0]["result"], json!({}));
+        assert!(replies[1]["result"]["tools"].is_array());
+        assert_eq!(replies[2]["error"]["code"], -32600);
+        assert_eq!(replies[3]["error"]["code"], -32600);
+        let notices = r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#;
+        assert!(answer_inline(session.classify_line(notices)).is_none());
+        session.classify_line(&initialize("2025-06-18"));
+        let refused = answer_inline(session.classify_line(batch)).unwrap();
+        assert_eq!(refused["error"]["code"], -32600);
+    }
+    #[test]
+    fn oversize_batch_replaces_only_the_large_replies() {
+        let huge_text = "a".repeat(WIRE_LINE_MAX_BYTES);
+        let batch = json!([
+            success_response(json!(1), json!({ "ok": true })),
+            success_response(json!(2), json!({ "text": huge_text })),
+        ]);
+        let line = encode_reply(LineReply::Full(batch)).unwrap();
+        let replies: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(replies[0]["result"]["ok"], true);
+        assert_eq!(replies[1]["id"], 2);
+        assert_eq!(replies[1]["result"]["isError"], true);
     }
     #[test]
     fn request_with_id_always_responds() {

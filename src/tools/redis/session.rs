@@ -4,11 +4,11 @@
 //! Serialized redis-command runs: one global lock, one idle connection per target kept for 60 s,
 //! a PING before reuse with one reconnect, and a reaper thread that closes expired connections.
 //! A connection is dropped after an I/O, protocol, timeout, or discard-limit failure, a cancel, or MULTI or WATCH.
-//! Each command's socket timeout is the time left until the call deadline; a user command is never retried.
+//! One call budget covers the wait for the turn, the connect, and every reply; a user command is never retried.
 //!
 
 use super::render::{BatchStop, render_command_line, render_scan_line};
-use crate::core::cancel::current_cancel_flag;
+use crate::core::call::budget::{BudgetEnd, CallBudget, CallTurn};
 use crate::core::redis::{ConnectOptions, Connection, RedisError, Reply, ReplyLimits};
 use crate::core::settings::RedisTarget;
 use crate::core::sql::password::resolve_secret;
@@ -22,6 +22,7 @@ const PING_LIMITS: ReplyLimits = ReplyLimits {
     max_items: 16,
     max_bytes: 64 * 1024,
 };
+static BATCH_TURN: CallTurn = CallTurn::new();
 static IDLE_CONNECTIONS: Mutex<Vec<IdleRedis>> = Mutex::new(Vec::new());
 static REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -64,9 +65,9 @@ pub(super) fn run_batch(
     request: &BatchRequest<'_>,
 ) -> Result<BatchRun, String> {
     // 1. 연결 열기 (비밀번호 해석, 오류 문구)
-    let open_connection = |io_timeout: Duration| -> Result<Connection, String> {
-        let options = build_connect_options(target, request.db, io_timeout)?;
-        // DNS 해석 시한 없음 (std 해석 제약)
+    let budget = CallBudget::start(Duration::from_millis(request.timeout_ms));
+    let open_connection = || -> Result<Connection, String> {
+        let options = build_connect_options(target, request.db, &budget)?;
         Connection::connect(&options).map_err(|error| match error {
             RedisError::Auth(text) => format!(
                 "Redis authentication for target `{}` failed: {text}",
@@ -87,22 +88,18 @@ pub(super) fn run_batch(
     let run_scan = |connection: &mut Connection,
                     argv: &[String],
                     cursor_index: usize,
-                    limits: &mut ReplyLimits,
-                    deadline: Instant|
+                    limits: &mut ReplyLimits|
      -> Result<ScanResult, RedisError> {
         let mut step_argv: Vec<Vec<u8>> =
             argv.iter().map(|word| word.as_bytes().to_vec()).collect();
         let mut cursor = argv[cursor_index].clone();
         let mut items = Vec::new();
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let cancelled = current_cancel_flag().is_some_and(|flag| flag.load(Ordering::Relaxed));
-            if cancelled || remaining.is_zero() {
+            if budget.remaining().is_err() {
                 let cut = cursor != "0";
                 return Ok(ScanResult::Merged { cursor, items, cut });
             }
             step_argv[cursor_index] = cursor.as_bytes().to_vec();
-            connection.set_io_timeout(remaining)?;
             // 예산 소진 페이지 = 병합분 유지 중단
             let parts = match connection.run(&step_argv, limits)? {
                 Reply::Array(parts) if parts.len() == 2 => parts,
@@ -205,42 +202,38 @@ pub(super) fn run_batch(
     };
 
     // 5. 직렬 실행과 연결 확보 (재사용 PING, 1회 재연결)
-    let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
+    let describe_unsent = |end: BudgetEnd| match end {
+        BudgetEnd::TimedOut => format!(
+            "The call reached timeout_ms {} before command 1; it and {} later command(s) were not sent",
+            request.timeout_ms,
+            request.commands.len().saturating_sub(1)
+        ),
+        BudgetEnd::Cancelled => "The call was cancelled before command 1".to_string(),
+    };
+    let _turn = BATCH_TURN.enter(&budget).map_err(describe_unsent)?;
     let mut slot = IDLE_CONNECTIONS
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let position = slot.iter().position(|idle| idle.target == *target);
     let parked = position.map(|position| slot.swap_remove(position));
-    let first_timeout = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(1));
+    drop(slot);
     let mut reused = parked
         .filter(|idle| idle.parked_at.elapsed() < IDLE_CLOSE)
         .map(|idle| idle.connection);
     let mut ping_limits = PING_LIMITS;
     let pinged = reused.as_mut().is_some_and(|connection| {
-        connection.set_io_timeout(first_timeout).is_ok()
-            && matches!(
-                connection.run(&[b"PING".to_vec()], &mut ping_limits),
-                Ok(Reply::Status(_))
-            )
-            && connection.is_reusable()
+        connection.set_budget(budget.clone());
+        let answered = connection.run(&[b"PING".to_vec()], &mut ping_limits);
+        matches!(answered, Ok(Reply::Status(_))) && connection.is_reusable()
     });
     let mut connection = match reused {
         Some(connection) if pinged => connection,
-        None => open_connection(first_timeout)?,
+        None => open_connection()?,
         Some(stale) => {
             // PING 실패 뒤 남은 시간
             drop(stale);
-            let time_left = deadline.saturating_duration_since(Instant::now());
-            if time_left.is_zero() {
-                return Err(format!(
-                    "The call reached timeout_ms {} before command 1; it and {} later command(s) were not sent",
-                    request.timeout_ms,
-                    request.commands.len().saturating_sub(1)
-                ));
-            }
-            open_connection(time_left)?
+            budget.remaining().map_err(describe_unsent)?;
+            open_connection()?
         }
     };
 
@@ -271,18 +264,16 @@ pub(super) fn run_batch(
         let number = index + 1;
         let name = argv[0].to_ascii_uppercase();
         let rest = request.commands.len() - number;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if current_cancel_flag().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            run.failure = Some(format!(
-                "The call was cancelled before command {number}; the connection was closed"
-            ));
-            break;
-        }
-        if remaining.is_zero() {
-            run.failure = Some(format!(
-                "The call reached timeout_ms {} before command {number}; it and {rest} later command(s) were not sent",
-                request.timeout_ms
-            ));
+        if let Err(end) = budget.remaining() {
+            run.failure = Some(match end {
+                BudgetEnd::Cancelled => format!(
+                    "The call was cancelled before command {number}; the connection was closed"
+                ),
+                BudgetEnd::TimedOut => format!(
+                    "The call reached timeout_ms {} before command {number}; it and {rest} later command(s) were not sent",
+                    request.timeout_ms
+                ),
+            });
             break;
         }
 
@@ -293,14 +284,13 @@ pub(super) fn run_batch(
             _ => 0,
         };
         let ran = if request.scan_all && cursor_index > 0 && cursor_index < argv.len() {
-            run_scan(&mut connection, argv, cursor_index, &mut limits, deadline)
+            run_scan(&mut connection, argv, cursor_index, &mut limits)
         } else {
             let argv_bytes: Vec<Vec<u8>> =
                 argv.iter().map(|word| word.as_bytes().to_vec()).collect();
-            let plain = connection
-                .set_io_timeout(remaining)
-                .and_then(|()| connection.run(&argv_bytes, &mut limits));
-            plain.map(ScanResult::Plain)
+            connection
+                .run(&argv_bytes, &mut limits)
+                .map(ScanResult::Plain)
         };
         run.executed += 1;
         let outcome = match ran {
@@ -342,13 +332,16 @@ pub(super) fn run_batch(
     }
 
     // 8. 연결 보관 (실패, 취소, MULTI, WATCH = 종료)
-    let cancelled = current_cancel_flag().is_some_and(|flag| flag.load(Ordering::Relaxed));
-    if run.failure.is_none() && !used_transaction && !cancelled && connection.is_reusable() {
-        slot.push(IdleRedis {
-            target: target.clone(),
-            connection,
-            parked_at: Instant::now(),
-        });
+    let is_clean = run.failure.is_none() && !used_transaction && !budget.is_cancelled();
+    if is_clean && connection.is_reusable() {
+        IDLE_CONNECTIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(IdleRedis {
+                target: target.clone(),
+                connection,
+                parked_at: Instant::now(),
+            });
         start_idle_reaper();
     }
     Ok(run)
@@ -368,7 +361,7 @@ pub fn close_idle_redis_session() {
 fn build_connect_options(
     target: &RedisTarget,
     db: u32,
-    io_timeout: Duration,
+    budget: &CallBudget,
 ) -> Result<ConnectOptions, String> {
     let label = format!("redis.{}", target.name);
     Ok(ConnectOptions {
@@ -377,15 +370,27 @@ fn build_connect_options(
         user: target.user.clone(),
         password: resolve_secret(&target.password, &label)?,
         db,
-        connect_timeout: Duration::from_millis(target.connect_timeout_ms).min(io_timeout),
-        io_timeout,
+        connect_timeout: Duration::from_millis(target.connect_timeout_ms),
+        budget: budget.clone(),
     })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::redis::fake_server::spawn_fake_redis;
+    use crate::core::call::budget::stopwatch::Stopwatch;
+    use crate::core::cancel::enter_cancel_scope;
+    use crate::core::redis::fake_server::{
+        spawn_fake_redis, spawn_silent_redis, spawn_trickling_redis,
+    };
     use crate::core::settings::PasswordSource;
+    use std::sync::{Arc, mpsc};
+
+    const TOLERANCE: Duration = Duration::from_millis(300);
+    // 기한이나 취소를 무시한 호출(60초)과 구분되는 상한
+    const CEILING: Duration = Duration::from_secs(20);
+    const WIDE: Duration = Duration::from_secs(60);
+    // 전역 실행 순번 공유 테스트 직렬화
+    static SESSION_TESTS: Mutex<()> = Mutex::new(());
 
     fn build_target(name: &str, port: u16) -> RedisTarget {
         RedisTarget {
@@ -395,8 +400,8 @@ mod tests {
             user: None,
             password: PasswordSource::Unset,
             db: 0,
-            connect_timeout_ms: 5_000,
-            command_timeout_ms: 5_000,
+            connect_timeout_ms: 60_000,
+            command_timeout_ms: 60_000,
             max_items: 100,
         }
     }
@@ -414,7 +419,7 @@ mod tests {
             commands,
             db: 0,
             scan_all,
-            timeout_ms: 5_000,
+            timeout_ms: 60_000,
             limits: ReplyLimits {
                 max_items,
                 max_bytes: 64 * 1024,
@@ -435,6 +440,7 @@ mod tests {
     }
     #[test]
     fn stops_at_the_first_error_outside_a_transaction() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let replies = vec![
             Some(b"+OK\r\n".to_vec()),
             Some(b"-WRONGTYPE Operation against a key\r\n".to_vec()),
@@ -467,6 +473,7 @@ mod tests {
     }
     #[test]
     fn carries_queued_errors_to_exec_and_drops_the_connection() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let replies = vec![
             Some(b"+OK\r\n".to_vec()),
             Some(b"-ERR wrong number of arguments for 'set' command\r\n".to_vec()),
@@ -494,6 +501,7 @@ mod tests {
     }
     #[test]
     fn drops_the_connection_after_watch() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let replies = vec![Some(b"+OK\r\n".to_vec()), Some(b"$-1\r\n".to_vec())];
         let (port, server) = spawn_fake_redis(replies);
         let target = build_target("watch-drop", port);
@@ -506,6 +514,7 @@ mod tests {
     }
     #[test]
     fn pings_a_parked_connection_before_reuse() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let replies = vec![
             Some(b"+OK\r\n".to_vec()),
             Some(b"+PONG\r\n".to_vec()),
@@ -530,6 +539,7 @@ mod tests {
     }
     #[test]
     fn reconnects_once_when_the_ping_fails() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         // 1. 실패할 유휴 연결 (다른 서버)
         let (stale_port, stale_server) = spawn_fake_redis(vec![Some(b"-ERR gone\r\n".to_vec())]);
         let (port, server) = spawn_fake_redis(vec![Some(b"$1\r\nv\r\n".to_vec())]);
@@ -541,7 +551,7 @@ mod tests {
             password: String::new(),
             db: 0,
             connect_timeout: Duration::from_secs(5),
-            io_timeout: Duration::from_secs(5),
+            budget: CallBudget::start(Duration::from_secs(5)),
         };
         IDLE_CONNECTIONS
             .lock()
@@ -562,6 +572,7 @@ mod tests {
     }
     #[test]
     fn merges_scan_all_pages_until_the_cursor_returns() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         // 1. 커서 0 복귀
         let replies = vec![
             Some(b"*2\r\n$1\r\n7\r\n*2\r\n$3\r\np:1\r\n$3\r\np:2\r\n".to_vec()),
@@ -603,6 +614,7 @@ mod tests {
     }
     #[test]
     fn keeps_merged_scan_items_when_the_budget_cuts_a_page() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let replies = vec![
             Some(b"*2\r\n$1\r\n7\r\n*2\r\n$3\r\np:1\r\n$3\r\np:2\r\n".to_vec()),
             Some(b"*2\r\n$1\r\n0\r\n*1\r\n$3\r\np:3\r\n".to_vec()),
@@ -630,6 +642,7 @@ mod tests {
     }
     #[test]
     fn skips_the_reconnect_when_the_ping_used_the_time() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         // 1. PING 무응답 유휴 연결, AUTH 무응답 대상
         let (stale_port, stale_server) = spawn_fake_redis(vec![None]);
         let (port, _server) = spawn_fake_redis(vec![None]);
@@ -642,7 +655,7 @@ mod tests {
             password: String::new(),
             db: 0,
             connect_timeout: Duration::from_secs(5),
-            io_timeout: Duration::from_secs(5),
+            budget: CallBudget::start(Duration::from_secs(5)),
         };
         IDLE_CONNECTIONS
             .lock()
@@ -657,16 +670,19 @@ mod tests {
         let commands = build_commands(&[&["GET", "k"]]);
         let mut request = build_request(&commands, false, 100);
         request.timeout_ms = 1_000;
-        let started = Instant::now();
-        let outcome = run_batch(&target, &request);
-        let elapsed = started.elapsed();
-        assert!(outcome.is_err(), "{outcome:?}");
-        assert!(elapsed < Duration::from_millis(2_000), "{elapsed:?}");
+        let limit = Duration::from_millis(1_000);
+        let watch = Stopwatch::start();
+        let error = run_batch(&target, &request).unwrap_err();
+        let lap = watch.stop();
+        assert!(error.contains("before command 1"), "{error}");
+        assert!(lap.took >= limit, "{lap:?}");
+        lap.check(lap.took, limit + TOLERANCE, CEILING);
         assert!(!take_parked(&target));
         assert_eq!(stale_server.join().unwrap(), [build_argv(&["PING"])]);
     }
     #[test]
     fn stops_and_drops_past_the_discard_limit() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let (port, server) = spawn_fake_redis(vec![Some(b"$73400320\r\nabcd".to_vec())]);
         let target = build_target("discard-limit", port);
         let commands = build_commands(&[&["GET", "big"], &["GET", "k"]]);
@@ -687,14 +703,65 @@ mod tests {
         assert_eq!(server.join().unwrap(), [build_argv(&["GET", "big"])]);
     }
     #[test]
-    fn bounds_the_connect_timeout_by_the_time_left() {
-        let target = build_target("connect-clamp", 6379);
-        let options = build_connect_options(&target, 2, Duration::from_millis(300)).unwrap();
-        assert_eq!(
-            (options.connect_timeout, options.io_timeout, options.db),
-            (Duration::from_millis(300), Duration::from_millis(300), 2)
-        );
-        let options = build_connect_options(&target, 0, Duration::from_secs(60)).unwrap();
-        assert_eq!(options.connect_timeout, Duration::from_millis(5_000));
+    fn trickling_reply_ends_at_the_deadline() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let commands = build_commands(&[&["GET", "k"]]);
+        // 느린 장비에서 명령 전송 전에 지난 기한은 더 길게 재구성
+        let mut failure = String::new();
+        for timeout_ms in [500, 2_500, 12_500] {
+            let target = build_target("trickle", spawn_trickling_redis());
+            let mut request = build_request(&commands, false, 100);
+            request.timeout_ms = timeout_ms;
+            let limit = Duration::from_millis(timeout_ms);
+            let watch = Stopwatch::start();
+            let outcome = run_batch(&target, &request);
+            let lap = watch.stop();
+            assert!(!take_parked(&target));
+            assert!(lap.took >= limit, "{lap:?}");
+            lap.check(lap.took, limit + TOLERANCE, CEILING);
+            failure = match outcome {
+                Ok(run) => run.failure.expect("the trickled reply was accepted"),
+                Err(unsent) => unsent,
+            };
+            if failure.contains(&format!("did not reply within {timeout_ms} ms")) {
+                return;
+            }
+        }
+        panic!("no command was sent: {failure}");
+    }
+    #[test]
+    fn cancel_ends_the_reply_wait_and_frees_the_next_call() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (hung_port, hung_commands) = spawn_silent_redis();
+        let hung_target = build_target("cancel-hung", hung_port);
+        let flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&flag);
+        let worker = thread::spawn(move || {
+            let _scope = enter_cancel_scope(Some(worker_flag));
+            let commands = build_commands(&[&["BLPOP", "k", "4"]]);
+            let run = run_batch(&hung_target, &build_request(&commands, false, 100)).unwrap();
+            (run, Instant::now())
+        });
+        hung_commands.recv_timeout(WIDE).unwrap();
+
+        // 1. 취소와 종료
+        let watch = Stopwatch::start();
+        let cancelled_at = Instant::now();
+        flag.store(true, Ordering::Relaxed);
+        let (run, ended_at) = worker.join().unwrap();
+        let lap = watch.stop();
+        assert!(run.failure.unwrap().contains("cancelled"));
+        lap.check(ended_at - cancelled_at, TOLERANCE, CEILING);
+        // 추가 명령 없이 닫힌 연결
+        let closed = hung_commands.recv_timeout(WIDE);
+        assert_eq!(closed, Err(mpsc::RecvTimeoutError::Disconnected));
+
+        // 2. 다음 호출
+        let (port, server) = spawn_fake_redis(vec![Some(b"$1\r\nv\r\n".to_vec())]);
+        let target = build_target("cancel-next", port);
+        let commands = build_commands(&[&["GET", "k"]]);
+        run_batch(&target, &build_request(&commands, false, 100)).unwrap();
+        assert!(take_parked(&target));
+        server.join().unwrap();
     }
 }

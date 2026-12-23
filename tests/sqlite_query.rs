@@ -1,10 +1,21 @@
+use disk_watch::DiskWatch;
 use rusqlite::Connection;
+use rust_fs_mcp::core::cancel::{cancel_request, enter_cancel_scope, register_request};
 use rust_fs_mcp::tools;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use stopwatch::{Lap, Stopwatch};
 
+#[path = "support/disk_watch.rs"]
+mod disk_watch;
+#[path = "../src/core/call/budget/stopwatch.rs"]
+mod stopwatch;
+
+// 기한이나 취소를 무시한 대기(60초 이상)와 구분되는 상한
+const CEILING: Duration = Duration::from_secs(20);
 const BUSY_HINT: &str =
     " — another connection holds the lock; retry, raise timeout_ms, or use readOnly:true";
 const ROLLED_BACK: &str = " (rolled back: nothing from this call was committed)";
@@ -90,6 +101,30 @@ fn query_i64(path: &Path, sql: &str) -> i64 {
 fn create_table(path: &Path, sql: &str) {
     let reply = sqlite(json!({ "path": shown(path), "create": true, "sql": sql }));
     assert!(!reply.is_error, "{}", reply.text);
+}
+
+// 지연 뒤 취소되는 호출
+fn cancelled_sqlite(id: &str, delay_ms: u64, args: Value) -> (Reply, Duration, Lap) {
+    let request_id = json!(id);
+    let registration = register_request(&request_id, "sqlite-query");
+    let _scope = enter_cancel_scope(Some(registration.flag()));
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(delay_ms));
+        cancel_request(&request_id);
+        Instant::now()
+    });
+    let watch = Stopwatch::start();
+    let reply = sqlite(args);
+    let ended = Instant::now();
+    let lap = watch.stop();
+    let cancelled_at = canceller.join().unwrap();
+    (reply, ended.saturating_duration_since(cancelled_at), lap)
+}
+// 파일 닫기의 디스크 정지를 더한 시한
+fn check_run(dir: &TestDir, limit: Duration, measure: impl FnOnce() -> (Duration, Lap)) {
+    let disk = DiskWatch::start(&dir.root);
+    let (took, lap) = measure();
+    lap.check(took, limit + disk.stop(), CEILING);
 }
 
 // 2. DDL ----------------------------------------------------------------------
@@ -383,20 +418,19 @@ fn endless_recursive_cte_is_interrupted_at_timeout() {
     let db = dir.db("timeout.db");
     create_table(&db, "CREATE TABLE t(a)");
 
-    let started = Instant::now();
+    let watch = Stopwatch::start();
     let reply = sqlite(json!({
         "path": shown(&db),
         "timeout_ms": 300,
         "sql": "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
     }));
-    let elapsed = started.elapsed();
+    let lap = watch.stop();
     assert!(reply.is_error);
     assert_eq!(
         reply.text,
         "Error: The call ran past 300 ms; statement 1 was interrupted (statements before it stay committed)"
     );
-    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
-    eprintln!("timeout case elapsed: {elapsed:?}");
+    lap.check(lap.took, Duration::from_secs(1), CEILING);
 }
 
 #[test]
@@ -426,6 +460,136 @@ fn write_under_another_connections_lock_reports_busy_hint() {
     );
     assert!(reply.text.ends_with(BUSY_HINT), "{}", reply.text);
     assert_eq!(query_i64(&db, "SELECT count(*) FROM t"), 0);
+}
+
+#[test]
+fn lock_wait_ends_at_the_time_limit() {
+    let dir = TestDir::new("busy-limit");
+    let db = dir.db("busy.db");
+    create_table(&db, "CREATE TABLE t(a)");
+    let holder = Connection::open(&db).unwrap();
+    let cases = [
+        ("BEGIN EXCLUSIVE", false, "in statement 1"),
+        ("BEGIN EXCLUSIVE", true, "at BEGIN"),
+        ("BEGIN; SELECT count(*) FROM t", false, "in statement 1"),
+        ("BEGIN; SELECT count(*) FROM t", true, "at COMMIT"),
+    ];
+    for (hold, transaction, step) in cases {
+        let limit = Duration::from_millis(2_300);
+        check_run(&dir, limit, || {
+            holder.execute_batch(hold).unwrap();
+            let watch = Stopwatch::start();
+            let reply = sqlite(json!({
+                "path": shown(&db),
+                "timeout_ms": 2000,
+                "transaction": transaction,
+                "sql": "INSERT INTO t VALUES (1)"
+            }));
+            let lap = watch.stop();
+            holder.execute_batch("ROLLBACK").unwrap();
+            eprintln!("{hold} {step}: {lap:?}");
+            assert!(
+                reply
+                    .text
+                    .starts_with(&format!("Error: SQLite error {step}: "))
+                    && reply.text.ends_with(BUSY_HINT),
+                "{}",
+                reply.text
+            );
+            assert!(lap.took >= Duration::from_millis(1_990), "{lap:?}");
+            (lap.took, lap)
+        });
+        assert_eq!(query_i64(&db, "SELECT count(*) FROM t"), 0);
+    }
+}
+
+#[test]
+fn lock_wait_ends_on_cancel() {
+    let dir = TestDir::new("busy-cancel");
+    let db = dir.db("busy.db");
+    create_table(&db, "CREATE TABLE t(a)");
+    let holder = Connection::open(&db).unwrap();
+    let cases = [
+        ("BEGIN EXCLUSIVE", false, "statement 1"),
+        ("BEGIN EXCLUSIVE", true, "BEGIN"),
+        ("BEGIN; SELECT count(*) FROM t", true, "COMMIT"),
+    ];
+    for (hold, transaction, step) in cases {
+        let limit = Duration::from_millis(300);
+        // 느린 장비에서 앞 단계에 온 취소는 더 늦춰 재구성
+        let mut delay_ms = 300;
+        check_run(&dir, limit, || {
+            loop {
+                holder.execute_batch(hold).unwrap();
+                let (reply, late, lap) = cancelled_sqlite(
+                    step,
+                    delay_ms,
+                    json!({
+                        "path": shown(&db),
+                        "timeout_ms": 600_000,
+                        "transaction": transaction,
+                        "sql": "INSERT INTO t VALUES (1)"
+                    }),
+                );
+                holder.execute_batch("ROLLBACK").unwrap();
+                eprintln!("{hold} {step}: {late:?} after cancel");
+                let cancelled = "Error: The call was cancelled; ";
+                assert!(reply.text.starts_with(cancelled), "{}", reply.text);
+                let interrupted = format!("{cancelled}{step} was interrupted");
+                if reply.text.starts_with(&interrupted) {
+                    return (late, lap);
+                }
+                delay_ms *= 4;
+                assert!(delay_ms < 30_000, "{}", reply.text);
+            }
+        });
+        assert_eq!(query_i64(&db, "SELECT count(*) FROM t"), 0);
+    }
+}
+
+#[test]
+fn cancelled_call_starts_no_statement() {
+    let dir = TestDir::new("cancelled");
+    let db = dir.db("t.db");
+    create_table(&db, "CREATE TABLE t(a)");
+    let registration = register_request(&json!("cancelled-before-start"), "sqlite-query");
+    cancel_request(&json!("cancelled-before-start"));
+    let _scope = enter_cancel_scope(Some(registration.flag()));
+
+    let reply = sqlite(json!({ "path": shown(&db), "sql": "INSERT INTO t VALUES (1)" }));
+    assert_eq!(
+        reply.text,
+        "Error: The call was cancelled; statement 1 was interrupted (statements before it stay committed)"
+    );
+    assert_eq!(query_i64(&db, "SELECT count(*) FROM t"), 0);
+}
+
+#[test]
+fn script_busy_timeout_shortens_the_wait_and_never_extends_the_limit() {
+    let dir = TestDir::new("busy-pragma");
+    let db = dir.db("busy.db");
+    create_table(&db, "CREATE TABLE t(a)");
+    let set = sqlite(json!({ "path": shown(&db), "sql": "PRAGMA busy_timeout=5000" }));
+    assert_eq!(set.text, "[\n{\"timeout\":5000}\n]");
+
+    let holder = Connection::open(&db).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    for (busy_ms, timeout_ms, wait_ms) in [(200, 60_000, 200), (60_000, 1_000, 1_000)] {
+        let limit = Duration::from_millis(wait_ms + 300);
+        check_run(&dir, limit, || {
+            let watch = Stopwatch::start();
+            let reply = sqlite(json!({
+                "path": shown(&db),
+                "timeout_ms": timeout_ms,
+                "sql": format!("PRAGMA busy_timeout={busy_ms}; INSERT INTO t VALUES (1)")
+            }));
+            let lap = watch.stop();
+            assert!(reply.text.ends_with(BUSY_HINT), "{}", reply.text);
+            eprintln!("busy_timeout {busy_ms}, timeout_ms {timeout_ms}: {lap:?}");
+            (lap.took, lap)
+        });
+    }
+    holder.execute_batch("ROLLBACK").unwrap();
 }
 
 // 8. Open modes ---------------------------------------------------------------
@@ -486,6 +650,98 @@ fn read_only_vacuum_into_is_rejected_and_creates_no_file() {
     assert_eq!(reply.text, READ_ONLY_VACUUM);
     assert_eq!(sha256_of(&db), before);
     assert!(!copy.exists());
+}
+
+#[test]
+fn read_only_vacuum_is_rejected_in_every_spelling() {
+    let dir = TestDir::new("vacuum-spelling");
+    let db = dir.db("ro.db");
+    let copy = dir.db("copy.db");
+    create_table(&db, "CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+    let target = shown(&copy);
+    let into = format!("VACUUM INTO '{target}'");
+    let scripts = [
+        format!(";{into}"),
+        format!("\u{feff}{into}"),
+        format!(" \u{b}{into}"),
+        format!("; -- x\n{into}"),
+        format!("/* 한글 */;\u{c}{into}"),
+        format!("vacuum main into ('{target}' || '')"),
+        " \u{b};VACUUM".to_string(),
+    ];
+    for sql in scripts {
+        let reply = sqlite(json!({ "path": shown(&db), "readOnly": true, "sql": sql }));
+        assert_eq!(reply.text, READ_ONLY_VACUUM, "{sql}");
+        assert!(!copy.exists(), "{sql}");
+    }
+    let bound = sqlite(json!({
+        "path": shown(&db),
+        "readOnly": true,
+        "sql": ";VACUUM INTO ?",
+        "params": [target]
+    }));
+    assert_eq!(bound.text, READ_ONLY_VACUUM);
+    assert!(!copy.exists());
+
+    // 쓰기 모드는 그대로 허용
+    let written = sqlite(json!({ "path": shown(&db), "sql": format!(";{into}") }));
+    assert!(!written.is_error, "{}", written.text);
+    assert_eq!(query_i64(&copy, "SELECT count(*) FROM t"), 1);
+}
+
+#[test]
+fn process_wide_pragmas_take_no_value() {
+    let pragmas = [
+        ("hard_heap_limit", "PRAGMA hard_heap_limit=1000"),
+        ("hard_heap_limit", "PRAGMA main.Hard_Heap_Limit(1000)"),
+        ("hard_heap_limit", "EXPLAIN PRAGMA hard_heap_limit=1000"),
+        ("soft_heap_limit", ";PRAGMA soft_heap_limit=1000"),
+        ("temp_store_directory", "PRAGMA temp_store_directory=''"),
+        ("data_store_directory", "PRAGMA data_store_directory=''"),
+    ];
+    for (name, sql) in pragmas {
+        let reply = sqlite(json!({ "path": ":memory:", "sql": sql }));
+        assert_eq!(
+            reply.text,
+            format!(
+                "Error: SQLite statement 1 sets PRAGMA {name}, which changes every later call of this server process; only the form without a value is allowed (statements before it stay committed)"
+            ),
+            "{sql}"
+        );
+    }
+    for name in ["hard_heap_limit", "soft_heap_limit"] {
+        let reply = sqlite(json!({ "path": ":memory:", "sql": format!("PRAGMA {name}") }));
+        assert_eq!(reply.text, format!("[\n{{\"{name}\":0}}\n]"));
+    }
+}
+
+#[test]
+fn read_only_runs_ordinary_reads() {
+    let dir = TestDir::new("ordinary-reads");
+    let db = dir.db("ro.db");
+    let aux = dir.db("aux.db");
+    create_table(
+        &db,
+        "CREATE TABLE 표(이름 TEXT, n INTEGER); INSERT INTO 표 VALUES ('가', 1), ('나', 2)",
+    );
+    create_table(&aux, "CREATE TABLE a(v); INSERT INTO a VALUES (7)");
+    let reads = [
+        "SELECT 이름 FROM 표 WHERE 이름 = '가' -- 설명".to_string(),
+        "/* 주석 */ SELECT '\u{b}\u{1} VACUUM INTO x' AS text_value".to_string(),
+        "WITH r AS (SELECT n FROM 표) SELECT sum(n) FROM r".to_string(),
+        "EXPLAIN QUERY PLAN SELECT * FROM 표".to_string(),
+        "SELECT name FROM pragma_table_info('표')".to_string(),
+        "PRAGMA integrity_check".to_string(),
+        "PRAGMA cache_size=-4000; PRAGMA mmap_size=0; SELECT count(*) FROM 표".to_string(),
+        format!(
+            "ATTACH '{}' AS aux; SELECT v FROM aux.a; DETACH aux",
+            shown(&aux)
+        ),
+    ];
+    for sql in reads {
+        let reply = sqlite(json!({ "path": shown(&db), "readOnly": true, "sql": sql }));
+        assert!(!reply.is_error, "{sql}: {}", reply.text);
+    }
 }
 
 #[test]

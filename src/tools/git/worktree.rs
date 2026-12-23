@@ -5,6 +5,8 @@
 //!
 
 use super::repo::{git_args, open_repo, run_git, string_array};
+use super::scope::{failure_text, open_scope};
+use crate::core::process::tree::ChangeKind;
 use crate::core::response::RawResult;
 use crate::tools::args::common::bool_field;
 use serde_json::{Value, json};
@@ -34,55 +36,81 @@ fn status_text(worktree: &Path, include_untracked: bool) -> Result<String, Strin
     let output = run_git(worktree, &git_args(&parts))?;
     Ok(output.trim_end().to_string())
 }
+// Stage the named paths, or everything under the requested path when none are named.
 pub fn handle_git_add(args: &Value) -> RawResult {
-    let worktree = match open_repo(args) {
-        Ok(worktree) => worktree,
+    // 빈 목록이 전체 대상으로 넓어지지 않게 거절
+    if args.get("paths") == Some(&json!([])) {
+        return RawResult::error(
+            "paths is empty, so nothing was staged; name the files, or leave paths out to take every change below path",
+        );
+    }
+    let scope = match open_scope(args) {
+        Ok(scope) => scope,
         Err(error) => return RawResult::error(error),
     };
-    let mut paths = string_array(args, "paths").unwrap_or_default();
-    if paths.is_empty()
-        && let Some(single) = args.get("path").and_then(Value::as_str)
-    {
-        paths.push(single.to_string());
-    }
-    let all = bool_field(args, "all", false);
-    let update = bool_field(args, "update", false);
-    if paths.is_empty() && !all && !update {
-        return RawResult::error("paths or path is required unless all or update is set");
-    }
-    let mut command = git_args(["add"].as_slice());
-    if all {
-        command.push("--all".to_string());
-    }
-    if update {
-        command.push("--update".to_string());
-    }
-    if bool_field(args, "force", false) {
-        command.push("--force".to_string());
-    }
-    command.push("--".to_string());
-    command.extend(paths.iter().cloned());
-    if let Err(error) = run_git(&worktree, &command) {
-        return RawResult::error(error);
-    }
-    let summary = if paths.is_empty() {
-        "Updated index".to_string()
+    let names = string_array(args, "paths").unwrap_or_default();
+    let specs = if names.is_empty() {
+        Ok(vec![scope.own_spec.clone()])
     } else {
-        format!("Updated index with {} paths", paths.len())
+        scope.resolve_names(&names, &[])
     };
+    let specs = match specs {
+        Ok(specs) => specs,
+        Err(error) => return RawResult::error(error),
+    };
+
+    // --verbose 는 바뀐 파일마다 한 줄
+    let mut command = git_args(&["add", "--verbose"]);
+    for flag in ["all", "update", "force"] {
+        if bool_field(args, flag, false) {
+            command.push(format!("--{flag}"));
+        }
+    }
+    let output = match scope.run_on_names(command, &specs, Some(ChangeKind::Index)) {
+        Ok(output) => output,
+        Err(error) => return RawResult::error(error),
+    };
+    let staged = output
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("add '") || line.starts_with("remove '"))
+        .count();
+    if let Some(error) = failure_text(&output) {
+        // 종료 코드 1은 나머지 파일을 이미 staged
+        let kept = if output.status_code == Some(1) && staged > 0 {
+            format!("\nFiles staged before this error: {staged}")
+        } else {
+            String::new()
+        };
+        return RawResult::error(format!("{error}{kept}"));
+    }
+    let mut summary = format!("Files staged: {staged}");
+    if names.is_empty() {
+        let path = args.get("path").and_then(Value::as_str).unwrap_or_default();
+        summary.push_str(&format!(" (paths not given, so all changes under {path})"));
+    }
     RawResult::structured(
         summary,
         json!({
-            "path": worktree.display().to_string(),
-            "entries": paths.len()
+            "path": scope.worktree.display().to_string(),
+            "entries": specs.len(),
+            "staged": staged
         }),
     )
 }
 #[cfg(test)]
 mod tests {
     use super::super::repo::temp_repo;
+    use super::super::scope::temp_repo_with_subfolder;
     use super::*;
 
+    fn staged_names(dir: &Path) -> Vec<String> {
+        run_git(dir, &git_args(&["diff", "--staged", "--name-only"]))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
     #[test]
     fn git_status_prints_non_ascii_paths_unquoted() {
         // 명령행 quotepath 우선
@@ -100,5 +128,112 @@ mod tests {
         let result = handle_git_status(&json!({}));
         assert!(result.is_error, "{result:?}");
         assert_eq!(result.content[0]["text"], "Error: path is required");
+    }
+    #[test]
+    fn git_add_reads_names_from_the_requested_folder() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-add-sub");
+        for name in ["base.txt", "both.txt", "s/both.txt", "s/a.txt"] {
+            std::fs::write(dir.join(name), "two\n").unwrap();
+        }
+        let sub = dir.join("s").display().to_string();
+        let refused = handle_git_add(&json!({ "path": sub, "paths": ["a.txt", "base.txt"] }));
+        assert!(refused.is_error, "{refused:?}");
+        assert!(staged_names(&dir).is_empty());
+        let added = handle_git_add(&json!({ "path": sub, "paths": ["both.txt"] }));
+        assert!(!added.is_error, "{added:?}");
+        assert_eq!(staged_names(&dir), ["s/both.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn git_add_takes_an_existing_name_literally() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-add-literal");
+        for name in ["i.tsx", "[id].tsx"] {
+            std::fs::write(dir.join(name), "x\n").unwrap();
+        }
+        let root = dir.display().to_string();
+        let added = handle_git_add(&json!({ "path": root, "paths": ["[id].tsx"] }));
+        assert!(!added.is_error, "{added:?}");
+        assert_eq!(staged_names(&dir), ["[id].tsx"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn git_add_without_names_stages_everything_and_counts_it() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-add-all");
+        std::fs::write(dir.join("base.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "x\n").unwrap();
+        std::fs::remove_file(dir.join("s/a.txt")).unwrap();
+        let args = json!({ "path": dir.display().to_string() });
+        for expected in [3, 0] {
+            let added = handle_git_add(&args);
+            assert!(!added.is_error, "{added:?}");
+            let text = added.content[0]["text"].as_str().unwrap_or_default();
+            assert!(
+                text.starts_with(&format!("Files staged: {expected} ")),
+                "{text}"
+            );
+            assert_eq!(added.structured.unwrap()["staged"], expected);
+        }
+
+        // 파일 경로 하나
+        std::fs::write(dir.join("base.txt"), "three\n").unwrap();
+        std::fs::write(dir.join("both.txt"), "three\n").unwrap();
+        let file = dir.join("both.txt").display().to_string();
+        let added = handle_git_add(&json!({ "path": file }));
+        assert_eq!(added.structured.unwrap()["staged"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn git_add_with_an_empty_list_stages_nothing() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-add-empty");
+        std::fs::write(dir.join("new.txt"), "new").unwrap();
+        let root = dir.display().to_string();
+        for extra in [json!({}), json!({ "all": true })] {
+            let mut args = json!({ "path": root, "paths": [] });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let refused = handle_git_add(&args);
+            assert!(refused.is_error, "{refused:?}");
+            let text = refused.content[0]["text"].as_str().unwrap();
+            assert!(text.contains("paths is empty"), "{text}");
+            assert!(staged_names(&dir).is_empty());
+        }
+        let whole = handle_git_add(&json!({ "path": root }));
+        assert_eq!(whole.structured.unwrap()["staged"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn git_add_reports_what_was_staged_beside_an_ignored_name() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-add-ignored");
+        for (name, text) in [(".gitignore", "*.log\n"), ("x.log", "x"), ("z.txt", "z")] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let root = dir.display().to_string();
+        let added = handle_git_add(&json!({ "path": root, "paths": ["x.log", "z.txt"] }));
+        assert!(added.is_error, "{added:?}");
+        let text = added.content[0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("x.log"), "{text}");
+        assert!(text.contains("Files staged before this error: 1"), "{text}");
+        // 도구에 없는 -f 대신 인자 이름
+        assert!(text.contains("force: true"), "{text}");
+        assert!(!text.contains("Use -f"), "{text}");
+        assert!(!text.contains("git config"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn git_add_takes_more_names_than_a_command_line() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-add-many");
+        let names: Vec<String> = (0..1500)
+            .map(|index| format!("generated-file-with-a-long-name-{index:05}.txt"))
+            .collect();
+        for name in &names {
+            std::fs::write(dir.join("s").join(name), "x").unwrap();
+        }
+        let sub = dir.join("s").display().to_string();
+        let added = handle_git_add(&json!({ "path": sub, "paths": names }));
+        assert!(!added.is_error, "{added:?}");
+        assert_eq!(added.structured.unwrap()["staged"], 1500);
+        assert_eq!(staged_names(&dir).len(), 1500);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

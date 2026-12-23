@@ -1,17 +1,18 @@
 //! search.rs
 //! tools::web::search
 //!
-//! web-search handler: query, queries[], or items[] through core::web::web_search (Google first,
-//! DuckDuckGo fallback), compact numbered hits, and optional fetchTop page text of the top hits
-//! so one call can replace a search plus several web-fetch rounds.
+//! web-search handler: query, queries[], or items[] through core::web::web_search (Auto asks
+//! the engines in turn), compact numbered hits, and optional fetchTop page text of the top hits so
+//! one call can replace a search plus several web-fetch rounds.
 //!
 
 use super::{opt_str, opt_u64};
 use crate::core::batch::{FETCH_PLAN, create_batch_response, run_batch_parallel};
+use crate::core::cancel::{current_cancel_flag, enter_cancel_scope};
 use crate::core::response::RawResult;
 use crate::core::web::{
-    DumpMode, FetchOptions, SearchHit, SearchOutcome, http_fetch, parse_engine, render_html,
-    web_search,
+    DumpMode, FetchOptions, SearchHit, SearchOutcome, binary_body, empty_render_reason, http_fetch,
+    parse_engine, render_html, thin_page_note, web_search,
 };
 use serde_json::{Value, json};
 use std::thread;
@@ -139,12 +140,16 @@ fn search_one(item: &Value, defaults: &SearchDefaults) -> RawResult {
 
 fn render_hits(query: &str, outcome: &SearchOutcome) -> String {
     let mut text = format!("{} results for \"{query}\"", outcome.engine);
-    if !outcome.failures.is_empty() {
-        text.push_str(&format!(" (fallback; {})", outcome.failures.join("; ")));
-    }
+    let notes = outcome.failures.join("; ");
     if outcome.hits.is_empty() {
         text.push_str(": none");
+        if !notes.is_empty() {
+            text.push_str(&format!(" (other engines; {notes})"));
+        }
         return text;
+    }
+    if !notes.is_empty() {
+        text.push_str(&format!(" (fallback; {notes})"));
     }
     text.push(':');
     for (index, hit) in outcome.hits.iter().enumerate() {
@@ -168,25 +173,12 @@ fn fetch_pages(hits: &[SearchHit], fetch_chars: usize) -> Vec<String> {
         let handles: Vec<_> = hits
             .iter()
             .map(|hit| {
-                let opts = &opts;
+                let (opts, cancel) = (&opts, current_cancel_flag());
                 scope.spawn(move || {
-                    let page = match http_fetch(&hit.url, opts, false) {
-                        Ok(page) => page,
-                        Err(error) => return format!("(fetch failed: {error})"),
-                    };
-                    if page.status >= 400 || page.challenge.is_some() {
-                        let label = page.challenge.unwrap_or("blocked");
-                        return format!("(fetch failed: HTTP {} {label})", page.status);
-                    }
-                    let text = if page.is_html() {
-                        render_html(
-                            DumpMode::Readability,
-                            &page.body_text(),
-                            Some(&page.final_url),
-                        )
-                        .unwrap_or_default()
-                    } else {
-                        page.body_text()
+                    let _scope = enter_cancel_scope(cancel);
+                    let text = match page_text(&hit.url, opts) {
+                        Ok(text) => text,
+                        Err(reason) => return format!("(fetch failed: {reason})"),
                     };
                     let trimmed = text.trim();
                     let mut kept: String = trimmed.chars().take(fetch_chars).collect();
@@ -208,16 +200,80 @@ fn fetch_pages(hits: &[SearchHit], fetch_chars: usize) -> Vec<String> {
     })
 }
 
+// web-fetch와 같은 기준: 읽을 수 있는 2xx 본문만 텍스트
+fn page_text(url: &str, opts: &FetchOptions) -> Result<String, String> {
+    let page = http_fetch(url, opts, false)?;
+    let status = page.status;
+    if let Some(label) = page.challenge {
+        return Err(format!("HTTP {status} {label}"));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    if let Some(kind) = binary_body(&page.content_type, &page.body) {
+        return Err(format!("{kind}; use download-to-file"));
+    }
+    let body = page.body_text();
+    let mode = if page.is_html() {
+        DumpMode::Readability
+    } else {
+        DumpMode::Html
+    };
+    let base = Some(page.final_url.as_str());
+    let text = render_html(mode, &body, base)?;
+    match empty_render_reason(mode, &body, &text, base) {
+        Some(reason) => Err(format!("nothing to read: {reason}")),
+        // 잘려도 남도록 안내가 먼저
+        None => Ok(match thin_page_note(&page, false) {
+            Some(note) => format!("{note}\n{text}"),
+            None => text,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::web::MAX_SEARCH_RESULTS;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    // 요청마다 다음 응답을 주는 로컬 서버
+    fn serve(replies: Vec<(&'static str, &'static str, &'static str)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (status, content_type, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 8192];
+                let _ = stream.read(&mut buffer);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.read(&mut buffer);
+            }
+        });
+        base
+    }
+    fn hit(url: String) -> SearchHit {
+        SearchHit {
+            title: "T".to_string(),
+            url,
+            snippet: String::new(),
+        }
+    }
 
     #[test]
     fn requires_a_query() {
         assert!(handle_web_search(&json!({})).is_error);
         assert!(handle_web_search(&json!({ "query": "  " })).is_error);
-        let result = handle_web_search(&json!({ "query": "x", "engine": "yandex" }));
+        let result = handle_web_search(&json!({ "query": "x", "engine": "altavista" }));
         assert!(result.is_error);
     }
 
@@ -248,5 +304,94 @@ mod tests {
         }];
         let pages = fetch_pages(&hits, 100);
         assert!(pages[0].starts_with("(fetch failed:"), "{pages:?}");
+    }
+
+    #[test]
+    fn empty_results_name_the_engines_that_did_not_answer() {
+        let mut outcome = SearchOutcome {
+            engine: "Yandex",
+            hits: Vec::new(),
+            failures: vec!["Google: HTTP 403".to_string()],
+        };
+        assert_eq!(
+            render_hits("q", &outcome),
+            "Yandex results for \"q\": none (other engines; Google: HTTP 403)"
+        );
+        outcome.failures.clear();
+        assert_eq!(render_hits("q", &outcome), "Yandex results for \"q\": none");
+    }
+
+    #[test]
+    fn fetch_pages_keeps_only_readable_text() {
+        for (reply, expected) in [
+            (("200 OK", "text/plain", "hello text"), "hello text"),
+            (
+                ("304 Not Modified", "text/html", ""),
+                "(fetch failed: HTTP 304)",
+            ),
+            (
+                ("404 Not Found", "text/html", "<p>gone</p>"),
+                "(fetch failed: HTTP 404)",
+            ),
+            (
+                ("200 OK", "application/pdf", "%PDF-1.7 raw"),
+                "(fetch failed: a PDF document; use download-to-file)",
+            ),
+            (
+                ("200 OK", "text/html", ""),
+                "(fetch failed: nothing to read: the body is empty)",
+            ),
+            (
+                (
+                    "200 OK",
+                    "text/html",
+                    "<html><body><script>x()</script></body></html>",
+                ),
+                "(fetch failed: nothing to read: the page has no readable text without running its scripts; dump html shows the source)",
+            ),
+        ] {
+            let pages = fetch_pages(&[hit(serve(vec![reply]))], 100);
+            assert_eq!(pages, [expected]);
+        }
+    }
+
+    #[test]
+    fn fetch_pages_names_login_pages_and_empty_shells() {
+        let login = vec![
+            ("302 Found", "text/html\r\nLocation: /login", ""),
+            ("200 OK", "text/html", "<p>Skip</p>"),
+        ];
+        let shell = vec![(
+            "200 OK",
+            "text/html",
+            "<p>Please enable JavaScript.</p><script src=a.js></script>",
+        )];
+        let short = vec![("200 OK", "text/html", "<p>pong</p>")];
+        let hits = [login, shell, short].map(|replies| hit(serve(replies)));
+        let pages = fetch_pages(&hits, 300);
+        assert!(
+            pages[0].starts_with("(fetch failed: HTTP 200 login page"),
+            "{pages:?}"
+        );
+        assert!(
+            pages[1].starts_with("[note: nearly no text (25 chars)"),
+            "{pages:?}"
+        );
+        assert_eq!(pages[2], "pong");
+    }
+
+    #[test]
+    fn cancel_reaches_the_page_threads() {
+        // 접속만 받고 답하지 않는 서버
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let _scope = enter_cancel_scope(Some(Arc::new(AtomicBool::new(true))));
+        let started = Instant::now();
+        let pages = fetch_pages(&[hit(url)], 100);
+        assert!(started.elapsed() < Duration::from_secs(3), "{pages:?}");
+        assert!(
+            pages[0].to_ascii_lowercase().contains("cancel"),
+            "{pages:?}"
+        );
     }
 }

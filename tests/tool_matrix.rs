@@ -1,3 +1,4 @@
+use loopback::accept_client;
 use rust_fs_mcp::{catalog, tools};
 use serde_json::{Value, json};
 use std::fs;
@@ -7,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[path = "../src/core/call/budget/loopback.rs"]
+mod loopback;
 
 // 1. Public tool matrix -------------------------------------------------------
 #[test]
@@ -360,7 +364,7 @@ fn serve_once(body: &'static str) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let join = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_client(&listener).expect("no client connected");
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();

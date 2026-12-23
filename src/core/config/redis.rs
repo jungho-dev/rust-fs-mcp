@@ -293,14 +293,14 @@ mod tests {
     }
     #[test]
     fn plain_password_stays_out_of_debug_output() {
-        let text = "[redis]\nhost = \"h\"\npassword = 'sentinel-secret'\n";
+        let text = "[redis]\nhost = \"h\"\npassword = 'dummy-sentinel'\n";
         let (settings, warnings) = parse_settings(text);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
             settings.redis[0].password,
-            PasswordSource::Plain("sentinel-secret".to_string())
+            PasswordSource::Plain("dummy-sentinel".to_string())
         );
-        assert!(!format!("{settings:?}").contains("sentinel-secret"));
-        assert!(!format!("{:?}", settings.redis[0]).contains("sentinel-secret"));
+        assert!(!format!("{settings:?}").contains("dummy-sentinel"));
+        assert!(!format!("{:?}", settings.redis[0]).contains("dummy-sentinel"));
     }
 }

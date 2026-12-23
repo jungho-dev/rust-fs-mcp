@@ -2,15 +2,20 @@
 //! core::sql::fake_server
 //!
 //! Test-only loopback MySQL server that replays prepared replies and records the client requests.
+//! A second, live server answers every statement with OK and hangs or trickles on marked ones.
 //! Holds the packet builders and sample values the unit tests of this folder share.
 //!
 
 use super::connection::COM_QUIT;
-use super::handshake::{CLIENT_CONNECT_WITH_DB, CLIENT_LENENC_AUTH_DATA, REQUIRED_SERVER_FLAGS};
+use super::handshake::{CLIENT_CONNECT_WITH_DB, CLIENT_LENENC_AUTH_DATA};
+use super::handshake::{NATIVE_PLUGIN, REQUIRED_SERVER_FLAGS};
 use super::packet::FRAGMENT_BYTES;
 use super::types::{ConnectOptions, RowLimits, column_type};
+use crate::core::call::budget::CallBudget;
+use crate::core::call::budget::loopback::accept_client;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -123,10 +128,10 @@ pub(super) fn spawn_fake_server(
         password: TEST_PASSWORD.into(),
         database: Some("db".into()),
         connect_timeout: Duration::from_secs(5),
-        io_timeout: Duration::from_secs(5),
+        budget: CallBudget::start(Duration::from_secs(10)),
     };
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_client(&listener).expect("no client connected");
         let mut requests = Vec::new();
         stream.write_all(&frame_packets(0, &[greeting])).unwrap();
         for reply in replies {
@@ -160,4 +165,79 @@ pub(super) fn spawn_fake_server(
         requests
     });
     (options, server)
+}
+
+// 2. Live server --------------------------------------------------------------
+pub(crate) struct FakeMysql {
+    pub(crate) port: u16,
+    statements: Arc<Mutex<Vec<String>>>,
+}
+impl FakeMysql {
+    // 연결 구분 없는 수신 순서
+    pub(crate) fn statements(&self) -> Vec<String> {
+        self.statements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+// 연결마다 OK 응답, HANG 문장 무응답, TRICKLE 문장 100 ms 당 1바이트 (30초 분량)
+pub(crate) fn spawn_live_mysql() -> FakeMysql {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let statements = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&statements);
+    let serve_client = |mut stream: TcpStream, number: u32, recorded: &Mutex<Vec<String>>| {
+        // 1. 인사말 (연결 번호 = 순번) 과 인증
+        let mut greeting = build_greeting(NATIVE_PLUGIN);
+        greeting[12..16].copy_from_slice(&number.to_le_bytes());
+        stream.write_all(&frame_packets(0, &[greeting])).ok()?;
+        let read_request = |stream: &mut TcpStream| -> Option<Vec<u8>> {
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).ok()?;
+            let request_len = u32::from_le_bytes([header[0], header[1], header[2], 0]);
+            let mut request = vec![0u8; request_len as usize];
+            stream.read_exact(&mut request).ok()?;
+            Some(request)
+        };
+        read_request(&mut stream)?;
+        let accepted = frame_packets(2, &[OK_PAYLOAD.to_vec()]);
+        stream.write_all(&accepted).ok()?;
+
+        // 2. 문장 기록과 응답
+        let reply = frame_packets(1, &[OK_PAYLOAD.to_vec()]);
+        loop {
+            let request = read_request(&mut stream)?;
+            if request == [COM_QUIT] {
+                return Some(());
+            }
+            let sql = String::from_utf8_lossy(&request[1..]).into_owned();
+            recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(sql.clone());
+            if sql.contains("HANG") {
+                // 클라이언트가 닫을 때까지 무응답
+                read_request(&mut stream);
+                return None;
+            }
+            if sql.contains("TRICKLE") {
+                let slow_reply = frame_packets(1, &[[&OK_PAYLOAD[..], &[0; 293]].concat()]);
+                for byte in slow_reply {
+                    stream.write_all(&[byte]).ok()?;
+                    thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            }
+            stream.write_all(&reply).ok()?;
+        }
+    };
+    thread::spawn(move || {
+        let clients = std::iter::from_fn(|| accept_client(&listener));
+        for (number, stream) in (1u32..).zip(clients) {
+            let recorded = Arc::clone(&recorded);
+            thread::spawn(move || serve_client(stream, number, &recorded));
+        }
+    });
+    FakeMysql { port, statements }
 }

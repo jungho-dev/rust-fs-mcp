@@ -5,6 +5,7 @@
 //! Result values stay raw bytes (`None` = SQL NULL); the caller maps them with `column_type` and the flags.
 //!
 
+use crate::core::call::budget::CallBudget;
 use std::fmt;
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ pub struct ConnectOptions {
     pub password: String,
     pub database: Option<String>,
     pub connect_timeout: Duration,
-    pub io_timeout: Duration,
+    pub budget: CallBudget,
 }
 // 비밀번호 비노출
 impl fmt::Debug for ConnectOptions {
@@ -30,7 +31,7 @@ impl fmt::Debug for ConnectOptions {
             .field("password", &"<redacted>")
             .field("database", &self.database)
             .field("connect_timeout", &self.connect_timeout)
-            .field("io_timeout", &self.io_timeout)
+            .field("budget", &self.budget)
             .finish()
     }
 }

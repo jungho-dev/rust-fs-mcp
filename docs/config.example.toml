@@ -11,6 +11,11 @@
 # Per-result byte budget. Default 30000 (19000 for Copilot CLI).
 # max_bytes = 30000
 
+# Tools a schema-deferring host such as Claude Code loads on demand instead of upfront; the tools themselves stay available.
+# Each upfront schema costs context in every session, and a deferred tool costs one extra lookup before its first call.
+# [tools]
+# defer = ["git-diff", "git-show", "git-status", "file-diff", "web-extract", "download-to-file"]
+
 # Uncomment to turn on the read-only mysql-query tool (host and user are required).
 # [mysql]
 # host = "db.example.invalid"
@@ -41,8 +46,12 @@
 # Web transport for the web tools: transport is "wreq" (default) or "ureq".
 # profile is "chrome149" (default) or "chrome148"; any other chrome<digits> name is accepted and runs as chrome149.
 # proxy is an optional proxy URL (empty or omitted = none); identity_retry defaults to true.
+# browser (default false) lets web-fetch open a page that refused plain requests in an installed Chrome, Chromium, Brave,
+# or Vivaldi. It runs without a window, with an empty profile, and runs the scripts of that page, so it stays off until
+# you turn it on. Reddit and other sites that answer with a JavaScript check need it.
 # [web]
 # transport = "wreq"
 # profile = "chrome149"
 # proxy = "http://127.0.0.1:8080"
 # identity_retry = true
+# browser = true

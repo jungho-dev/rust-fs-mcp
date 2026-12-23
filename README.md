@@ -19,12 +19,62 @@
     - Batch-first input: same-kind operations take an `items[]` or `paths[]` array and run on a pooled parallel executor.
     - In-process content search on ripgrep's own libraries (`grep-searcher`, `ignore`).
     - A browser-emulating HTTPS transport (`wreq` with Chrome TLS/HTTP2 profiles, coherent `Sec-Ch-Ua*` client hints, cookie jar, decompression, optional proxy) behind a per-hop SSRF guard, with a tokio-free `ureq` fallback.
+    - `web-fetch` reads a refused page through fallback steps: a second client identity, then the Wayback Machine, and, with `browser = true` under `[web]`, an installed Chromium-based browser without a window that also opens script-only pages; [Network And Privacy](#network-and-privacy) names every outside service a call can contact.
     - One compact response envelope, size-bounded to stay under an MCP client's output-token cap.
 4. **Documents**
     - Korean version: [README-ko.md](README-ko.md)
+    - Changes that can break an existing 0.4.x call: [Coming From 0.4.x](#coming-from-04x)
     - Source tree: [ARCHITECTURE.md](ARCHITECTURE.md)
     - Routing guides for agent instruction files: [Claude Code](docs/claude/FS.md), [Codex](docs/codex/FS.md), [GitHub Copilot](docs/copilot/FS.md), [Gemini CLI](docs/gemini/FS.md), [OpenCode](docs/opencode/FS.md)
     - License: [LICENSE.md](LICENSE.md)
+
+---
+
+## Coming From 0.4.x
+
+1. **Building from source**
+    - The build needs Rust 1.98 or newer; version 0.4.16 needed 1.88.
+    - The default build compiles BoringSSL, so it needs CMake, an LLVM libclang, and Git, plus NASM on x86_64 Windows; [Build From Source](#build-from-source) has the details.
+    - `cargo install rust-fs-mcp --no-default-features` is the light build. It needs none of those tools, only a C compiler, as before.
+    - The light build has no Chrome TLS and HTTP/2 emulation, no cookie jar, no `br`, `deflate`, or `zstd` decompression, and no `[web]` `proxy`, `profile`, or `identity_retry`; every tool and every `web-fetch` fallback step stays.
+    - The release archives need no build tools.
+2. **Arguments**
+    - Every call is checked against the tool's schema before anything runs. An unknown key, a wrong type, an unknown option value, or a missing required value is refused with `Nothing ran: ...` instead of being ignored, and one bad item stops the whole batch.
+    - Sending a text together with its file (such as `content` with `content_path`), or `tail_lines` with a `start_line` above 1, is an error.
+3. **Files and edits**
+    - `path-move` refuses an existing destination unless `force: true` is set; it used to replace the destination silently.
+    - `file-edit-lines` with `after: true` past the last line is an error; it used to append.
+    - `file-write` with `mode: "append"` converts the text to the file's own encoding and line endings, and it is an error when that encoding cannot hold a character or when non-ASCII text goes to a file that is not valid UTF-8, UTF-16, or EUC-KR; it used to add UTF-8 bytes to any file.
+    - A write fails when the file changed on disk after the tool read it.
+    - `wordMatch` in `file-replace` and `fs-search` follows `rg -w`, so a pattern that starts or ends with a symbol, such as `--flag` or `@Autowired`, matches too.
+    - `file-replace` with `mode: "ast"` refuses a replacement variable that the pattern does not capture; it used to write empty text there.
+    - `file-diff` refuses text with NUL bytes unless it is UTF-16; it used to refuse only text that it could not decode.
+    - `dir-list` lists links too, as `name@`; it used to leave them out.
+4. **Search**
+    - An `fs-search` pattern that needs a newline (`\n`) requires `multiline: true`; without it the call is an error, not zero matches.
+    - `maxResults` counts matches only, not their context lines, and the kept matches are the first in path order.
+    - `maxResults: 0` is an error in `fs-search`; it used to return an empty result.
+5. **Git**
+    - `paths`, `filesToStage`, and `filePath` are read from the `path` you pass, not from the repository root, and a name that exists only from the root is refused.
+    - `git-diff` with `staged: true` takes one revision; two revisions or a range is an error.
+    - `git-add` with `paths: []` is an error; it used to stage everything under `path`, which a call without `paths` still does.
+    - `git-add`, `git-commit`, and `git-amend` refuse a repository whose `core.worktree` or `GIT_WORK_TREE` points elsewhere.
+6. **Web**
+    - `web-search` has no `page` option and no `bing` engine; `engine` takes `auto`, `google`, `duckduckgo`, `yandex`, or `seznam`.
+    - `web-fetch` returns an error for a binary body and for a page with nothing to read, and `file-read` with `isUrl` also for a status outside 2xx and a bot challenge; these used to come back as content.
+    - A redirect to a login page no longer counts as a success: `web-fetch` starts its fallback steps, and `fetchTop`, `download-to-file`, and `file-read` with `isUrl` return an error.
+    - When a site refuses it, `web-fetch` asks once more as a second client and then asks the Wayback Machine; `fallback: false` turns every such step off. An installed browser joins these steps only with `browser = true` under `[web]`.
+    - `download-to-file` writes only a complete, non-empty 2xx response that is not a bot challenge or a login page; an error page or an empty download is refused.
+    - A public page can no longer redirect a request to loopback.
+7. **Databases**
+    - `mysql-query` also refuses sequence changes, more replication wait functions, plugin functions that change server state, and control characters outside quoted text.
+    - `sqlite-query` refuses values for `PRAGMA`s that change the whole server process.
+    - `redis-command` also refuses `SAVE`, `SWAPDB`, `CLIENT PAUSE`, `CLIENT UNPAUSE`, `ACL LOG RESET`, and changes to ACL users.
+8. **Protocol and results**
+    - A JSON-RPC array gets an array reply only after the client negotiated `2025-03-26`.
+    - Successful items of the write tools return one short line, and in lossless mode they carry no `[meta]` fields, so a script that parses those lines needs an update.
+    - The text of `proc-list` starts with a count line, such as `200 of 340 processes`, above the header line.
+    - `tools/list` leaves out rarely sent keys, such as `args_path` and `content_offset`; calls that send them work as before.
 
 ---
 
@@ -45,7 +95,8 @@
     - `x86_64-unknown-linux-gnu`
     - `aarch64-unknown-linux-gnu`
 5. **crates.io**
-    - Build from source instead with `cargo install rust-fs-mcp` (Rust 1.98 or newer; the default `web-wreq` feature needs the BoringSSL build prerequisites in Build From Source): [crates.io/crates/rust-fs-mcp](https://crates.io/crates/rust-fs-mcp).
+    - Build from source instead with `cargo install rust-fs-mcp` (Rust 1.98 or newer; the default `web-wreq` feature needs the BoringSSL build prerequisites in Build From Source, and `--no-default-features` builds without them): [crates.io/crates/rust-fs-mcp](https://crates.io/crates/rust-fs-mcp).
+    - Set `LIBSQLITE3_FLAGS=SQLITE_ENABLE_MATH_FUNCTIONS` in the environment for that build when you want SQLite math functions such as `sqrt()`; `cargo install` does not read this repository's `.cargo/config.toml`, so without the variable `sqlite-query` has none. The release archives include them.
 
 ### 2. Verify
 
@@ -68,7 +119,7 @@ $zip = ".\rust-fs-mcp-x86_64-pc-windows-msvc.zip"
 
 1. **Server command**
     - The server takes no arguments; the client only needs the absolute path to the binary.
-    - The binary also accepts an internal `--isolated-worker` flag that only the server passes when it spawns its own fancy-regex worker; never put it in a client config.
+    - The binary also accepts an internal `--isolated-worker` flag that only the server passes, for its own fancy-regex worker and for the guard that ends an external tool when the server is killed; never put it in a client config.
     - On Windows, point to `rust-fs-mcp.exe` and use forward slashes or escaped backslashes in JSON.
 2. **JSON config**
     - Claude Code, Claude Desktop, and most other MCP clients accept this `mcpServers` shape.
@@ -99,8 +150,15 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 2. **Protocol version**
     - The server negotiates `2024-11-05`, `2025-03-26`, or `2025-06-18` automatically, so the client needs no version setting.
     - `ping` returns an empty result, and `logging/setLevel` accepts the standard MCP log levels.
-    - `notifications/cancelled` stops the cancelled call's `fs-search` or `path-find` walk, kills its fancy-regex worker, and sends no response for it.
-    - A write never stops halfway: a cancelled write tool finishes its write, except a fancy-regex `file-replace` cancelled while planning, which writes nothing.
+    - `notifications/cancelled` stops the cancelled call's `fs-search` or `path-find` walk, kills its fancy-regex worker, ends its MySQL, Redis, SQLite, or web call, and sends no response for it.
+    - A cancelled call, a timeout, or the end of the server also stops every process an external tool started: `git`, `ast-grep`, `pdftotext`, `magick`, and the browser.
+    - A stopped `git-add` or `git-commit` leaves no lock file behind; a cancelled `git-commit` either changes nothing or leaves a complete commit with an up-to-date index, and a commit that already landed is reported.
+    - A file write never stops halfway: a cancelled write tool finishes its write, except a fancy-regex `file-replace` cancelled while planning, which writes nothing, and a cancelled `download-to-file`, which leaves the destination as it was.
+    - When the client closes stdin, the server gives running calls 1 second, cancels the rest, and exits; it waits longer only for calls that are writing files.
+    - At most 64 calls run at once and up to 256 more wait, as long as their requests stay within 64 MiB together; a further call gets error `-32000` with `Server busy`.
+    - A JSON-RPC array gets an array reply only after the client negotiated `2025-03-26`; any other version, and an invalid message, gets error `-32600`.
+    - A panic inside a tool ends only that call with error `-32603`, or only that item in a parallel batch, and the server keeps running; what the call changed before that point stays changed, so check it before retrying.
+    - A stack overflow or running out of memory still ends the server.
 3. **Agent routing**
     - Load the routing guide for your agent from its instruction file so the agent prefers these tools over its built-in ones:
         1) Claude Code: [docs/claude/FS.md](docs/claude/FS.md), imported from `CLAUDE.md`;
@@ -141,41 +199,61 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `mysql-query`, when listed, declares `readOnlyHint: true` and `openWorldHint: false`.
     - `sqlite-query` and `redis-command`, when listed, declare `readOnlyHint: false`, `destructiveHint: true`, and `openWorldHint: false`; neither carries `anthropic/alwaysLoad`.
     - `_meta` `anthropic/alwaysLoad: true` marks the tools that a schema-deferring host such as Claude Code exposes from the start instead of behind `ToolSearch`: `file-read`, `file-read-line-range`, `file-write`, `dir-create`, `dir-list`, `path-copy`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, and `proc-list` on Windows (21 tools on Windows, 20 elsewhere).
+    - `defer` under `[tools]` in config.toml takes names out of this set; a deferred tool stays listed and callable.
     - `file-write`, `dir-create`, `path-copy`, `path-remove`, `file-diff`, and `proc-list` join the original eleven because a deferred tool needs a `ToolSearch` call first, so agents ran the built-in `Write` and Bash `mkdir`, `cp`, and `rm` instead.
 
 ### 2. Files And Directories
 
 1. **file-read**
     - Reads text, binary, image, and directory targets in parallel.
-    - Each item takes an optional `offset`/`length` slice.
-    - `isUrl: true` fetches an HTTP/HTTPS URL through the shared web client.
+    - `paths[]` reads whole targets; each `items[]` entry takes an optional `offset`/`length` slice, in characters for text.
+    - `allowMissing: true`, for the whole call or on one `items[]` entry, reports a missing path instead of failing.
+    - `isUrl: true` fetches an HTTP/HTTPS URL through the shared web client and returns only a readable text page: a status outside 2xx, a bot challenge, a redirect to a login page, a binary, or an empty body is an error, which names `web-fetch` or `download-to-file` when that tool can help.
     - Images: `png`, `jpg`, `gif`, and `webp` return as image blocks; `avif`, `heic`, `heif`, `bmp`, `tif`, `tiff`, `ico`, and `jxl` are converted to lossless `webp` through `magick`, at most 2000x2000, redone at quality 90 when the lossless result passes 3.5 MB. A `png`, `jpg`, `gif`, or `webp` original over 5 MB is downscaled the same way (`downscaledFrom` reports the original size); without `magick` it goes out unchanged.
+    - While the images of one call add up to more than 9,000,000 bytes, the largest originals are downscaled the same way, one by one.
     - PDF: returns the text from `pdftotext`; `items[].pages` takes `"N"` or `"N-M"` (1-based), each page starts with a `--- page N ---` line, and `pages` on a non-PDF file is an error.
     - `magick` and `pdftotext` resolve through `RUST_FS_MCP_MAGICK` and `RUST_FS_MCP_PDFTOTEXT` (an absolute path), then absolute `PATH` entries; each runs without a shell with the file path as one argv item.
 2. **file-read-line-range**
     - Returns a 1-based line range (`start_line`, optional `line_count`) with line numbers, using native streaming.
-    - `tail_lines` returns the last N lines with their real 1-based line numbers, plus `totalLines` and `startLine` (shell `tail -n`); combining it with `start_line` or `line_count` is an error.
+    - `tail_lines` returns the last N lines with their real 1-based line numbers, plus `totalLines` and `startLine` (shell `tail -n`); it wins over `line_count`, and combining it with a `start_line` above 1 is an error.
+    - A `start_line` past the end returns `[no line N: the file has M lines]`, and an empty file returns `[the file is empty: 0 lines]`.
 3. **file-write**
     - Rewrites or appends (`mode`); large content can come from `content_path`.
-    - Concurrent calls that write the same file (`file-write`, `file-edit`, `file-edit-lines`, `file-replace`) run one at a time, so no update is lost; `dryRun` previews take no lock.
+    - An append takes the file's own encoding and line endings; a character that encoding cannot hold, or non-ASCII text for a file that is not valid UTF-8, UTF-16, or EUC-KR, is an error, and nothing is written.
+    - A rewrite writes UTF-8, and when that changes the encoding or the line endings of a text file up to 16 MiB, the reply says so, as in `EUC-KR -> UTF-8, CRLF -> LF`.
+    - Calls that write the same file (`file-write`, `file-edit`, `file-edit-lines`, `file-replace`) run one at a time, also when they come from different servers or reach the file through different links, so no update is lost; a wait of more than 30 seconds is an error, and `dryRun` previews take no lock.
+    - When another program changes the file between the read and the write, the call fails with `the file changed on disk after it was read; nothing was written, retry`.
+    - A write replaces the file in one atomic step and keeps its permissions (ACL), attributes, alternate data streams, and creation time.
+    - A file with hard links, or one the system does not let be replaced, is written in place so its links stay; if that write fails, the error names the file that holds the complete new content.
+    - A killed server can leave a `*.fsmcp.tmp` file behind; a later write in the same folder removes it once it is older than 10 minutes and the original file exists, and `*.kept.fsmcp.tmp` files are never removed. In a folder where the account may not delete, writes work but such files stay.
+    - File names work up to the file system limit, 255 characters on NTFS, and `name:stream` writes that alternate data stream in place.
 4. **dir-create**
     - Creates one or many directories.
 5. **dir-list**
     - Lists directories with `depth`, `maxEntries`, `includeFiles`, `excludePatterns`, and `allowMissing`.
     - Hides `node_modules/`, `target/`, and `.git/` unless the listed path is inside one; `noDefaultExcludes: true` shows them.
+    - Links are shown as `name@` and never entered; with `includeFiles: false` only links to folders and broken links are shown.
+    - An empty listing names the default-hidden folders it left out, as in `[0 entries, but node_modules/ hidden by default (noDefaultExcludes: true)]`.
 6. **Legacy encodings**
-    - Reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 automatically and write edits back in the original encoding.
+    - Reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 automatically and write edits back in the original encoding; a character that encoding cannot hold is an error, and nothing is written.
     - A UTF-16 file without a BOM is decoded too when at least 75% of its NUL bytes sit at the same byte parity and the decoded text has no NUL or control characters.
+    - `git-diff` and `git-show` decode EUC-KR/CP949 file contents too.
     - The detected encoding is reported as `encoding`.
 
 ### 3. Paths And Edits
 
 1. **path-copy, path-move, path-remove**
-    - Copy, move or rename, and delete with `recursive`/`force` flags.
+    - Copy, move or rename, and delete; a move across volumes copies and then removes the source.
+    - `path-copy` and `path-remove` take `recursive`, required for a directory, and `force`, which lets a copy write over an existing destination and a remove accept an absent path.
+    - `path-move` needs no `recursive` and refuses an existing destination unless `force: true` replaces it; a rename that changes only letter case works without `force`.
+    - A move across volumes finishes the whole copy next to the destination before it removes the source, and it refuses a directory that contains links, naming them; read-only files and folders move too and stay read-only.
+    - Such a move removes only what it copied, so a file that another program adds to the source meanwhile stays there, and the error says that the source could not be removed completely.
     - Independent paths run in parallel; overlapping paths fall back to a sequential runner.
-    - `path-copy` refuses to copy a directory into itself or its own subtree.
+    - `path-copy` refuses to copy a path onto itself or into its own subtree; links inside a copied directory are skipped, and the result names them and counts them in `skippedLinks`.
+    - `path-remove` on a link removes the link and keeps its target.
+    - A recursive removal that fails partway reports `N of M entries were removed, K are left`.
 2. **path-stat**
-    - Returns metadata for many paths at once.
+    - Returns metadata for many paths at once; a link whose target is unreachable reports `isSymlink`, `linkTarget`, and `targetError`.
     - `lines: true` adds `lineCount`, `crlfLines`, `lfLines`, `finalNewline`, and `encoding` (detected from the first 64 KiB) for regular files, like shell `wc -l` and `file`; a file with a NUL in its first 8 KiB that does not look like UTF-16 reports `binary: true` instead.
     - `hash: "sha256"` adds `sha256` (lowercase hex, binary files included), like shell `sha256sum`.
     - Both options stream the file in 64 KiB chunks.
@@ -184,15 +262,17 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `old_string` must match exactly `expected_replacements` times (default 1); otherwise the edit fails with the matching line numbers and changes nothing.
     - An empty `old_string` is rejected.
     - `replace_all: true` replaces every match when `expected_replacements` is omitted; `expected_replacements` wins when both are set.
-    - When `old_string` is not found, the error ends with the first hint that applies:
+    - When `old_string` is not found, the error tells what the file has instead:
         1) `new_string is already present at line N`;
         2) `lines A-B match except for whitespace`;
-        3) `closest line N: <line>`;
-        4) `no similar line found`.
-    - When a single-line `old_string` is replaced by multi-line text, the new lines take the file's dominant line ending.
+        3) `closest text is line N`, or `lines A-B`, with the characters that differ;
+        4) `ambiguous: N places are equally near`, or `no similar line found`.
+    - When one place is clearly meant, the error ends with a ready retry, either `file-edit-lines` with its line numbers or the exact text to send as `old_string`.
+    - Multi-line `new_string` takes the file's dominant line ending.
 4. **file-edit-lines**
-    - Replaces, inserts, or deletes by 1-based line number.
-    - Preserves the file's original line endings, including a missing final newline.
+    - Replaces lines `start_line` to `end_line` (1-based; `end_line` defaults to `start_line`) with `replacement`; an empty `replacement` deletes them, and `after: true` inserts after `end_line` instead, where a line past the end of the file is an error.
+    - `expected_lines` rejects the edit when the file's line count differs, unless the value equals the length of the selected range.
+    - The new lines take the file's dominant line ending, every other line keeps its own, and a missing final newline stays missing.
 5. **dryRun**
     - `file-edit` and `file-edit-lines` items take `dryRun` (default `false`): every validation and the encode step run, and only the write is skipped.
     - The result is `Would edit ...` plus a unified diff; an identical edit says `No changes`, and a line-ending-only edit says `Only line endings would change` with `eolChanged`.
@@ -204,14 +284,18 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Each item takes `timeout_ms` (default 25000) and has a 256 MiB result cap.
     - A fancy-regex item runs in a kill-able worker process that streams match spans back as it finds them, so only the result cap and `maxReplacements` bound it; the worker is killed at the item's `timeout_ms`, and a kill or worker crash fails the item, writes nothing, and leaves the server running.
     - The replacement expands `$1`, `${1}`, `${name}`, and `$$`; an ambiguous `$1a` or `$1_x` and an unknown group reference are rejected.
-    - `mode: "literal"` inserts the replacement verbatim; `mode: "ast"` rewrites by ast-grep pattern and template, keeping the outermost of nested matches like `ast-grep -U`.
+    - Line breaks in the replacement take the file's dominant line ending, unless the pattern itself names a line end (`\n`, `\r`, `\R`); a multi-line literal pattern written with LF also matches a CRLF file.
+    - A regex with a bare `\n` that finds nothing in a CRLF file gets the hint `write \r?\n for \n`.
+    - `mode: "literal"` inserts the replacement verbatim apart from line endings; `mode: "ast"` rewrites by ast-grep pattern and template, keeping the outermost of nested matches like `ast-grep -U`.
+    - In `ast` mode, `lang` applies whatever the file extension is; when the file does not parse as `lang`, nothing is written and the error names the line.
+    - An `ast` replacement can use only the variables that the pattern captures; any other, and every `$_NAME`, is refused before anything is written, because ast-grep would put empty text there.
     - `maxReplacements` caps the matches in file order (`0` replaces all, like `sd -n`); `expectedReplacements` writes nothing on a count mismatch.
     - Every item is planned in memory before any write, so one failing item writes nothing; same-file items apply in order.
     - Files of 512 KiB or more build each item's unified diff preview from the replacement edit spans instead of a full Myers diff, and fall back to the full diff when spans exceed 250,000 or a shape is unsupported.
     - `dryRun: true` on any item previews the whole call; applied edits return each item's unified diff too.
     - UTF-8 (BOM kept), UTF-16 LE/BE BOM, and EUC-KR/CP949 files are written back in their original encoding.
     - Differences from `sd`:
-        1) `wordMatch` wraps the whole pattern as `\b(?:...)\b`, so an alternation stays word-bounded;
+        1) `wordMatch` keeps the word rule of `rg -w`: `foo|bar` stays word-bounded as a whole, and a pattern that starts or ends with a symbol, such as `--flag`, matches too;
         2) `^` and `$` work on CRLF files;
         3) look-around and backreferences work instead of erroring;
         4) an unknown group reference errors instead of inserting empty text;
@@ -219,7 +303,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 7. **file-diff**
     - Compares `path` with `otherPath`, or with inline `content` or `content_path`, as a git-style unified diff without git.
     - Options: `contextLines` (3), `ignoreWhitespace` (`git diff -b`), and `algorithm` `myers` (default), `patience`, or `histogram`.
-    - CRLF and LF are folded before comparing and reported as `eolChanged`; binary files are refused, and each side is limited to 64 MiB.
+    - CRLF and LF are folded before comparing and reported as `eolChanged`; text with NUL bytes is refused unless it is UTF-16, and each side is limited to 64 MiB.
     - Both sides decode UTF-8, UTF-16, and EUC-KR.
     - A long diff is capped near the output budget with `truncated: true` while the insertion and deletion counts stay exact.
 8. **ast-grep lookup**
@@ -228,7 +312,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
         2) on Windows, the server executable's folder, System32, and the Windows folder, in the Rust standard `Command` order;
         3) absolute `PATH` entries, skipping empty and relative ones;
         4) the native executable of an npm `@ast-grep/cli` install next to an `ast-grep.cmd` shim.
-    - On Windows the child runs in a Job Object, so a timeout also ends its descendants; on Unix it gets its own process group, killed as a whole.
+    - On Windows every external tool runs in a Job Object and on Unix in its own process group, so a timeout, a cancelled call, or the end of the server also ends its descendants.
     - When the server has a console, as under Claude Code's hidden conhost, the child inherits it; without one the server keeps `CREATE_NO_WINDOW`, about 7 ms more.
 
 ### 4. Search
@@ -236,17 +320,24 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 1. **fs-search**
     - Runs ripgrep-compatible regex content search in-process and returns the batch result directly.
 2. **Flags**
-    - `ignoreCase`, `literal` (`rg -F`), `wordMatch` (`rg -w`), `multiline` (`rg -U`), `contextLines`, `includeHidden`, `filePattern`, `maxResults`, `maxColumns`, `respectGitignore`, `encoding`
+    - `ignoreCase`, `literal` (`rg -F`), `wordMatch` (`rg -w`), `multiline` (`rg -U`), `contextLines`, `includeHidden`, `filePattern`, `excludePatterns`, `maxResults`, `maxColumns`, `respectGitignore`, `noDefaultExcludes`, `encoding`, `timeout_ms`
+    - `filePattern` takes globs joined with `|`, such as `*.rs|*.toml`.
+    - `excludePatterns` is an array of globs that leave files out; it wins over `filePattern`.
 3. **Defaults**
     - Smart-case when `ignoreCase` is omitted.
     - Repository `.gitignore` files are respected; `respectGitignore: false` includes ignored files.
-    - Lines longer than `maxColumns` (500) are clipped around the match.
+    - `node_modules/` and `target/` are skipped, and `.git/` too under `includeHidden: true`, unless `noDefaultExcludes: true` or the search root is inside one.
+    - `contextLines` is 2 and `timeout_ms` is 25000.
+    - Lines longer than `maxColumns` (500) are clipped around the match; `0` keeps lines whole, but one longer than half the output budget is still clipped.
 4. **Results**
-    - Results are sorted by path.
+    - Results are sorted by path, and a limit keeps the first matches in that order.
+    - `maxResults` (1 or more) counts matches only, and each one keeps its context lines.
     - Collection stops at the response budget with `limitReached: true`.
     - A timeout returns the matches found so far with `timedOut: true`.
-    - A missing search path is an error, not zero matches.
+    - A missing search path is an error, not zero matches, and the error names the nearest existing folder and the closest names.
     - `totalCount` counts matched lines only, excluding file headings and context lines; with `limitReached: true` it counts the returned match lines, a lower bound.
+    - The items of a batch share the output budget: small ones stay whole, larger ones are cut, and `totalCount` then counts what is shown.
+    - When something was not searched, one bracketed line above the matches names it and the option that includes it, such as `[0 matches here, but 2 in node_modules (noDefaultExcludes: true)]`; with matches present, hidden and gitignored skips stay silent.
 5. **Pattern flavor**
     - Rust regex: a linear-time engine with Unicode-aware `\d \w \b`, so Korean word boundaries work.
     - Look-around and backreferences switch to fancy-regex, bounded by a backtrack limit and run in a kill-able worker process stopped at `timeout_ms` + 1 s; a kill or worker crash fails only that item, and the server keeps running.
@@ -254,14 +345,19 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Engine limits, such as an unsupported Unicode-mode change, the recursion depth, or the compiled size, stay errors.
     - `wordMatch` validates the pattern alone before wrapping it, so an unbalanced `)` is a syntax error and `(?x)` comments work.
 6. **Other behavior**
-    - Binary files are skipped.
+    - Binary files are skipped and named; UTF-16 without a BOM is searched.
     - Large patterns can come from `pattern_path`.
     - `^` and `$` match at line edges in CRLF files as in LF files, so `off$`, `^$`, and `^\s*$` return the same lines for both.
-    - A line-by-line search drops the one terminating CR of each line before matching, so `\r` or `\r$` does not match at a CRLF line end; set `multiline: true` to match the CR itself, as in `off\r\n`.
+    - A line-by-line search leaves out the CR at a line end unless the pattern names it, so `\r` and `\r$` find the CRLF lines of a file.
+    - A pattern that needs `\n` never matches line by line, so it is an error without `multiline: true`; an optional `\n` still searches and adds a note.
+    - A multiline pattern with a bare `\n` that finds nothing in CRLF files gets the hint `write \r?\n for \n`.
+    - With `multiline: true`, `$` never matches between `\r` and `\n`, so write `\r\n` instead of `\r$`; a search that finds nothing because of it says so.
 7. **path-find**
     - Finds files and directories by name regex or glob with `fd` semantics, without reading contents, on the same `ignore` walk as `fs-search`.
-    - `pattern` is a smart-case regex, and `glob` is a glob with `|` alternatives; both match the entry name, directories included.
-    - `fullPath: true` matches the root-relative `/` path instead, where `*` stops at `/`, so use `**/*.rs` for any depth.
+    - `pattern` is a smart-case regex, and `glob` is a glob with `|` alternatives; a glob sent as `pattern` is read as a glob when it is not a valid regex or matches nothing as one, and a note says so.
+    - Both match the entry name at any depth, directories included; a `glob` with `/` matches the root-relative path instead, then at any depth when that finds nothing.
+    - An absolute `glob` works below the search root; one that points outside it is an error.
+    - `fullPath: true` matches the root-relative `/` path for both, where `*` stops at `/`, so use `**/*.rs` for any depth.
     - Hidden entries are skipped unless `includeHidden: true` or the pattern or glob starts with `.`.
     - Repository `.gitignore` files are respected like `fs-search`; `node_modules/`, `target/`, and `.git/` are skipped unless `noDefaultExcludes: true` or the root is inside one.
 8. **path-find filters**
@@ -275,32 +371,49 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `details: true` appends a tab, the size in bytes, a tab, and the UTC RFC 3339 modification time.
     - `lines: true` appends a tab and each file's line count (`binary` for a binary file), replacing `find | xargs wc -l`.
     - `sortBy` is `path` (default, component-wise), `modified` (newest first), `size` (largest first), or `lines` (most lines first, implies `lines`); `maxResults` keeps the exact first entries in that order.
-    - `limitReached: true` or `timedOut: true` marks partial results.
+    - `limitReached: true` or `timedOut: true` marks partial results; a timeout before the first entry is an error.
+    - When nothing matches, a second look of at most 500 ms checks the skipped entries and names the switches that find one, such as `nothing matched as asked, but includeHidden: true finds .env`; when the time runs out, the reply says that not everything was checked.
 
 ### 5. Git
 
 1. **Execution**
     - Every git tool requires a `path` and runs the git CLI inside that worktree.
-    - The toplevel is found by walking ancestor `.git` markers (standard gitdir or `gitdir:` file) and cached per requested path, skipping the `git rev-parse` spawn; `GIT_DIR`/`GIT_WORK_TREE`/`GIT_CEILING_DIRECTORIES`, bare repos, UNC paths, and ambiguous shapes fall back to `git rev-parse`.
+    - `paths`, `filesToStage`, and `filePath` are read from `path` (from its folder when `path` is a file); a name that exists only from the repository root is refused with both readings, and nothing is changed.
+    - The toplevel is found on every call by walking ancestor `.git` markers (standard gitdir or `gitdir:` file), without a `git rev-parse` spawn; discovery variables such as `GIT_DIR` and `GIT_WORK_TREE`, bare repos, UNC paths, repository `extensions.*`, a repository owned by another user, and ambiguous shapes are left to `git rev-parse`.
+    - A repository whose `core.worktree` or `GIT_WORK_TREE` points elsewhere is read-only here: `git-status`, `git-diff`, and `git-show` read it and name the folder in `workTree`, while `git-add`, `git-commit`, and `git-amend` refuse it.
     - `git` is resolved from absolute PATH entries only.
     - Git children run with `GIT_TERMINAL_PROMPT=0`, so git never prompts for credentials on the console.
     - On Windows a git child inherits the server console when one is attached and gets `CREATE_NO_WINDOW` otherwise.
-    - A missing path reports `Path does not exist`, a path git does not recognize as a repository reports `Not a git repository`, and any other failure reports `Cannot open the git repository at <path>` with git's own message.
+    - A missing path reports `Path does not exist` with the nearest existing folder and the closest names, a path git does not recognize as a repository reports `Not a git repository`, and any other failure reports `Cannot open the git repository at <path>` with git's own message.
 2. **git-status**
-    - Runs `status --porcelain --branch`.
+    - Runs `status --porcelain --branch`; `includeUntracked: false` hides untracked files.
 3. **git-add**
-    - Stages paths, with `all`/`update`/`force`.
+    - Stages paths, with `all`/`update`/`force`; without `paths` it stages everything under `path`, and `paths: []` is refused.
+    - An ignored file needs `force: true`, and the error says so.
+    - The reply starts with `Files staged: N`; an error after a partial add names the count as `Files staged before this error: N`.
 4. **git-commit**
-    - Injects a default committer identity so commits succeed without local git config.
-    - Accepts an optional author override and supports `amend`/`allow-empty`/`no-verify`.
-    - The message must start with a Conventional Commit header: a lowercase English type, with the summary in any language.
+    - Uses the git config identity and fills in `rust-fs-mcp` only for a missing `user.name` or `user.email`, so commits succeed without local git config.
+    - `author` (`name` and `email`) overrides the author and the committer.
+    - `filesToStage` commits the working-tree content of those files only, untracked ones included; entries that were already staged stay staged, and a refused or failed commit leaves the index as it was.
+    - `filesToStage: ["."]` takes every change under `path`, new files included.
+    - Supports `amend`, `allowEmpty`, and `noVerify`; the message comes from `message` or a `messagePath` file, whose UTF-8 BOM is dropped.
+    - The message must start with a Conventional Commit header: a type that starts with a lowercase English letter, an optional scope, an optional `!`, and a summary; scope and summary take any language.
+    - A commit that landed is reported even when git was cut off afterwards, as `The commit exists, but git did not finish after it`, so check before committing again.
 5. **git-amend**
     - Rewrites the last commit: `--no-edit` when no message is given, otherwise a validated new message.
-    - Supports author override or reset-author, staging, `allow-empty`, and `no-verify`.
+    - Supports `author` or `resetAuthor` (not both), `filesToStage` as in `git-commit`, `allowEmpty`, and `noVerify`.
+    - An amend, here or through `git-commit` `amend`, also resets the author date to the current time.
 6. **git-diff**
-    - Runs `git diff` with `staged`, `nameOnly`, `stat`, `source`/`target`, `contextLines`, `check`, and path filters.
+    - Runs `git diff` with `staged`, `nameOnly`, `stat`, `source`/`target`, `contextLines`, `check`, and `paths` filters; without `paths` it covers the whole repository.
+    - `check` wins over `nameOnly`, `stat`, and `contextLines` in that order.
+    - `staged` compares the index with `HEAD` or with one revision given as `source` or `target`; two revisions or a range with `staged` is an error.
+    - The output is always git's plain diff; git's color, external diff, and textconv settings do not change it, in `git-show` either.
+    - File contents are decoded file by file, as UTF-8 or as EUC-KR/CP949, so one diff can hold both.
+    - The diff of an EUC-KR file comes back as UTF-8 text, so convert it to EUC-KR before `git apply`.
 7. **git-show**
-    - Renders an object (or `objects[]`) and an optional `object:path` through `git show`.
+    - Renders `object` or `objects[]`, not both, through `git show`; without either it shows `HEAD`, and `filePath` shows that file as it was in each one.
+    - `stat: true` shows the file summary instead of the patch, and `format: "raw"` prints the raw commit header.
+    - File contents are decoded as in `git-diff`.
 8. **Option guard**
     - Revision inputs that begin with `-` are rejected, so a revision cannot smuggle a git option.
 
@@ -308,50 +421,74 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **web-search**
     - Runs one query, `queries[]`, or `items[]` (parallel) and returns numbered title, URL, and snippet hits; `maxResults` default 10, max 20.
-    - Engine `auto` (default): Google Programmable Search through the `cse.google.com` element endpoint first, so it works where only Google domains are reachable; DuckDuckGo HTML (form POST) when Google fails or finds nothing; a fallback result names the failed engine.
-    - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; the element endpoint is unofficial and can change, so the DuckDuckGo fallback stays.
-    - `fetchTop: N` (max 5) also returns the readability text of the top N hits, `fetchChars` (default 3000) each, fetched in parallel; a blocked page becomes a one-line `(fetch failed: ...)` note.
-    - `lang` sets the interface language; default `ko` for a Korean query, else `en`; every request of one query shares one `timeoutMs` budget (default 15000).
-    - Measured through `claude -p` (Sonnet, 5 current-version questions, 2 runs each) against the built-in WebSearch: 9/10 vs 6/10 correct answers, 5.7 s vs 11.6 s wall time, 2.5 vs 3.3 turns, $0.014 vs $0.065 per question.
+    - `engine` is `auto` (default), `google`, `duckduckgo`, `yandex`, or `seznam`; none of them needs an account or a key.
+    - `auto` asks Google, DuckDuckGo, Yandex, and Seznam in that order and stops at the first one with hits; Seznam is skipped for a Korean query, because it finds no Korean pages.
+    - Google Programmable Search comes first through the `cse.google.com` element endpoint, so the tool works where only Google domains are reachable; DuckDuckGo is its HTML page (form POST), and Yandex and Seznam are read from their public result pages.
+    - The header line names the engine that answered and why the earlier ones did not, and the structured `fallbackFrom` carries the same reasons.
+    - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; every engine here is an unofficial route that can change, so the others stay behind it.
+    - `fetchTop: N` (max 5) also returns the readability text of the top N hits, `fetchChars` (default 3000) each, fetched in parallel within 10 seconds and 5,000,000 bytes per page; these reads use no fallback step, and a blocked page becomes a one-line `(fetch failed: ...)` note.
+    - `lang` sets the interface language at Google, and `ko` sets the Korean region at DuckDuckGo; default `ko` for a Korean query, else `en`. Yandex and Seznam do not use it.
+    - The engine requests of one query share one `timeoutMs` budget (default 15000), and under `auto` the time left is divided evenly among the engines still to ask; `fetchTop` page reads run after it under their own limit.
+    - An engine that refuses a request (a challenge, a CAPTCHA, or HTTP 403, 429, or 503) is skipped by `auto` for 5 minutes, and one that cannot be reached is asked last for 1 minute; naming the engine still tries it, and an answer ends the pause.
 2. **web-fetch**
-    - Fetches one or many URLs over HTTP/HTTPS without a browser.
-    - Output modes: `markdown` (default), `text`, `links`, `readability` (main content), or raw `html`.
-    - Pages long rendered text with `offset`/`maxChars`.
+    - Fetches one or many URLs over HTTP/HTTPS; a browser starts only in the fallback steps below, and only with `browser = true` under `[web]`.
+    - Only a readable page is a success: a status outside 2xx, a PDF or other binary, an empty page, and a page that holds only scripts or a refresh are errors that name the next step, such as `save it with download-to-file, then open it with file-read`.
+    - A redirect from the requested address to a login page is never a plain success: it starts the fallback steps, or is an error when they find nothing or are off. `fetchTop`, `download-to-file`, and `file-read` with `isUrl` report it as an error.
+    - A nearly empty page that scripts fill and that could not be completed, or a nearly empty page found after a refusal, carries a `[note: ...]` line that names the next step; the structured `note` field carries the same text.
+    - `dump` picks the output mode: `markdown` (default), `text`, `links`, `readability` (main content), or raw `html`.
+    - Pages long rendered text with `offset`/`maxChars`; an `offset` above 0 continues in the text rendered within the last 5 minutes, and `offset` 0 fetches again.
     - Relative links and redirect targets resolve per RFC 3986: query-only and fragment-only references, dot segments, and `//host` forms; a reference that carries its own scheme, in any letter case and including non-HTTP schemes such as `mailto:`, is kept as written.
-    - A bot challenge (Cloudflare, Vercel, AWS WAF, DataDome, Akamai, or a generic JavaScript/cookie check) is named in the error instead of being returned as content, including a challenge page served with HTTP 200.
-    - With `fallback` (default `true`), a challenged page or an HTTP 403/429/503 is retried through the closest Wayback Machine snapshot with HTTP 200, which can be outdated.
-    - A fallback result names its source in the header line and in the structured `via`, `sourceUrl`, `originStatus`, and `originBlockedBy` fields; its structured `status` is the snapshot's status, not the origin's.
-    - The fallback requests share one `timeoutMs` budget, so an item waits at most about twice `timeoutMs`.
-    - A host that resolves to loopback skips fallback.
-    - The fallback drops the URL fragment and skips a URL with userinfo or a token-like query key (`token`, `signature`, `session`, `code`, `key`, `X-Amz-*`, and similar names), so signed links and tokens never reach archive.org; ordinary queries such as `?id=5` still go.
-    - When the fallback fails, the error lists the reason, and `fallback: false` returns only the origin error.
-3. **web-extract**
-    - Converts HTML you already hold (inline or a local file) into markdown, text, links, or readability, fully offline.
+    - Links and images in `markdown` output, and the addresses in `links` output, are absolute.
+    - Content that a page streams later in `<template for="id">` appears at the element with that `id`, and long text kept in a template inside it is shown too.
+    - A page that is valid UTF-8 but declared as Latin-1 is read as UTF-8.
+    - A bot challenge (Cloudflare, Vercel, AWS WAF, DataDome, Akamai, a CAPTCHA page, or a generic JavaScript/cookie check) is named in the error instead of being returned as content, including a challenge page served with HTTP 200.
+3. **web-fetch fallback**
+    - With `fallback` (default `true`), a bot challenge, a redirect to a login page, HTTP 403, 429, or 503, or an endless redirect starts these steps. The first readable page wins, and one with fewer than 200 visible characters is used only when no step finds more:
+        1) a second client identity: the same URL is asked again with a Safari User-Agent, following up to 4 script or cookie-check moves on the same host; with `browser = true`, a page's own JavaScript check is computed in an installed browser that gets no network access;
+        2) an installed browser, off by default: with `browser = true` under `[web]`, the page opens headless with an empty profile;
+        3) the Wayback Machine: the newest snapshot with HTTP 200, which can be outdated; it is asked at once when the browser is off or fails, or 6 seconds after step 2 began.
+    - Reddit and other sites that answer with a JavaScript check need `browser = true`; [Configuration](#4-configuration) shows the setting.
+    - The browser step uses Chrome, Chromium, Brave, or Vivaldi as registered on Windows, never Edge, and `google-chrome`, `chromium`, `chromium-browser`, or `brave-browser` from `PATH` elsewhere.
+    - At most 4 browsers run at once; downloads are denied, a loopback filter applies the SSRF guard to every address the page loads, and when the call ends, times out, or is cancelled the browser stops and its profile is deleted.
+    - The browser does not start after a CAPTCHA, with less than 3 seconds left, or while `[web] proxy` is set, because it would bypass the proxy.
+    - No step solves a CAPTCHA or uses your logins or cookies from your own browser.
+    - A 2xx page without readable text, such as one that scripts draw, is completed by following its script moves on the same host or, with `browser = true`, by opening it in the browser; `dump: "html"` returns the original instead.
+    - A fallback result names its source in the header line and in the structured `via`, `sourceUrl`, `originStatus`, and `originBlockedBy` fields; its structured `status` is that of the returned page, not the origin's.
+    - The origin request and the fallback requests share one `timeoutMs` budget.
+    - A host that resolves to loopback skips every fallback step.
+    - The fallback drops the URL fragment. A refused URL with userinfo or a token-like query key (`token`, `signature`, `session`, `code`, `key`, `X-Amz-*`, and similar names) is not sent to archive.org, while the second identity and the browser still ask its own site; ordinary queries such as `?id=5` still go to archive.org.
+    - A secret inside the URL path is not recognized, so set `fallback: false` for such a URL.
+    - The server remembers for 5 minutes, in memory, which step worked for each host and which pages were refused. A refused page asks the Wayback Machine first, then the site; when no copy was found, it fails at once. Other pages of the host stay live until two different pages were refused with no readable answer in between and no remembered success; then the Wayback Machine goes first for the whole host. A readable answer clears the refusals, and the `timeoutMs` named in the error tries every step again.
+    - When every step fails, the error lists each reason under `Fallback tried:`; `fallback: false` turns all steps off and returns only the origin error.
+4. **web-extract**
+    - Converts HTML you already hold (inline `html` or a local file `path`, not both) into `dump` markdown, text, links, or readability, fully offline; relative links become absolute with `baseUrl` or an absolute `<base href>` in the page, and stay as written without either.
+    - Decodes the file by its BOM, its declared charset, or detection (UTF-16, EUC-KR/CP949); a PDF, another binary, or an empty input is an error.
     - HTML nested deeper than 256 levels is flattened at that depth; the same parser serves `web-fetch`.
-4. **download-to-file**
-    - Downloads one or many URLs, streamed to a temp file and renamed into place.
-    - `overwrite: true` replaces an existing file through that rename without deleting it first, so a failed download or rename leaves the original in place.
+5. **download-to-file**
+    - Downloads one or many URLs, streamed to a temp file and renamed into place only after a complete, non-empty 2xx response that is not a bot challenge or a login page.
+    - `overwrite: true` replaces an existing file through that rename without deleting it first, so any failure leaves the original in place and ends with `nothing was written to <path>`.
+    - A killed server can leave a `.download-*.tmp` file behind; a later download into the same folder removes such files once they are older than 10 minutes.
     - Items that share a destination in one batch run in order instead of in parallel; without `overwrite` the later item fails with `File already exists`.
-5. **Transport and identity**
+6. **Transport and identity**
     - The default transport is `wreq` (feature `web-wreq`, on by default; it pulls in `wreq` with its `stream` feature, `wreq-util`, `tokio`, and `futures-util`), with TLS/HTTP2 browser emulation through `wreq` and `wreq-util`; `transport = "ureq"` in `[web]`, or a build with `--no-default-features`, keeps the legacy `ureq` path and its fixed older header set.
     - On the `wreq` transport, `[web] profile` selects the emulated Chrome profile: `chrome149` (default) or `chrome148`; config accepts any lowercase `chrome<digits>` name, but at run time only `chrome148` (compared after trimming and ignoring case) selects that profile and every other name runs as `chrome149`.
     - Requests send the profile's Windows User-Agent (Chrome/149.0.0.0 or Chrome/148.0.0.0) with matching `Sec-Ch-Ua*` client hints plus Accept, Accept-Language, Accept-Encoding, Sec-Fetch, Upgrade-Insecure-Requests, and Priority defaults; an unset or blank `userAgent`, the built-in default UA, or the profile's own UA uses the profile headers, a custom UA whose Chrome major is 148 or 149 (with `Edg/`, `EdgA/`, `EdgIOS/`, `Edge/`, or `OPR/` excluded case-insensitively) uses the matching profile's headers, hints, and transport emulation, and any other custom UA keeps the profile headers but drops `sec-ch-ua`, `sec-ch-ua-mobile`, and `sec-ch-ua-platform`; a custom UA with CR, LF, or NUL fails with `Invalid User-Agent header value`.
     - On the `wreq` transport, response cookies are kept in an in-memory jar for later requests, and responses are decompressed for `gzip`, `br`, `deflate`, and `zstd`.
+    - The `ureq` transport decompresses `gzip` only and ignores proxy environment variables.
     - One `timeoutMs` deadline covers the whole redirect chain and any identity retry; the SSRF check and pinned DNS repeat on every redirect hop.
     - On the `wreq` transport, response bodies stream as chunks arrive and the body cap applies to decompressed bytes: `web-fetch` aborts as soon as a chunk would cross `maxBytes`, and `download-to-file` writes only complete chunks that stay within the cap before aborting on the crossing chunk.
     - On the `wreq` transport, `[web] proxy` routes requests through an optional proxy; `localhost`, `127.0.0.1`, and `::1` bypass it. When a proxy is configured, the proxy resolves the target, so DNS pinning applies only to direct connections; private targets are still rejected locally, and a malformed proxy URL fails the request with a sanitized error.
     - On the `wreq` transport, `identity_retry` (default `true`): a buffered GET fetch that gets a bare HTTP 403 with no bot challenge while profile headers were used (not a custom `userAgent`) retries once with the alternate profile inside the same deadline; a challenge 403, custom `userAgent`, form POST, and streaming `download-to-file` skip the retry; the first response's cookies stay in the shared jar for the retry; if the retry request errors, the original response is returned, and a second 403 is kept.
-    - Challenge detection and the Wayback fallback are unchanged.
-6. **SSRF guard**
+7. **SSRF guard**
     - URLs must be RFC 3986 percent-encoded: raw spaces and control characters are rejected with `Invalid URL` (use `%20` for a space).
     - `web-search`, `web-fetch`, `download-to-file`, and `file-read` with `isUrl` resolve the host and reject non-public addresses: private, link-local, unique-local, CGNAT, multicast/reserved, and embedded-IPv4 IPv6 forms.
     - The check repeats on every redirect hop.
-    - Loopback (`localhost`, `127.0.0.0/8`, `::1`) is allowed for local development.
+    - Loopback (`localhost`, `127.0.0.0/8`, `::1`) is allowed for local development; a redirect to loopback is followed only when the requested URL is itself loopback.
     - Validated addresses are pinned into the connection resolver, so a DNS answer that changes between check and connect cannot redirect the request.
     - With a `[web] proxy`, the proxy resolves the target, so DNS pinning applies only to direct connections; private targets are still rejected locally.
-7. **Retry**
+8. **Retry**
     - `web-fetch`, `download-to-file`, and `file-read` with `isUrl` retry a connection reset that arrives before any response byte once, because these GET requests are idempotent; a second reset is reported as an error.
-8. **Body size**
+9. **Body size**
     - `web-fetch` defaults to 20,000,000 bytes.
     - `download-to-file` defaults to the 200,000,000-byte hard ceiling.
     - An explicit `maxBytes` can move either value up to that ceiling.
@@ -370,14 +507,18 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
         3) optimizer hints that change session variables or the time limit (`SET_VAR`, `MAX_EXECUTION_TIME`);
         4) `INSERT`, `UPDATE`, `DELETE`, or `REPLACE` behind `WITH`;
         5) locking reads (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`);
-        6) `SLEEP`, `BENCHMARK`, lock functions such as `GET_LOCK`, replication wait functions, and `LOAD_FILE`;
-        7) `EXPLAIN ANALYZE`;
-        8) `INTO OUTFILE` and `INTO DUMPFILE`.
+        6) functions that wait, take or release locks, or reach files, such as `SLEEP`, `BENCHMARK`, `GET_LOCK`, `RELEASE_LOCK`, `MASTER_GTID_WAIT`, and `LOAD_FILE`, with the name in backticks too; `IS_FREE_LOCK` and `IS_USED_LOCK` only read a lock's state and stay allowed;
+        7) sequence changes (`NEXTVAL`, `SETVAL`, `NEXT VALUE FOR`) and plugin functions that change server state, such as those of group replication, version tokens, firewall, audit log, and keyring;
+        8) control characters outside quoted text, tabs and line breaks excepted;
+        9) `EXPLAIN ANALYZE`;
+        10) `INTO OUTFILE` and `INTO DUMPFILE`.
     - Keywords inside quoted text and backtick identifiers do not count, so `SELECT 'FOR UPDATE'` passes.
+    - The gate does not recognize the Oracle-style `seq.NEXTVAL` of MariaDB with `sql_mode=ORACLE`; the read-only transaction below stops it.
 3. **Execution**
     - Every statement runs inside `START TRANSACTION READ ONLY` ... `ROLLBACK`, on a connection that never negotiates multi-statement support.
-    - The session carries a server-side time limit: `MAX_EXECUTION_TIME` on MySQL, with `max_statement_time` as the MariaDB fallback.
-    - A client-side timeout 2 seconds past that limit drops the connection and sends `KILL QUERY` from a second connection.
+    - One deadline covers the wait for the previous query, the connect, and the statement.
+    - The session carries a server-side time limit just below that deadline: `MAX_EXECUTION_TIME` on MySQL, with `max_statement_time` as the MariaDB fallback.
+    - A timeout or a cancel drops the connection and sends `KILL QUERY` from a second connection.
     - Calls are serialized on one connection per server process; an idle connection is reused for 60 seconds and then closed.
     - A connection that timed out, broke, or returned a truncated result is closed instead of reused.
 4. **Arguments**
@@ -402,19 +543,21 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Runs SQL on a local SQLite database file, or on `:memory:`; it is always listed and needs no config.toml section.
     - Any statement works: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, DDL, `PRAGMA`, `ATTACH`, `VACUUM`, and multi-statement scripts, which run in order and stop at the first error.
     - Extension loading and `sqlite3` shell dot-commands (`.tables`, `.schema`, `.dump`) are unavailable; read the schema through `sqlite_schema` and `PRAGMA`.
+    - `PRAGMA`s that would change the whole server process (`hard_heap_limit`, `soft_heap_limit`, `temp_store_directory`, `data_store_directory`) take no value.
     - `foreign_keys` is ON.
 2. **Engine**
-    - rusqlite 0.43.0 with the bundled SQLite, compiled from C at build time (module `src/tools/sqlite/`).
+    - rusqlite 0.44.0 with the bundled SQLite, compiled from C at build time (module `src/tools/sqlite/`).
     - `.cargo/config.toml` sets the C compiler and archiver for the Windows gnullvm target and `LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS"`.
+    - Math functions such as `sqrt()` exist only when that variable was set for the build, as in the release archives; `cargo install` needs it in the environment.
 3. **Arguments**
     - `path`: required; a database file path or `:memory:`; `file:` URIs are rejected, and a directory is an error.
     - `sql`: the script; `sql_path` reads it from a UTF-8 file instead.
-    - `params`: values for `?` and `?NNN` placeholders by position; `namedParams`: values for `:name`, `@name`, and `$name`, keyed with or without the prefix; a value is null, boolean (1 or 0), integer, number, or string.
-    - `readOnly` (default `false`): opens the file read-only, so SQLite refuses every write to it; `VACUUM` (including `VACUUM INTO`) is rejected before it runs, while TEMP tables and query-form `PRAGMA`s still work.
+    - `params`: values for `?` and `?NNN` placeholders by position; `namedParams`: values for `:name`, `@name`, and `$name`, keyed with or without the prefix; a value is null, boolean (1 or 0), integer, number, or string, and giving both is an error.
+    - `readOnly` (default `false`): opens the file read-only, so SQLite refuses every write to it; `VACUUM` (including `VACUUM INTO`) is refused too, while TEMP tables and query-form `PRAGMA`s still work.
     - `create` (default `false`): a missing file is an error unless `create: true`, and its parent directory must exist; `create` together with `readOnly` is an error.
     - `transaction` (default `false`): wraps the script in `BEGIN IMMEDIATE` (`BEGIN` with `readOnly`) and `COMMIT`; any error rolls everything back.
     - `maxRows`: row cap across all statements, default 1000, at most 10000.
-    - `timeout_ms`: time limit for the call and the lock wait, default 30000, at most 600000; the running statement is interrupted past it or on cancel.
+    - `timeout_ms`: time limit for the call from opening the file to `COMMIT`, lock waits included, default 30000, at most 600000; the running statement or lock wait ends past it or on cancel, and `PRAGMA busy_timeout` can only shorten a lock wait.
 4. **Transactions**
     - Each call opens and closes its own connection, so `BEGIN` and `COMMIT` must sit in one call; a transaction left open is rolled back and the call returns an error.
     - Without `transaction: true`, statements before a failing one stay committed.
@@ -436,14 +579,14 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Target keys and defaults are in Configuration.
 2. **Arguments**
     - `target`: the target name (`[redis]` is `default`, `[redis.<name>]` is `<name>`); optional when exactly one target is configured.
-    - `commands`: 1 to 100 argv arrays of strings or numbers, run in order.
+    - `commands`: 1 to 100 argv arrays of strings, run in order; write a number as a string, such as `"60"`.
     - `db`: logical database for the call, default the target's `db`.
     - `scanAll`: repeats `SCAN`, `SSCAN`, `HSCAN`, and `ZSCAN` until the cursor returns to 0 or `maxItems` is reached.
     - `maxItems`: item cap per reply, never above the target's `max_items`.
     - `timeout_ms`: time limit for the whole call, never above the target's `command_timeout_ms`.
 3. **Gate**
     - Every command of the call is checked before anything is sent; one rejection rejects the call:
-        1) commands that make the server reach other addresses or change the server itself: `MIGRATE`, `REPLICAOF`, `SLAVEOF`, `FAILOVER`, `SYNC`, `PSYNC`, `REPLCONF`, `SHUTDOWN`, `DEBUG`, `CONFIG` except `GET`/`HELP`/`RESETSTAT`, `MODULE` except `LIST`/`HELP`, and `CLUSTER` changes;
+        1) commands that make the server reach other addresses or change or stall the server itself: `MIGRATE`, `REPLICAOF`, `SLAVEOF`, `FAILOVER`, `SYNC`, `PSYNC`, `REPLCONF`, `SHUTDOWN`, `DEBUG`, `SAVE`, `SWAPDB`, `CLIENT PAUSE`/`UNPAUSE`, `CONFIG` except `GET`/`HELP`/`RESETSTAT`, `MODULE` except `LIST`/`HELP`, `ACL` except reads such as `LIST`, `GETUSER`, and `LOG` without `RESET`, and `CLUSTER` and `SENTINEL` subcommands other than reads;
         2) streaming: `SUBSCRIBE` and its variants, `MONITOR` (`PUBLISH` and `PUBSUB` work);
         3) connection state: `SELECT` (pass `db` instead), `AUTH`, `HELLO`, `RESET`, `QUIT`, `CLIENT REPLY`, `CLIENT TRACKING`;
         4) Lua scripting: `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `FCALL`, `FCALL_RO`, `FUNCTION LOAD`, `FUNCTION RESTORE`;
@@ -452,7 +595,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 4. **Execution**
     - Calls are serialized; one idle connection per target is kept for 60 seconds and gets a `PING` before reuse, with one reconnect, and a user command is never retried.
     - A connection that hit an I/O, protocol, or timeout failure, a cancel, or `MULTI` or `WATCH` is closed instead of reused.
-    - Each command's socket timeout is the time left until the call deadline.
+    - Waiting for a reply ends at the call deadline or on cancel.
     - Cluster redirects (`MOVED`, `ASK`) are returned, never followed.
 5. **Results**
     - One JSON line per command: `{"cmd":...,"reply":...}`, or `{"cmd":...,"error":...}` for an error reply.
@@ -469,15 +612,62 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **proc-list**
     - Lists running processes on Windows only; `tools/list` includes it only there, and a call elsewhere returns an error.
-    - It runs the fixed `%SystemRoot%\System32\tasklist.exe /FO CSV /NH` without a shell or PATH search, so caller input never reaches the command line; filtering happens inside the server.
+    - It reads the process table inside the server through `wtsapi32`, so no child process starts.
     - `name`: a case-insensitive glob on the image name (`*` and `?`); a pattern without a dot also matches the name without `.exe`.
     - `pids`: exact PIDs, combined with `name` by AND.
     - `maxResults`: 1 to 2000, default 200.
 2. **Output**
-    - One `PID\tNAME\tMEM_KB\tSESSION` header line, then one line per process.
-    - No match is not an error: the result says `0 processes`.
-    - The `tasklist` CSV is decoded from CP949, so a Korean session name stays readable.
-    - The structured result carries `count`, `truncated`, and `processes`.
+    - The first line is `N of M processes`: N rows are listed and M processes match. When rows are cut, the same line names the limit that did it and the way around it.
+    - A `PID\tNAME\tMEM_KB\tSESSION` header line follows, then one line per process; a session without a name is shown as `id N`.
+    - No match is not an error: the result is the header line and `0 processes`.
+    - The structured result carries `count`, `truncated`, and `processes`; in lossless mode the rows are sent once, as text, and `[meta]` carries `count`, and `truncated` when rows were cut.
+
+### 11. Parameters
+
+1. **Notation**
+    - Each line lists every parameter in a tool's input schema: call-level ones first, then the fields of one `items[]` entry.
+    - Parentheses mark a required parameter or hold the default; a boolean without one is off, except `ignoreCase` of `fs-search` and `path-find`, where omitting it means smart-case.
+    - Every tool also takes `args_path`, `args_offset` (0), and `args_length`, as Large Arguments describes.
+    - `tools/list` leaves these accepted keys out to stay short:
+        1) `args_path`, `args_offset`, `args_length`, and every `_offset`, `_length`, `messageOffset`, and `messageLength` key that slices a file;
+        2) in an entry: `isUrl` and `allowMissing` of `file-read`, `allowMissing` of `file-read-line-range`, `engine`, `lang`, `fetchTop`, `fetchChars`, and `timeoutMs` of `web-search`, `timeoutMs`, `maxBytes`, `userAgent`, and `fallback` of `web-fetch`, and `maxBytes` and `timeoutMs` of `download-to-file`.
+    - Where a tool takes both `paths` and `items`, one of them is enough, and a call that sends both handles all of them.
+2. **Files and directories**
+    - `file-read`: `paths`, `allowMissing`, `items`; entry: `path` (required), `isUrl`, `offset` (0), `length`, `pages`, `allowMissing`
+    - `file-read-line-range`: `paths`, `allowMissing`, `items`; entry: `path` (required), `start_line` (1), `line_count`, `tail_lines`, `allowMissing`
+    - `file-write`: `items`; entry: `path` (required), `content`, `content_path`, `content_offset` (0), `content_length`, `mode` (rewrite)
+    - `dir-create`: `paths`
+    - `dir-list`: `allowMissing`, `items`; entry: `path` (required), `depth` (2), `maxEntries`, `excludePatterns`, `includeFiles` (true), `noDefaultExcludes`
+3. **Paths**
+    - `path-copy`: `items`; entry: `source` (required), `destination` (required), `recursive`, `force`
+    - `path-move`: `items`; entry: `source` (required), `destination` (required), `force`
+    - `path-remove`: `paths`, `recursive`, `force`, `items`; entry: `path` (required), `recursive`, `force`
+    - `path-stat`: `paths`, `allowMissing`, `lines`, `hash`
+4. **Edits**
+    - `file-edit`: `items`; entry: `file_path` (required), `old_string`, `old_string_path`, `old_string_offset` (0), `old_string_length`, `new_string`, `new_string_path`, `new_string_offset` (0), `new_string_length`, `expected_replacements` (1), `replace_all`, `dryRun`
+    - `file-edit-lines`: `items`; entry: `file_path` (required), `start_line` (required), `end_line`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `after`, `expected_lines`, `dryRun`
+    - `file-replace`: `items`; entry: `file_path` (required), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `mode` (regex), `ignoreCase`, `dotAll`, `wordMatch`, `maxReplacements` (0), `expectedReplacements`, `lang`, `timeout_ms` (25000), `dryRun`
+    - `file-diff`: `items`; entry: `path` (required), `otherPath`, `content`, `content_path`, `content_offset` (0), `content_length`, `contextLines` (3, at most 10000), `ignoreWhitespace`, `algorithm` (myers)
+5. **Search**
+    - `fs-search`: `items`; entry: `path` (required), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `filePattern`, `excludePatterns`, `ignoreCase`, `literal`, `wordMatch`, `multiline`, `contextLines` (2), `maxResults`, `maxColumns` (500), `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `encoding`, `timeout_ms` (25000)
+    - `path-find`: `items`; entry: `path` (required), `pattern`, `glob`, `fullPath`, `ignoreCase`, `type` (any), `extension`, `size`, `changedWithin`, `changedBefore`, `empty`, `minDepth`, `maxDepth`, `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `excludePatterns`, `followLinks`, `sortBy` (path), `lines`, `details`, `maxResults`, `timeout_ms` (25000)
+6. **Git**
+    - `git-status`: `path` (required), `includeUntracked` (true)
+    - `git-add`: `path` (required), `paths`, `all`, `update`, `force`
+    - `git-commit`: `path` (required), `message`, `messagePath`, `messageOffset` (0), `messageLength`, `author` with `name` and `email`, `amend`, `allowEmpty`, `noVerify`, `filesToStage`
+    - `git-amend`: `path` (required), `message`, `messagePath`, `messageOffset` (0), `messageLength`, `author` with `name` and `email`, `resetAuthor`, `allowEmpty`, `noVerify`, `filesToStage`
+    - `git-diff`: `path` (required), `source`, `target`, `paths`, `staged`, `nameOnly`, `stat`, `check`, `contextLines`
+    - `git-show`: `path` (required), `object`, `objects`, `filePath`, `format`, `stat`
+7. **Web**
+    - `web-search`: `query`, `queries`, `maxResults` (10), `engine` (auto), `lang`, `fetchTop` (0), `fetchChars` (3000), `timeoutMs` (15000), `items`; entry: `query` (required), `maxResults`, `engine`, `lang`, `fetchTop`, `fetchChars`, `timeoutMs`
+    - `web-fetch`: `url`, `dump` (markdown), `timeoutMs` (20000), `maxBytes` (20000000), `maxRedirects` (5), `userAgent`, `offset` (0), `maxChars`, `fallback` (true), `items`; entry: `url` (required), `dump`, `timeoutMs`, `maxBytes`, `userAgent`, `offset`, `maxChars`, `fallback`
+    - `web-extract`: `items`; entry: `html`, `path`, `dump` (markdown), `baseUrl`
+    - `download-to-file`: `maxBytes` (200000000), `timeoutMs` (20000), `maxRedirects` (5), `userAgent`, `items`; entry: `url` (required), `path` (required), `maxBytes`, `timeoutMs`, `overwrite`
+8. **Databases and processes**
+    - `mysql-query`: `sql`, `sql_path`, `maxRows`, `timeout_ms`
+    - `sqlite-query`: `path` (required), `sql`, `sql_path`, `params`, `namedParams`, `readOnly`, `create`, `transaction`, `maxRows` (1000), `timeout_ms` (30000)
+    - `redis-command`: `commands` (required), `target`, `db`, `scanAll`, `maxItems`, `timeout_ms`
+    - `proc-list`: `name`, `pids`, `maxResults` (200)
 
 ---
 
@@ -489,19 +679,27 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Pass every same-kind target in one call.
     - Keep read batches near 3-8 files and split larger sets.
     - An oversized item is truncated on its own; the call is never rejected.
+    - The one exception is a response line over 15 MiB, such as many large images: an error that asks for fewer or smaller items replaces it.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"file-read","arguments":{"paths":["src/main.rs","src/lib.rs","Cargo.toml"]}}}
 ```
 
-### 2. Forgiving Arguments
+### 2. Argument Check
 
-1. **Shape fixes**
-    - The dispatcher absorbs common shape slips before a tool runs:
-        1) a single flat operation is wrapped into `items[]`;
-        2) key aliases are normalized (`file_path` → `path`, `from`/`to` → `source`/`destination`);
-        3) `path-remove` and the metadata tools accept a plain `paths[]` array as well as `items[]`;
-        4) an array sent as a JSON-encoded string is parsed back into an array.
+1. **Schema check**
+    - Every call is compared with the tool's input schema before anything runs, so one bad item stops the whole batch.
+    - A refusal starts with `Nothing ran: `, names the key as in `items[1].dryrn`, and suggests the closest key or lists the accepted ones.
+2. **Shape fixes**
+    - Common slips with one clear meaning are repaired instead:
+        1) a single flat operation, one `items` object, or a list of path strings becomes `items[]`;
+        2) an option beside `items` applies to every entry, and an entry that sets a different value is refused;
+        3) key names ignore case, `_`, and `-`, and common aliases work (`file_path` and `path`, `from`/`to`, `overwrite` for `force`, `glob` for `filePattern`, `maxDepth` for `depth`);
+        4) `"true"`, number strings, and JSON-encoded arrays or objects are parsed, and `null` counts as not given;
+        5) `end_line` works in `file-read-line-range`, while `file-read` with line keys is refused and points there;
+        6) one flat Redis command is wrapped, and its numbers become strings;
+        7) an empty `[]` or `""` counts as not given when another field names the same input, and an empty choice such as `mode: ""` means the default.
+    - An empty target on its own is refused, as in `paths is empty`, while empty texts such as `content: ""` and `replacement: ""` stay values.
 
 ### 3. Paths
 
@@ -509,8 +707,15 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Prefer absolute paths.
     - Relative paths resolve against the server's working directory.
     - A leading `~` expands to the home directory.
+    - On Windows a Git Bash drive path such as `/c/work/a.txt` resolves to `C:\work\a.txt`.
     - A path wrapped in matching quotes, such as `"C:/work/a.txt"`, is unwrapped when the inner value is absolute, because some models send JSON strings with the quotes still inside.
-2. **Access scope**
+    - An `http://` or `https://` address given as a path to read is refused, and the error names `web-fetch`, `file-read` with `isUrl: true`, and `download-to-file`.
+2. **Missing paths**
+    - When a path does not exist, the file, path, search, and git tools, `web-extract`, and `sqlite-query` name the nearest existing folder, the closest entry names, and the same name one folder level away when it is found there.
+    - The same hint covers payload files such as `content_path`, `old_string_path`, `pattern_path`, `messagePath`, and `sql_path`, and the `args_path` file.
+    - `sqlite-query` adds the hint to `Database file not found` and still ends with `pass create:true to create it`.
+    - A new `file-write` target or a database opened with `create: true` gets no hint.
+3. **Access scope**
     - There is no allowed-root restriction; the server reaches any path the process user can.
     - Git tools require an explicit `path` on every call.
 
@@ -518,9 +723,12 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **Argument file**
     - Any tool can read its arguments from a JSON file: `{"args_path":"/abs/path/to/args.json"}`.
-    - Optional `args_offset`/`args_length` slice that file.
+    - Optional `args_offset`/`args_length` slice that file, which may start with a UTF-8 BOM.
+    - `tools/list` leaves these three keys and the per-field offsets and lengths out, and every call still accepts them.
 2. **Per-field files**
-    - Large values can come from `content_path`, `old_string_path`, `new_string_path`, `replacement_path`, or `pattern_path`.
+    - Large values can come from `content_path`, `old_string_path`, `new_string_path`, `replacement_path`, `pattern_path`, `messagePath`, or `sql_path`.
+    - Give the text or its file, not both; an offset or length without the file is refused.
+    - Except for `sql_path`, a matching offset and length pair, such as `content_offset`/`content_length` or `messageOffset`/`messageLength`, slices that file in characters.
 
 ---
 
@@ -541,6 +749,9 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Batch tools add per-item `{index, ok, data}` entries plus `succeededCount`, `failedCount`, and `totalCount`.
     - A batch is marked as an error only when every item fails.
     - Image blocks of a batch (`file-read` images, converted ones included) are appended to the top-level `content` in item order, and the item's body line reads `- [i] OK <path> (<mime>, N bytes)`.
+    - `file-write`, `file-edit`, `file-edit-lines`, `dir-create`, `path-copy`, `path-move`, and `path-remove` return one line per successful item, with only what the request did not say: a replacement count other than 1, the line range and the new line count, the bytes written, a legacy encoding, a change of encoding or line endings, or `already absent`.
+    - In lossless mode these lines and the `path-stat` lines add `at <resolved path>` when the requested path was relative, started with `~`, or was a Git Bash path.
+    - Neighboring successful items with the same path and note share one line, such as `- [1-3] OK <path>`; a failed item always has its own line with the full reason.
 
 ### 2. Host Profiles
 
@@ -577,11 +788,13 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
         3) `MAX_MCP_OUTPUT_TOKENS`, scaled at 1.2 bytes per token;
         4) the host profile default, 19,000 bytes for Copilot CLI.
     - With none of them set, the budget is 30,000 bytes.
+    - A configured value is held between 4,096 and 1,000,000 bytes.
     - The `anthropic/maxResultSizeChars` `_meta` in `tools/list` always uses the Claude Code budget, whatever host is connected.
 3. **Truncation**
-    - An oversized body is cut in place, measured in JSON-escaped bytes, with a notice and `outputTruncated`.
-    - Batch items share the budget water-filling style.
+    - An oversized body is cut in place with a notice and `outputTruncated`, measured in the bytes that are sent: plain in lossless mode, JSON-escaped in the default envelope.
+    - In a batch the smallest items stay whole, and only the larger ones share the cut.
     - A truncated `file-read` or `web-fetch` item ends with `next: offset=N`; a truncated `file-read-line-range` item ends with `next: start_line=N`.
+    - When a batch has too many items to show, the result still lists every failure by number (`failed items: 17, 20-30`) and marks the successes it leaves out as `not shown`: call a read again with only those items, and do not run a write again.
     - A failed call also carries its error reason in the plain `content` text.
 
 ### 4. Configuration
@@ -589,11 +802,12 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 1. **File location**
     - `~/.config/rust-fs-mcp/config.toml`, read once per process; restart the server after editing it.
     - `RUST_FS_MCP_CONFIG` overrides the path; an empty value or `none` skips the file.
-    - A missing file keeps the defaults; an invalid key keeps its default and logs a warning to stderr.
+    - A missing file keeps the defaults; an invalid key keeps its default and logs a warning to stderr, with `<hidden>` in place of a key name that is not a plain identifier.
     - Annotated template with every key: [docs/config.example.toml](docs/config.example.toml).
 2. **Lossless mode**
     - `compress = "lossless"` returns the result as one plain `content` text block with no `structuredContent`, because Claude Code forwards `structuredContent` instead of `content` when both exist.
     - Bodies skip JSON escaping and repeated metadata; structured fields the text lacks follow as one `[meta] {...}` line.
+    - `[meta]` leaves out fields the text already states, such as `finalUrl` or the `replacements` of `file-replace`, off flags such as `truncated: false`, and the size of a `file-read` that shows the whole file; successful items of the write tools named in Batch results send none.
     - Duration and status move to `_meta.fsMcpResult`.
     - Result bodies are never rewritten, so exact-content guarantees hold.
     - `compress = "off"` forces the default envelope for every host; leaving `compress` unset follows the host profile.
@@ -663,11 +877,12 @@ $sealed = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'Current
 ```
 
 6. **Web transport**
-    - `[web]` sets the web tools' transport, browser profile, optional proxy, and identity retry; every key is optional, and an invalid value keeps its default with a warning to stderr.
+    - `[web]` sets the web tools' transport, browser profile, optional proxy, identity retry, and browser step; every key is optional, and an invalid value keeps its default with a warning to stderr.
     - `transport` is `"wreq"` (default, browser TLS/HTTP2 emulation through the `web-wreq` feature) or `"ureq"` (legacy client); a build with `--no-default-features` has only the `ureq` path.
     - For the `wreq` transport, `profile` is `"chrome149"` (default) or `"chrome148"`; config accepts any lowercase `chrome<digits>` name, and at run time only `chrome148` (compared after trimming and ignoring case) selects that profile while every other name runs as `chrome149`.
     - `proxy` is an optional proxy URL such as `"http://127.0.0.1:8080"` for the `wreq` transport; an empty value means none, `localhost`, `127.0.0.1`, and `::1` bypass it, and a malformed proxy URL fails the request with a sanitized error.
     - On the `wreq` transport, `identity_retry` (default `true`) retries a bare HTTP 403 once with the alternate profile on a buffered GET that used profile headers and hit no bot challenge; challenge 403, custom `userAgent`, form POST, and streaming `download-to-file` skip the retry, and a retry error returns the original response.
+    - `browser` (default `false`) lets `web-fetch` open a refused or script-drawn page in an installed Chrome, Chromium, Brave, or Vivaldi, headless and with an empty profile. Set it to `true` for Reddit and other sites that answer with a JavaScript check; it has no effect while `proxy` is set.
 
 ```toml
 [web]
@@ -675,7 +890,38 @@ transport = "wreq" # "wreq" | "ureq"
 profile = "chrome149" # default; or "chrome148"
 # proxy = "http://127.0.0.1:8080" # optional; empty or omitted = none
 identity_retry = true # bare-403 one-shot alternate-profile retry (buffered GET)
+browser = true # default false; opens refused and script-drawn pages in an installed browser
 ```
+
+7. **Upfront tools**
+    - `defer` under `[tools]` is a one-line list of tool names that a schema-deferring host loads on demand; unset, every tool of the `alwaysLoad` set loads upfront.
+    - A deferred tool stays listed and callable, and a name that is not a listed tool is ignored with a line on stderr.
+
+```toml
+[tools]
+defer = ["git-show", "file-diff"] # loaded on demand; unset keeps the whole upfront set
+```
+
+---
+
+## Network And Privacy
+
+1. **When the server connects**
+    - The server connects only while a call asks for it: `web-search`, `web-fetch`, `download-to-file`, `file-read` with `isUrl`, `mysql-query`, and `redis-command`.
+    - It sends no telemetry, and the web tools need no account or API key; cookies that sites set stay in memory and are gone when the server exits.
+2. **Search engines**
+    - `web-search` sends your query text to an outside search engine: Google (`cse.google.com`) first, then DuckDuckGo (`html.duckduckgo.com`), Yandex (`yandex.com`), and Seznam (`search.seznam.cz`), each only when the ones before it gave no hits.
+    - One query can therefore reach up to four services; a named `engine` keeps it to that one.
+    - `fetchTop` also requests the pages of the top hits.
+3. **Pages and downloads**
+    - `web-fetch` contacts the site you name and the hosts it redirects to; `download-to-file` and `file-read` with `isUrl` contact nothing else.
+    - When the site refuses the request, `web-fetch` sends it a second request under another browser name.
+    - With `browser = true` under `[web]`, off by default, it can also open the page in an installed browser. That browser runs the page's scripts and loads what the page embeds, so third parties such as analytics or advertising hosts can see your address; it starts with an empty profile, so it carries none of your logins, cookies, or history.
+    - The Wayback Machine (`web.archive.org`) gets the page address when these requests bring no readable page, or when the browser has no result within 6 seconds.
+    - A refused URL with credentials or a token-like query key is not sent to the Wayback Machine. A secret inside the URL path is not recognized, so set `fallback: false` for such a URL.
+    - `fallback: false` turns all of these steps off; a plain HTTP 403 may still be asked once more at the same site, which `identity_retry = false` under `[web]` stops.
+4. **Databases**
+    - `mysql-query` and `redis-command` connect only to the hosts in config.toml, without TLS.
 
 ---
 
@@ -686,12 +932,12 @@ identity_retry = true # bare-403 one-shot alternate-profile retry (buffered GET)
 1. **Toolchain**
     - Rust 1.98 or newer (edition 2024).
 2. **Build prerequisites**
-    - The default `web-wreq` feature compiles BoringSSL through `btls-sys`, which needs CMake with Ninja (`CMAKE_GENERATOR=Ninja`), Perl, NASM, and an LLVM libclang for bindgen.
+    - The default `web-wreq` feature compiles BoringSSL through `btls-sys`, which needs CMake, a C and C++ compiler, and an LLVM libclang for bindgen, plus NASM on x86_64 Windows. `CMAKE_GENERATOR=Ninja` builds it with Ninja, which must then be installed.
     - Git on PATH: `btls-sys` applies its BoringSSL patches with `git init` and `git apply` during the default `web-wreq` build (skipped when a precompiled or pre-patched native BoringSSL is configured).
     - Point `LIBCLANG_PATH` at the directory that holds libclang (Windows `libclang.dll`, Linux `libclang.so`, macOS `libclang.dylib`), for example in the `[env]` section of a local `.cargo/config.toml` or as an environment variable.
-    - The tracked `.cargo/config.toml` `[env]` section applies host-wide, not only on the Windows gnullvm host target: it sets `CC`, `CXX`, `CMAKE_GENERATOR=Ninja`, `BORING_BSSL_RUST_CPPLIB=c++`, `LIBCLANG_PATH`, the target-suffixed `CC_x86_64_pc_windows_gnullvm`, `CXX_x86_64_pc_windows_gnullvm`, and `AR_x86_64_pc_windows_gnullvm` clang paths, and `BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm=--target=x86_64-pc-windows-gnu` because libclang 22 does not know gnullvm; a non-Windows or non-local checkout that keeps the tracked file must override these values in its environment (external variables win because they are not forced) or remove them from the file, and CI deletes `.cargo/config.toml` before building.
-    - A build with `--no-default-features` skips `wreq` and BoringSSL and keeps the `ureq` transport; CI checks it with `cargo check --locked --no-default-features`.
-    - `.cargo/config.toml` can replace crates-io with the project `vendor/` directory; CI removes that file and builds from crates.io.
+    - The tracked `.cargo/config.toml` `[env]` section applies host-wide, not only on the Windows gnullvm host target: it sets `CC`, `CXX`, `CMAKE_GENERATOR=Ninja`, `BORING_BSSL_RUST_CPPLIB=c++`, `LIBCLANG_PATH`, `LIBSQLITE3_FLAGS`, the target-suffixed `CC_x86_64_pc_windows_gnullvm`, `CXX_x86_64_pc_windows_gnullvm`, and `AR_x86_64_pc_windows_gnullvm` clang paths, and `BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm=--target=x86_64-pc-windows-gnu` because libclang 22 does not know gnullvm; a non-Windows or non-local checkout that keeps the tracked file must override these values in its environment (external variables win because they are not forced) or remove them from the file, and CI deletes `.cargo/config.toml` before building.
+    - A build with `--no-default-features` skips `wreq` and BoringSSL, keeps the `ureq` transport, and needs only a C compiler; CI checks it with `cargo check --locked --no-default-features`.
+    - The tracked `.cargo/config.toml` replaces crates-io with the project `vendor/` directory, which Git ignores, so a fresh clone must remove that file or its `[source]` tables before building; CI removes the file and builds from crates.io.
 3. **Runtime**
     - `git` on PATH, only for the git tools.
     - The optional `ast-grep` CLI on PATH, only for `file-replace` `mode: "ast"`.
@@ -702,7 +948,8 @@ identity_retry = true # bare-403 one-shot alternate-profile retry (buffered GET)
 
 1. **Output**
     - The binary lands at `target/release/rust-fs-mcp` (`rust-fs-mcp.exe` on Windows).
-    - On the maintainer's Windows host, `.cmd\build.cmd offline` builds from `vendor/` with `--no-default-features` (no `wreq`, no BoringSSL); `.cmd\build.cmd offline full` builds the default features.
+    - On the maintainer's Windows host, `.cmd\build.cmd offline full` builds the default features from `vendor/`, which is the deployed flavor; without `full` it builds `--no-default-features` (no `wreq`, no BoringSSL).
+    - The script builds and signs in `target\staging` and only then swaps the binary, so MCP clients can start the previous one during the build; a binary still in use is renamed to `rust-fs-mcp.exe.stale-<n>` and deleted by a later run.
 
 ```bash
 cargo build --release
@@ -725,14 +972,16 @@ cargo build --release --target aarch64-apple-darwin
 1. **Git**
     - The git tools need `git` on PATH; there is no in-process git object store.
     - Behavior follows the installed git version, including its submodule and rename-detection defaults.
-    - The ancestor walk ignores `safe.directory` ownership checks and `core.worktree`; such repositories fail on the following git command, not at toplevel resolution.
+    - Ownership follows git's `safe.directory` rule, and a repository whose `core.worktree` points elsewhere can be read but not written.
 2. **Web**
-    - There is no browser or CDP tier yet (deferred), so JavaScript-rendered (client-side) pages cannot be fetched.
-    - Browser emulation reduces bot detection but does not guarantee access to every site or bypass CAPTCHAs.
+    - A page that scripts draw is readable only through `web-fetch` with `browser = true` under `[web]` and an installed Chromium-based browser; without them, or with `[web] proxy` set, such a page stays unread, and there is no tool to click, type, or log in.
+    - Browser emulation and the fallback steps read more sites but do not guarantee access to every one, and nothing solves a CAPTCHA.
+    - The search engines are read without an official interface, so a layout change or a refusal can take one out until an update.
 3. **ast-grep**
     - `file-replace` `mode: "ast"` needs the `ast-grep` CLI (validated with 0.51.1), found as ast-grep lookup describes; without it the mode returns an install-guidance error, and every other tool is unaffected.
     - The server never falls back to `sg`, which is an unrelated command on Linux.
     - `ast-grep` parses UTF-8 only, so `mode: "ast"` accepts UTF-8 without BOM only.
+    - A custom `lang` needs its file extension mapped with `languageGlobs` in the project's `sgconfig.yml`.
     - Rust macro arguments such as `assert!` and `format!` are token trees, so patterns do not match inside them.
 4. **fancy-regex**
     - Each fancy-regex item in `fs-search` or `file-replace` runs in a worker process, which costs about 3 ms per item with the warm standby worker (measured 2026-11-11: 8.6 ms against 5.6 ms without look-around); other calls never spawn one.
@@ -761,7 +1010,7 @@ cargo build --release --target aarch64-apple-darwin
 ### 1. Checks
 
 1. **CI checks**
-    - These are the checks CI runs on every push.
+    - CI runs these checks on every push to `main` or a `**/main` branch, on every pull request, and on manual dispatch.
 
 ```bash
 cargo fmt --all -- --check
@@ -771,9 +1020,10 @@ cargo test --locked
 
 2. **Targets**
     - CI runs clippy, build, and tests on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `aarch64-apple-darwin`, each on its native runner.
-    - Each target job uses the runner's `git` and installs the other BoringSSL prerequisites (`cmake`, `ninja`, `perl`, `clang` with libclang and `LIBCLANG_PATH`, `nasm`), then runs `cargo check --locked --no-default-features` before the build, so the `ureq`-only build is checked too.
+    - Each target job uses the runner's `git` and, on Linux and Windows, installs the other build tools (`cmake`, `ninja`, `perl`, `clang` with libclang and `LIBCLANG_PATH`, `nasm`), which the macOS image already has as far as the build needs them; it then runs `cargo check --locked --no-default-features` before the build, so the `ureq`-only build is checked too.
+    - A target job stops after 120 minutes and the MSRV job after 60.
     - A separate MSRV job runs `cargo check --locked --all-targets` on Rust 1.98.0.
-    - The MSRV check and `cargo clippy --all-targets -- -D warnings` for x86_64 and aarch64 on Linux, macOS, and Windows MSVC were verified before the Rust 1.98 and wreq change and are not yet re-verified for the new dependency set; the non-host targets were checked without linking.
+    - `cargo clippy --all-targets -- -D warnings` is clean for `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`, with the default features and with `--no-default-features`; from the maintainer's Windows host these targets are checked without linking, and CI links and runs them.
 
 ### 2. Tests
 
@@ -782,12 +1032,19 @@ cargo test --locked
     - `tests/tool_matrix.rs` calls all always-listed catalog tools through dispatch (26, plus `proc-list` on Windows), so the catalog and the dispatcher stay aligned, and checks that `mysql-query` and `redis-command` without their config.toml sections return enable-guidance errors.
     - The MySQL client unit tests run against a test-only loopback server, so they need no database; the Redis client tests do the same with a test-only loopback Redis server.
     - With the `ast-grep` CLI on PATH it runs the `file-replace` `mode: "ast"` rewrite test; without it the rewrite test is skipped.
+    - Argument tests send wrong keys, types, and shapes to every catalog tool through dispatch, and stdio tests check that the server exits after stdin closes.
+    - Panic tests make a tool panic inside a real stdio server and check that the call gets an error reply with the tool's name, that later calls still work, and that the release profile unwinds.
     - `tests/isolation.rs` drives the real stdio server: a runaway fancy-regex search or replace is killed on time while the same server keeps answering, a crashed worker fails only its item, worker results match the in-process engine, only fancy items spawn a worker, and a worker exits when its parent goes away or its budget passes.
     - It also checks that the idle standby worker serves the next job, is killed at its job's timeout, and exits with its server.
+    - `tests/web_runtime.rs` drives the real server's web tools against loopback HTTP servers: profile headers, the bare-403 retry, address and redirect rejection, unreadable pages, charsets, failed and cancelled downloads, and the `ureq` transport.
+    - `tests/sqlite_query.rs` runs `sqlite-query` on temporary databases: value types, transactions, lock waits, timeouts, cancel, read-only mode, and row limits.
+    - `tests/process_cleanup.rs` drives the real server through a cancelled call, a closed stdin, and a killed server, and checks that every process a tool started is gone and that a stopped git write leaves no lock file.
+    - Search-engine parsing is tested on saved result pages in `tests/fixtures/web-search/`.
 2. **Test isolation**
     - `.cargo/config.toml` sets `RUST_FS_MCP_CONFIG=none` and clears the output-budget variables, so `cargo test` ignores your personal config.
+    - It also sets `LIBSQLITE3_FLAGS`, which gives local builds the SQLite math functions; no test needs them.
 3. **Benchmarks**
-    - `bench/results/` keeps benchmark result snapshots; the benchmark scripts are not part of the repository.
+    - `bench/results/` in the repository keeps benchmark result snapshots; neither they nor the benchmark scripts are part of the crates.io package.
 
 ---
 

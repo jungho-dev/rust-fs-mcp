@@ -18,7 +18,6 @@
     - In-process path finding with `fd` semantics, pattern replacement with `sd` semantics, and unified diffs on the `similar` library.
     - Batch-first input: same-kind operations take an `items[]` or `paths[]` array and run on a pooled parallel executor.
     - In-process content search on ripgrep's own libraries (`grep-searcher`, `ignore`).
-    - Bing-first web search with a dependency-free Bing HTML parser, and Google Programmable Search only when requested.
     - A browser-emulating HTTPS transport (`wreq` with Chrome TLS/HTTP2 profiles, coherent `Sec-Ch-Ua*` client hints, cookie jar, decompression, optional proxy) behind a per-hop SSRF guard, with a tokio-free `ureq` fallback.
     - One compact response envelope, size-bounded to stay under an MCP client's output-token cap.
 4. **Documents**
@@ -309,10 +308,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **web-search**
     - Runs one query, `queries[]`, or `items[]` (parallel) and returns numbered title, URL, and snippet hits; `maxResults` default 10, max 20.
-    - Engine `auto` (default): Bing HTML (`www.bing.com/search`) first; DuckDuckGo HTML (form POST) when Bing fails or finds nothing; Google Programmable Search through the `cse.google.com` element endpoint only when `engine: "google"` is chosen; a fallback result names the failed engine.
-    - Bing parses `li.b_algo` results with a dependency-free parser, decodes `bing.com/ck/a` redirect links, and drops ads and non-http links; `page` (1-10, default 1) paginates Bing only (`first = (page - 1) * 10 + 1`), and a `page` above 1 with any other engine returns an error.
-    - Engine names are `auto`, `bing`, `duckduckgo`, and `google`; `ddg` is accepted as an alias for `duckduckgo`.
-    - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; the element endpoint is unofficial and can change, so Google runs only on request.
+    - Engine `auto` (default): Google Programmable Search through the `cse.google.com` element endpoint first, so it works where only Google domains are reachable; DuckDuckGo HTML (form POST) when Google fails or finds nothing; a fallback result names the failed engine.
+    - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; the element endpoint is unofficial and can change, so the DuckDuckGo fallback stays.
     - `fetchTop: N` (max 5) also returns the readability text of the top N hits, `fetchChars` (default 3000) each, fetched in parallel; a blocked page becomes a one-line `(fetch failed: ...)` note.
     - `lang` sets the interface language; default `ko` for a Korean query, else `en`; every request of one query shares one `timeoutMs` budget (default 15000).
     - Measured through `claude -p` (Sonnet, 5 current-version questions, 2 runs each) against the built-in WebSearch: 9/10 vs 6/10 correct answers, 5.7 s vs 11.6 s wall time, 2.5 vs 3.3 turns, $0.014 vs $0.065 per question.
@@ -705,6 +702,7 @@ identity_retry = true # bare-403 one-shot alternate-profile retry (buffered GET)
 
 1. **Output**
     - The binary lands at `target/release/rust-fs-mcp` (`rust-fs-mcp.exe` on Windows).
+    - On the maintainer's Windows host, `.cmd\build.cmd offline` builds from `vendor/` with `--no-default-features` (no `wreq`, no BoringSSL); `.cmd\build.cmd offline full` builds the default features.
 
 ```bash
 cargo build --release

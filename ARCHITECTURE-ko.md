@@ -119,9 +119,7 @@ rust-fs-mcp/
 │           ├── http.rs : HTTP 클라이언트, SSRF guard, RFC 3986 URL 해석
 │           ├── profile.rs : Chrome 148/149 프로파일(에뮬레이션, Windows 헤더 집합, 사용자 지정 User-Agent 매칭, CR/LF/NUL 거부)
 │           ├── wreq_transport.rs : 기본 wreq 전송(브라우저 에뮬레이션, 정합 헤더, cookie jar, 응답 압축 해제, 스트리밍 본문 상한, proxy, identity retry, 정리된 오류)
-│           ├── search.rs : web-search 백엔드(Bing HTML 우선, DuckDuckGo HTML fallback, 요청 시 Google CSE), 공유 데드라인 예산
-│           ├── search/
-│           │   └── bing.rs : 페이지 offset을 쓰는 Bing HTML SERP 클라이언트, 의존성 없는 `li.b_algo` 파서와 `ck/a` redirect 해석
+│           ├── search.rs : Google Programmable Search element 클라이언트, DuckDuckGo HTML fallback
 │           └── html.rs : HTML 트리 빌더, text·markdown·links·readability 변환
 ├── tests/
 │   ├── tool_matrix.rs : catalog의 모든 도구를 dispatch로 호출

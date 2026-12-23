@@ -887,19 +887,7 @@ fn web_dump_values() -> [&'static str; 5] {
 fn web_search_schema() -> Value {
     let query = string();
     let max_results = json!({"type": "integer", "minimum": 1, "maximum": 20, "default": 10});
-    let page = json!({
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 10,
-        "default": 1,
-        "description": "Result page (1-10, Bing pagination only)"
-    });
-    let engine = json!({
-        "type": "string",
-        "enum": ["auto", "bing", "duckduckgo", "ddg", "google"],
-        "default": "auto",
-        "description": "auto prefers Bing, then falls back to other engines"
-    });
+    let engine = enum_str(&["auto", "google", "duckduckgo"], Some("auto"));
     let fetch_top = json!({"type": "integer", "minimum": 0, "maximum": 5, "default": 0});
     let fetch_chars = json!({"type": "integer", "minimum": 1, "default": 3000});
     let lang = string();
@@ -914,7 +902,6 @@ fn web_search_schema() -> Value {
                         ("query", query),
                         ("maxResults", max_results.clone()),
                         ("engine", engine.clone()),
-                        ("page", page.clone()),
                         ("lang", lang.clone()),
                         ("fetchTop", fetch_top.clone()),
                         ("fetchChars", fetch_chars.clone()),
@@ -924,7 +911,6 @@ fn web_search_schema() -> Value {
             ),
             ("maxResults", max_results),
             ("engine", engine),
-            ("page", page),
             ("lang", lang),
             ("fetchTop", fetch_top),
             ("fetchChars", fetch_chars),
@@ -1320,41 +1306,5 @@ mod tests {
         let replace = &find("file-replace")["annotations"];
         assert_eq!(replace["readOnlyHint"], json!(false));
         assert_eq!(replace["destructiveHint"], json!(true));
-    }
-    // web-search: Bing-first engine enum and Bing-only page on top-level and items
-    #[test]
-    fn web_search_schema_offers_bing_and_page() {
-        let tools = tool_catalog();
-        let tool = tools
-            .iter()
-            .find(|tool| tool["name"] == "web-search")
-            .unwrap();
-        let props = &tool["inputSchema"]["properties"];
-        let item_props = &props["items"]["items"]["properties"];
-        for search_props in [props, item_props] {
-            let engine = &search_props["engine"];
-            assert_eq!(
-                engine["enum"],
-                json!(["auto", "bing", "duckduckgo", "ddg", "google"])
-            );
-            assert_eq!(engine["default"], json!("auto"));
-            assert!(
-                engine["description"].as_str().unwrap().contains("Bing"),
-                "{engine}"
-            );
-            let page = &search_props["page"];
-            assert_eq!(page["type"], json!("integer"));
-            assert_eq!(page["minimum"], json!(1));
-            assert_eq!(page["maximum"], json!(10));
-            assert_eq!(page["default"], json!(1));
-            assert!(
-                page["description"].as_str().unwrap().contains("Bing"),
-                "{page}"
-            );
-        }
-        for key in ["maxResults", "lang", "fetchTop", "fetchChars", "timeoutMs"] {
-            assert!(props.get(key).is_some(), "{key}");
-        }
-        assert!(props.get("queries").is_some());
     }
 }

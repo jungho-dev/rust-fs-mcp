@@ -38,6 +38,7 @@ env:
   BIN_NAME: rust-fs-mcp
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  LIBSQLITE3_FLAGS: SQLITE_ENABLE_MATH_FUNCTIONS
 
 jobs:
   resolve:

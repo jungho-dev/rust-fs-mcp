@@ -18,7 +18,6 @@
     - `fd` 방식 경로 찾기, `sd` 방식 패턴 치환, `similar` 라이브러리 기반 unified diff를 프로세스 안에서 실행
     - Batch-first 입력: 같은 종류의 작업을 `items[]` 또는 `paths[]` 배열로 받아 병렬 실행
     - ripgrep 자체 라이브러리(`grep-searcher`, `ignore`)로 프로세스 안에서 내용 검색
-    - 의존성 없는 Bing HTML 파서를 쓰는 Bing 우선 검색과, 요청할 때만 쓰는 Google Programmable Search
     - Chrome TLS/HTTP2 프로파일, 정합성 있는 `Sec-Ch-Ua*` client hint, cookie jar, 응답 압축 해제, 선택 proxy를 갖춘 브라우저 에뮬레이션 HTTPS 전송(`wreq`)과 hop마다 검사하는 SSRF guard, tokio 없는 `ureq` fallback
     - 클라이언트 출력 토큰 한도 아래로 크기를 제한한 단일 compact 응답 envelope
 4. **문서**
@@ -309,10 +308,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **web-search**
     - query 하나, `queries[]`, `items[]`(병렬)를 검색해 번호 붙은 제목, URL, snippet을 돌려줌; `maxResults` 기본 10, 최대 20
-    - 엔진 `auto`(기본): Bing HTML(`www.bing.com/search`)이 우선이고, Bing이 실패하거나 결과가 없으면 DuckDuckGo HTML(form POST)로 넘어가며, Google Programmable Search(`cse.google.com` element endpoint)는 `engine: "google"`을 고른 경우에만 씀; fallback 결과에 실패한 엔진을 밝힘
-    - Bing은 의존성 없는 파서로 `li.b_algo` 결과를 읽고 `bing.com/ck/a` redirect 링크를 해석하며 광고와 http가 아닌 링크를 버림; `page`(1-10, 기본 1)는 Bing만 페이지를 넘기고(`first = (page - 1) * 10 + 1`), 다른 엔진에 1보다 큰 `page`를 주면 오류
-    - 엔진 이름은 `auto`, `bing`, `duckduckgo`, `google`이고 `ddg`는 `duckduckgo` 별칭으로 받음
-    - Google은 공개 웹 전체 검색 엔진 id와 캐시한 `cse_token`(10분)을 쓰고, Google이 거부하면 1회 새로 받음; element endpoint는 비공식이라 바뀔 수 있어 Google은 요청 시에만 씀
+    - 엔진 `auto`(기본): `cse.google.com` element endpoint를 쓰는 Google Programmable Search가 1순위라 Google 도메인만 열린 망에서도 동작; Google이 실패하거나 결과가 없으면 DuckDuckGo HTML(form POST)로 넘어가고, fallback 결과에 실패한 엔진을 밝힘
+    - Google은 공개 웹 전체 검색 엔진 id와 캐시한 `cse_token`(10분)을 쓰고, Google이 거부하면 1회 새로 받음; element endpoint는 비공식이라 바뀔 수 있어 DuckDuckGo fallback을 유지
     - `fetchTop: N`(최대 5)은 상위 N개 결과의 readability 본문을 `fetchChars`(기본 3000)씩 병렬로 함께 돌려주며, 막힌 페이지는 한 줄 `(fetch failed: ...)` 메모로 대신함
     - `lang`은 인터페이스 언어: 한글 query면 기본 `ko`, 아니면 `en`; query 하나의 요청 전체가 `timeoutMs`(기본 15000) 예산 하나를 나눠 씀
     - `claude -p`(Sonnet, 최신 버전 질문 5개, 각 2회)로 내장 WebSearch와 비교한 측정값: 정답 9/10 대 6/10, 소요 5.7초 대 11.6초, turn 2.5 대 3.3, 질문당 $0.014 대 $0.065
@@ -705,6 +702,7 @@ identity_retry = true # 순수 403이면 buffered GET에서 대체 프로파일�
 
 1. **결과물**
     - 결과물 위치: `target/release/rust-fs-mcp`(Windows는 `rust-fs-mcp.exe`)
+    - 관리자 Windows PC에서는 `.cmd\build.cmd offline`이 `vendor/`로 `--no-default-features` 빌드를 만들고(`wreq`, BoringSSL 없음), `.cmd\build.cmd offline full`이 기본 기능 전체를 빌드함
 
 ```bash
 cargo build --release

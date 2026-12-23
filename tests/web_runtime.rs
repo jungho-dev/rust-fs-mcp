@@ -2,8 +2,7 @@
 //!
 //! End-to-end stdio server checks for the web tools: loopback web-fetch, download-to-file,
 //! file-read isUrl, default Chrome149 profile headers, bare-403 identity retry, SSRF rejection,
-//! invalid search engine, and the [web] transport="ureq" config fallback. The live Bing smoke
-//! test is ignored unless explicitly requested with --ignored.
+//! invalid search engine, and the [web] transport="ureq" config fallback.
 //!
 
 use serde_json::{Value, json};
@@ -646,22 +645,7 @@ fn invalid_search_engine_is_rejected() {
     assert!(is_error(&invalid), "{invalid}");
     let text = result_text(&invalid);
     assert!(text.contains("Unknown engine 'yandex'"), "{text}");
-    assert!(
-        text.contains("(use auto|bing|ddg|duckduckgo|google)"),
-        "{text}"
-    );
-
-    let paged_auto = mcp.call(
-        "web-search",
-        json!({ "query": "rust", "engine": "auto", "page": 2 }),
-        Duration::from_secs(10),
-    );
-    assert!(is_error(&paged_auto), "{paged_auto}");
-    let paged_text = result_text(&paged_auto);
-    assert!(
-        paged_text.contains("page 2 is supported only with engine bing"),
-        "{paged_text}"
-    );
+    assert!(text.contains("(use auto|google|duckduckgo)"), "{text}");
 }
 #[test]
 fn ureq_config_transport_falls_back_to_legacy_client() {
@@ -705,47 +689,4 @@ fn ureq_config_transport_falls_back_to_legacy_client() {
             .starts_with("text/html,application/xhtml+xml,application/xml;q=0.9"),
         "{request}"
     );
-}
-
-// 9. Live Bing smoke ----------------------------------------------------------
-#[test]
-#[ignore = "live network: Bing smoke through the real stdio server"]
-fn live_bing_smoke_returns_results() {
-    let mut mcp = Server::start();
-    let page1 = mcp.call(
-        "web-search",
-        json!({ "query": "rust programming language" }),
-        Duration::from_secs(40),
-    );
-    println!("LIVE_BING_AUTO_PAGE1={page1}");
-    assert!(!is_error(&page1), "{page1}");
-    let page1_text = result_text(&page1);
-    assert!(page1_text.contains("results for"), "{page1_text}");
-    assert!(page1_text.contains("\n1. "), "{page1_text}");
-    assert!(page1_text.contains("http"), "{page1_text}");
-
-    let bing1 = mcp.call(
-        "web-search",
-        json!({ "query": "rust programming language", "engine": "bing" }),
-        Duration::from_secs(40),
-    );
-    println!("LIVE_BING_ENGINE_PAGE1={bing1}");
-    assert!(!is_error(&bing1), "{bing1}");
-    let bing1_text = result_text(&bing1);
-    assert!(bing1_text.contains("Bing results for"), "{bing1_text}");
-    assert!(bing1_text.contains("\n1. "), "{bing1_text}");
-
-    let page2 = mcp.call(
-        "web-search",
-        json!({ "query": "rust programming language", "engine": "bing", "page": 2 }),
-        Duration::from_secs(40),
-    );
-    println!("LIVE_BING_PAGE2={page2}");
-    assert!(!is_error(&page2), "{page2}");
-    let page2_text = result_text(&page2);
-    println!(
-        "LIVE_BING_PAGE2_TEXT={}",
-        page2_text.chars().take(800).collect::<String>()
-    );
-    assert!(page2_text.contains("Bing results for"), "{page2_text}");
 }

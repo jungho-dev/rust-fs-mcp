@@ -119,9 +119,7 @@ rust-fs-mcp/
 │           ├── http.rs : HTTP client, SSRF guard, RFC 3986 URL resolution
 │           ├── profile.rs : Chrome 148/149 profiles (emulation, Windows header set, custom User-Agent matching, CR/LF/NUL rejection)
 │           ├── wreq_transport.rs : default wreq transport (browser emulation, coherent headers, cookie jar, decompression, streaming body cap, proxy, identity retry, sanitized errors)
-│           ├── search.rs : web-search backends (Bing HTML first, DuckDuckGo HTML fallback, Google CSE on request), shared deadline budget
-│           ├── search/
-│           │   └── bing.rs : Bing HTML SERP client with page offsets, dependency-free `li.b_algo` parser and `ck/a` redirect decode
+│           ├── search.rs : Google Programmable Search element client, DuckDuckGo HTML fallback
 │           └── html.rs : HTML tree builder, text, markdown, links, and readability converters
 ├── tests/
 │   ├── tool_matrix.rs : calls every catalog tool through dispatch

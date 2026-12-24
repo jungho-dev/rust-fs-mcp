@@ -11,7 +11,8 @@ use crate::core::cancel::current_cancel_flag;
 use crate::core::config::{canonical_key, target_path};
 use crate::core::response::RawResult;
 use crate::core::web::{
-    FetchMeta, FetchOptions, MAX_ALLOWED_BYTES, http_fetch_to_writer, sanitize_detail,
+    DEFAULT_TIMEOUT_MS, FetchMeta, FetchOptions, MAX_ALLOWED_BYTES, http_fetch_to_writer,
+    sanitize_detail,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -75,6 +76,7 @@ fn download_one(item: &Value, base_opts: &FetchOptions, allow_private: bool) -> 
     }
     if let Some(value) = opt_u64(item, "timeoutMs") {
         opts.timeout_ms = value;
+        opts.redial = value > DEFAULT_TIMEOUT_MS;
     }
     match fetch_to_target(url, &target, overwrite, &opts, allow_private) {
         Ok(meta) => RawResult::structured(

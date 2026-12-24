@@ -27,6 +27,7 @@ use ureq::unversioned::transport::{
 };
 
 use super::challenge::{detect_challenge, mark_login_file, mark_login_wall};
+use super::dial::{DIALER, HOST_DROPPED};
 use super::fallback::is_secret_query_key;
 use super::host_memory::note_answer;
 use crate::core::cancel::current_cancel_flag;
@@ -81,6 +82,8 @@ pub struct FetchOptions {
     pub max_bytes: u64,
     pub max_redirects: u32,
     pub user_agent: String,
+    // 연결을 버린다고 기억된 호스트도 다시 연결
+    pub redial: bool,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -89,6 +92,7 @@ impl Default for FetchOptions {
             max_bytes: DEFAULT_MAX_BYTES,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             user_agent: DEFAULT_USER_AGENT.to_string(),
+            redial: false,
         }
     }
 }
@@ -283,6 +287,16 @@ fn fetch_buffered(
     .run_buffered()
     .map(|page| mark_login_wall(url, page))
 }
+// 요청 없이 연결 가능 여부만 확인해 기억
+pub(super) fn probe_host(url: &str, redial: bool) {
+    #[cfg(feature = "web-wreq")]
+    if use_wreq_transport() && super::wreq_transport::uses_proxy() {
+        return;
+    }
+    if let Ok((parts, addrs)) = resolve_and_check(url, false) {
+        let _ = DIALER.choose_address(url, &parts, addrs, redial);
+    }
+}
 // Form POST, one hop without redirect follow (search backends answer the POST directly).
 // Same SSRF guard, pinned resolver, and body cap as http_fetch.
 pub fn http_post_form(
@@ -433,6 +447,8 @@ impl FetchJob {
         deadline: Option<Instant>,
     ) -> Result<ureq::http::Response<ureq::Body>, String> {
         let (parts, addrs) = resolve_and_check(&self.url, self.allow_private)?;
+        let addrs = DIALER.choose_address(&self.url, &parts, addrs, self.opts.redial)?;
+        let pin = DIALER.hold_pin(&parts);
         let agent = cached_agent(&agent_cache_key(&parts, &addrs), &addrs);
         let mut request = agent
             .post(&parts.uri)
@@ -447,9 +463,11 @@ impl FetchJob {
         for (name, value) in client_hints(&self.opts.user_agent) {
             request = request.header(*name, *value);
         }
-        request
+        let response = request
             .send(form.body.as_str())
-            .map_err(|error| classify_hop_error(&self.url, &error))
+            .map_err(|error| classify_hop_error(&self.url, &error))?;
+        pin.keep_pin();
+        Ok(response)
     }
 }
 fn client_hints(user_agent: &str) -> &'static [(&'static str, &'static str)] {
@@ -524,6 +542,8 @@ fn fetch_hop(
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
     let (parts, addrs) = resolve_and_check(current, allow_private)?;
     scope.admit(&parts.host, &addrs)?;
+    let addrs = DIALER.choose_address(current, &parts, addrs, opts.redial)?;
+    let pin = DIALER.hold_pin(&parts);
     // Agent는 (scheme|host:port|검증된 IP set) 키로 캐시되어 연결·TLS 세션을 재사용한다
     // (go-fs-mcp transportFor 대응). DNS 응답이 바뀌면 키가 바뀌어 새 Agent를 받는다.
     // timeout은 요청 단위 config로 주입하므로 캐시된 Agent와 무관하다.
@@ -565,7 +585,11 @@ fn fetch_hop(
                     sanitize_detail(&error.to_string())
                 ));
             }
-            other => return other.map_err(|error| classify_hop_error(current, &error)),
+            Err(error) => return Err(classify_hop_error(current, &error)),
+            Ok(response) => {
+                pin.keep_pin();
+                return Ok(response);
+            }
         }
     }
 }
@@ -648,7 +672,7 @@ pub(super) fn classify_detail(url: &str, detail: &str, unreachable_hint: bool) -
         || says(&["(os error 10051)", "(os error 10060)", "(os error 10061)"])
         || says(&["(os error 10065)", "(os error 11001)", "(os error 11002)"]);
     let timed_out = says(&["timeout", "timed out"]);
-    let note = if dropped {
+    let note = if dropped || detail.starts_with(HOST_DROPPED) {
         String::new()
     } else if unconnected || (unreachable_hint && !timed_out) {
         format!(
@@ -900,7 +924,7 @@ impl LoopbackScope {
         Ok(())
     }
 }
-fn is_public_ip(ip: &IpAddr) -> bool {
+pub(super) fn is_public_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();

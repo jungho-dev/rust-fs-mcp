@@ -430,6 +430,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `lang`은 Google의 인터페이스 언어이고, `ko`면 DuckDuckGo의 한국 지역도 고름. 한글 query면 기본 `ko`, 아니면 `en`. Yandex와 Seznam은 쓰지 않음
     - query 하나의 엔진 요청들은 `timeoutMs`(기본 15000) 예산 하나를 나눠 쓰고, `auto`에서는 남은 시간을 아직 물을 엔진 수로 똑같이 나눔. `fetchTop` 페이지 읽기는 그 뒤에 자체 제한으로 실행됨
     - 요청을 거부한 엔진(챌린지, CAPTCHA, HTTP 403, 429, 503)은 `auto`가 5분 동안 건너뛰고, 연결할 수 없던 엔진은 1분 동안 맨 뒤에 물음. 엔진 이름을 지정하면 그대로 시도하며, 답이 오면 건너뛰기를 끝냄
+    - 연결을 버린다고 기억된 엔진은 5분 동안 바로 실패하므로(아래 전송 항목) `auto`는 곧장 다음 엔진에 물음. `auto`에서 엔진 하나가 실패하면 뒤 엔진들의 연결을 동시에 확인하므로, 막힌 엔진이 여럿이어도 합쳐서 약 3초가 걸림
 2. **web-fetch**
     - URL 하나 또는 여러 개를 HTTP/HTTPS로 가져오며, 브라우저는 아래 fallback 단계에서만, `[web]`에 `browser = true`가 있을 때만 시작함
     - 읽을 수 있는 페이지만 성공으로 처리: 2xx가 아닌 상태, PDF 등 바이너리, 빈 페이지, script나 새로고침 지시만 있는 페이지는 `save it with download-to-file, then open it with file-read` 같은 다음 방법을 알려 주는 오류
@@ -476,6 +477,9 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `wreq` 전송에서는 응답 cookie를 메모리 안 jar에 남겨 다음 요청에 쓰고, 응답을 `gzip`, `br`, `deflate`, `zstd`로 압축 해제함
     - `ureq` 전송은 `gzip`만 압축 해제하고 proxy 환경 변수를 무시함
     - `timeoutMs` 데드라인 하나가 redirect 체인 전체와 identity 재시도를 함께 덮으며, SSRF 검사와 고정 DNS는 redirect hop마다 반복함
+    - 직접 보내는 요청은 먼저 호스트에 TCP로 연결해 봄: IPv4와 IPv6를 섞어 주소를 최대 6개까지 0.15초 간격으로 각각 최대 2.5초 동안 시도하고, 가장 먼저 답한 주소로 요청을 보냄. 그 주소는 1분 동안 다시 확인하지 않고 쓰되, 그 주소로 보낸 요청이 응답 없이 끝나면 지움
+    - 답하는 주소가 없으면 `timeoutMs`를 다 기다리지 않고 `connect timed out (host unreachable from this network)`로 끝남. 그 뒤 서버가 백그라운드에서 확인함: 다른 공개 호스트가 답하면 실패한 호스트의 모든 주소에 다시 연결해 보고, 두 번째도 모두 시간 초과일 때만 같은 호스트와 포트가 5분 동안 바로 실패함. 거부된 포트, TLS 오류, HTTP 오류는 기억하지 않음
+    - 따라서 네트워크가 끊겼을 때나 이 서버 프로세스가 아직 다른 공개 호스트에 연결한 적이 없을 때의 실패는 기억하지 않음. DNS가 다른 주소를 주거나 로컬 네트워크 주소가 바뀌면 기억은 효력을 잃고, 도구 기본값보다 큰 `timeoutMs`는 기억이 있어도 다시 연결함. loopback 대상과 `[web] proxy`를 거치는 요청은 이 단계를 건너뜀
     - `wreq` 전송에서는 응답 본문이 chunk가 도착하는 대로 스트리밍되고 본문 상한은 압축 해제한 byte에 적용됨: `web-fetch`는 chunk가 `maxBytes`를 넘으면 그 즉시 본문을 중단하고, `download-to-file`은 상한 안의 완전한 chunk만 쓴 뒤 상한을 넘기는 chunk에서 중단함
     - `wreq` 전송에서는 `[web] proxy`가 선택 proxy로 요청을 보내며 `localhost`, `127.0.0.1`, `::1`만 proxy를 건너뜀; proxy를 설정하면 proxy가 대상 호스트를 resolve하므로 DNS 고정은 직접 연결에만 적용되고, private 대상은 로컬에서 여전히 거부함; 잘못된 proxy URL은 자격 증명을 가린 오류와 함께 요청을 실패시킴
     - `wreq` 전송에서 `identity_retry`(기본 `true`): 프로파일 헤더를 쓴 buffered GET 요청(사용자 지정 `userAgent` 제외)이 bot challenge가 없는 순수 HTTP 403을 받으면 같은 데드라인 안에서 대체 프로파일로 1회 재시도함; challenge 403, 사용자 지정 `userAgent`, form POST, 스트리밍 `download-to-file`은 재시도를 건너뛰고, 첫 응답의 cookie는 재시도용 공유 jar에 남으며, 재시도 요청이 오류로 끝나면 원래 응답을 돌려주고 두 번째 403은 그대로 반환함
@@ -912,9 +916,11 @@ defer = ["git-show", "file-diff"] # 필요할 때 불러옴, 생략하면 전체
 2. **검색 엔진**
     - `web-search`는 query 문장을 외부 검색 엔진에 보냄: Google(`cse.google.com`)이 먼저이고, DuckDuckGo(`html.duckduckgo.com`), Yandex(`yandex.com`), Seznam(`search.seznam.cz`)은 앞선 엔진에서 결과가 없을 때만 차례로 보냄
     - 따라서 query 하나가 최대 네 서비스에 갈 수 있으며, `engine`을 지정하면 그 엔진에만 감
+    - 엔진 하나가 실패하면 연결할 수 있는 곳을 알아보려고 뒤 엔진들에 query 없이 빈 연결을 엶
     - `fetchTop`은 상위 결과의 페이지에도 요청함
 3. **페이지와 다운로드**
     - `web-fetch`는 지정한 사이트와 그 사이트가 redirect하는 호스트에 접속하며, `download-to-file`과 `isUrl`을 쓴 `file-read`는 그 밖의 곳에 접속하지 않음
+    - 사이트가 연결을 버린 뒤에는 차단된 사이트인지 네트워크 단절인지 가리려고, 전에 답한 공개 호스트 최대 4곳과 그 사이트에 빈 연결을 다시 엶
     - 사이트가 요청을 거부하면 `web-fetch`는 다른 브라우저 이름으로 한 번 더 요청함
     - 기본은 꺼져 있지만 `[web]`에 `browser = true`가 있으면 설치된 브라우저로 페이지를 열 수도 있음. 그 브라우저는 페이지의 스크립트를 실행하고 페이지에 든 자원을 불러오므로 분석·광고 호스트 같은 제3자가 접속 주소를 볼 수 있음. 빈 프로필로 시작하므로 로그인, 쿠키, 방문 기록은 전달되지 않음
     - 이 요청들로 읽을 수 있는 페이지를 얻지 못하거나 브라우저가 6초 안에 결과를 내지 못하면 페이지 주소를 Wayback Machine(`web.archive.org`)에 보냄
@@ -948,7 +954,7 @@ defer = ["git-show", "file-diff"] # 필요할 때 불러옴, 생략하면 전체
 
 1. **결과물**
     - 결과물 위치: `target/release/rust-fs-mcp`(Windows는 `rust-fs-mcp.exe`)
-    - 관리자 Windows PC에서는 `.cmd\build.cmd offline full`이 `vendor/`로 기본 기능 전체를 빌드하며 이것이 배포본이고, `full`이 없으면 `--no-default-features` 빌드를 만듦(`wreq`, BoringSSL 없음)
+    - 관리자 Windows PC에서는 `.cmd\build.cmd offline full`이 `vendor/`로 기본 기능 전체를 빌드하며 이것이 배포본이고, `lean`은 `--no-default-features` 빌드를 만듦(`wreq`, BoringSSL 없음); 빠진 인자는 메뉴로 물으며 Enter는 `offline`과 `lean`을 고름
     - 스크립트는 `target\staging`에서 빌드와 서명을 마친 뒤에만 실행 파일을 교체하므로 빌드 중에도 MCP 클라이언트가 이전 실행 파일을 시작할 수 있고, 아직 쓰이는 실행 파일은 `rust-fs-mcp.exe.stale-<n>`으로 이름을 바꿔 두었다가 다음 실행 때 지움
 
 ```bash

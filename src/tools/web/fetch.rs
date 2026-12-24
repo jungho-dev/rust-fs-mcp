@@ -12,9 +12,9 @@ use crate::core::batch::{FETCH_PLAN, create_batch_response, run_batch_parallel};
 use crate::core::cancel::{current_cancel_flag, enter_cancel_scope};
 use crate::core::response::RawResult;
 use crate::core::web::{
-    AlternatePage, DumpMode, FetchOptions, FetchWatch, FetchedPage, LOGIN_WALL, binary_body,
-    empty_render_reason, fetch_alternate, finish_page, http_fetch, is_script_shell, parse_dump,
-    render_html, sanitize_detail, thin_page_note,
+    AlternatePage, DEFAULT_TIMEOUT_MS, DumpMode, FetchOptions, FetchWatch, FetchedPage, LOGIN_WALL,
+    binary_body, empty_render_reason, fetch_alternate, finish_page, http_fetch, is_script_shell,
+    parse_dump, render_html, sanitize_detail, thin_page_note,
 };
 use crate::tools::args::common::char_byte_index;
 use serde_json::{Value, json};
@@ -113,6 +113,7 @@ fn fetch_one(
     let mut opts = base_opts.clone();
     if let Some(value) = opt_u64(item, "timeoutMs") {
         opts.timeout_ms = value;
+        opts.redial = value > DEFAULT_TIMEOUT_MS;
     }
     if let Some(value) = opt_u64(item, "maxBytes") {
         opts.max_bytes = value;

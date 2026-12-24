@@ -129,6 +129,7 @@ rust-fs-mcp/
 │           ├── browser.rs : short headless run of an installed Chromium-based browser with an empty profile
 │           ├── challenge.rs : detection of bot challenges, CAPTCHA pages, JavaScript checks, and login pages a redirect leads to
 │           ├── devtools.rs : small Chrome DevTools Protocol client over one loopback WebSocket
+│           ├── dial.rs : TCP connect step before every direct request, address race with a short limit, five-minute memory of hosts that dropped connections twice
 │           ├── fallback.rs : steps for refused or script-only pages, second client identity, installed browser when [web] browser is on, Wayback Machine snapshot
 │           ├── gate.rs : loopback filter proxy that applies the SSRF check to a started browser
 │           ├── host_memory.rs : five-minute memory of the step that worked per host and the refusals per page

@@ -129,6 +129,7 @@ rust-fs-mcp/
 │           ├── browser.rs : 설치된 Chromium 계열 브라우저를 빈 프로필로 잠깐 띄우는 headless 실행
 │           ├── challenge.rs : 봇 챌린지, CAPTCHA 페이지, JavaScript 검사, redirect가 이끈 로그인 페이지 판정
 │           ├── devtools.rs : loopback WebSocket 하나를 쓰는 작은 Chrome DevTools Protocol 클라이언트
+│           ├── dial.rs : 직접 보내는 모든 요청 앞의 TCP 연결 단계, 짧은 제한 안의 주소 경주, 연결을 두 번 버린 호스트를 5분 동안 기억
 │           ├── fallback.rs : 거부당했거나 스크립트뿐인 페이지의 단계별 처리, 두 번째 클라이언트 신원, [web] browser를 켰을 때 설치된 브라우저, Wayback Machine snapshot
 │           ├── gate.rs : 띄운 브라우저에 SSRF 검사를 적용하는 loopback 필터 proxy
 │           ├── host_memory.rs : 호스트별 성공한 단계와 페이지별 거부를 5분 동안 기억

@@ -9,6 +9,7 @@
 mod browser;
 mod challenge;
 mod devtools;
+mod dial;
 mod dom;
 mod entities;
 mod fallback;

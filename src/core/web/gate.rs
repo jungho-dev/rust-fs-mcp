@@ -4,9 +4,11 @@
 //! Loopback filtering proxy that a started browser is bound to. Every connection of the page goes
 //! through the same SSRF check as http_fetch and is dialed to the checked address, so scripts of a
 //! public page reach neither private hosts nor this computer. A closed gate refuses everything.
+//! A host known to drop connections is refused at once (dial), so it does not hold up the page.
 //!
 
-use super::http::resolve_and_check;
+use super::dial::DIALER;
+use super::http::{UrlParts, resolve_and_check};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -16,7 +18,6 @@ use std::time::Duration;
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
-const DIAL_TIMEOUT: Duration = Duration::from_secs(4);
 const REFUSED: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 // 1. Reach --------------------------------------------------------------------
@@ -29,7 +30,7 @@ impl Reach {
     // 원 대상이 속한 망까지만 개방
     pub(super) fn of_page(url: &str, allow_private: bool) -> Result<Self, String> {
         let private = resolve_and_check(url, false).is_err();
-        let addrs = resolve_target(url, allow_private && private)?;
+        let (_, addrs) = resolve_target(url, allow_private && private)?;
         Ok(Self::Open {
             private: allow_private && private,
             loopback: addrs.iter().any(is_loopback),
@@ -150,16 +151,15 @@ fn open_route(head: &str, reach: Reach) -> Result<(TcpStream, Option<String>), S
     };
 
     // 1) 대상 주소 검사
-    let addrs = resolve_target(&url, private)?;
+    let (parts, addrs) = resolve_target(&url, private)?;
     if !loopback && addrs.iter().any(is_loopback) {
         return Err("loopback target from a public page".to_string());
     }
 
     // 2) 검사한 주소로만 연결
-    let server = addrs
-        .iter()
-        .find_map(|addr| TcpStream::connect_timeout(addr, DIAL_TIMEOUT).ok())
-        .ok_or_else(|| format!("no address of {target} answered"))?;
+    let server = DIALER
+        .connect_host(&parts.host, parts.port, &addrs, false)
+        .map_err(|reason| format!("no address of {target} answered: {reason}"))?;
     if tunnel {
         return Ok((server, None));
     }
@@ -181,15 +181,16 @@ fn open_route(head: &str, reach: Reach) -> Result<(TcpStream, Option<String>), S
     request.push_str("Connection: close\r\n\r\n");
     Ok((server, Some(request)))
 }
-fn resolve_target(url: &str, private: bool) -> Result<Vec<SocketAddr>, String> {
+fn resolve_target(url: &str, private: bool) -> Result<(UrlParts, Vec<SocketAddr>), String> {
     let (parts, addrs) = resolve_and_check(url, private)?;
     if !addrs.is_empty() {
-        return Ok(addrs);
+        return Ok((parts, addrs));
     }
-    (parts.host.as_str(), parts.port)
+    let addrs = (parts.host.as_str(), parts.port)
         .to_socket_addrs()
-        .map(Iterator::collect)
-        .map_err(|error| format!("Failed to resolve host {}: {error}", parts.host))
+        .map_err(|error| format!("Failed to resolve host {}: {error}", parts.host))?
+        .collect();
+    Ok((parts, addrs))
 }
 fn is_loopback(addr: &SocketAddr) -> bool {
     addr.ip().to_canonical().is_loopback()

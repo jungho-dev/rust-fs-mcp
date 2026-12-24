@@ -16,7 +16,7 @@ pub use extract::handle_web_extract;
 pub use fetch::handle_web_fetch;
 pub use search::handle_web_search;
 
-use crate::core::web::FetchOptions;
+use crate::core::web::{DEFAULT_TIMEOUT_MS, FetchOptions};
 use serde_json::Value;
 
 // 1. Field readers (tolerate Claude's string-marshaled scalars) ---------------
@@ -27,6 +27,7 @@ fn fetch_options(args: &Value, default_max_bytes: u64) -> FetchOptions {
     };
     if let Some(value) = opt_u64(args, "timeoutMs") {
         opts.timeout_ms = value;
+        opts.redial = value > DEFAULT_TIMEOUT_MS;
     }
     if let Some(value) = opt_u64(args, "maxBytes") {
         opts.max_bytes = value;
@@ -61,5 +62,22 @@ fn opt_bool(value: &Value, key: &str, default: bool) -> bool {
             .as_bool()
             .unwrap_or_else(|| matches!(value.as_str(), Some("true"))),
         None => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_raised_timeout_redials() {
+        for (args, redial) in [
+            (json!({}), false),
+            (json!({ "timeoutMs": DEFAULT_TIMEOUT_MS }), false),
+            (json!({ "timeoutMs": DEFAULT_TIMEOUT_MS + 1 }), true),
+        ] {
+            assert_eq!(fetch_options(&args, 1).redial, redial, "{args}");
+        }
     }
 }

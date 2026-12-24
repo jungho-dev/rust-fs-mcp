@@ -430,6 +430,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `lang` sets the interface language at Google, and `ko` sets the Korean region at DuckDuckGo; default `ko` for a Korean query, else `en`. Yandex and Seznam do not use it.
     - The engine requests of one query share one `timeoutMs` budget (default 15000), and under `auto` the time left is divided evenly among the engines still to ask; `fetchTop` page reads run after it under their own limit.
     - An engine that refuses a request (a challenge, a CAPTCHA, or HTTP 403, 429, or 503) is skipped by `auto` for 5 minutes, and one that cannot be reached is asked last for 1 minute; naming the engine still tries it, and an answer ends the pause.
+    - An engine remembered as dropping connections fails at once for 5 minutes (Transport, below), so `auto` goes straight to the next one. When an engine fails under `auto`, the connections to the later engines are checked at the same time, so several blocked engines cost about 3 seconds together.
 2. **web-fetch**
     - Fetches one or many URLs over HTTP/HTTPS; a browser starts only in the fallback steps below, and only with `browser = true` under `[web]`.
     - Only a readable page is a success: a status outside 2xx, a PDF or other binary, an empty page, and a page that holds only scripts or a refresh are errors that name the next step, such as `save it with download-to-file, then open it with file-read`.
@@ -476,6 +477,9 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - On the `wreq` transport, response cookies are kept in an in-memory jar for later requests, and responses are decompressed for `gzip`, `br`, `deflate`, and `zstd`.
     - The `ureq` transport decompresses `gzip` only and ignores proxy environment variables.
     - One `timeoutMs` deadline covers the whole redirect chain and any identity retry; the SSRF check and pinned DNS repeat on every redirect hop.
+    - A direct request first opens a TCP connection to the host: up to 6 of its addresses, IPv4 and IPv6 mixed, are tried 0.15 seconds apart, each for up to 2.5 seconds, and the request goes to the first one that answers. That address is used again for 1 minute without a new check, unless a request to it ends without a response.
+    - When no address answers, the call ends with `connect timed out (host unreachable from this network)` instead of waiting out `timeoutMs`. The server then checks in the background: once another public host answers, it dials every address of the failed host again, and only after a second full timeout do the same host and port fail at once for 5 minutes. A refused port, a TLS error, and an HTTP error are not remembered.
+    - A network outage, or a failure before this server process connected to any other public host, is therefore not remembered. The memory stops counting when DNS returns another address or the local network address changes, and a `timeoutMs` above the tool's default dials again in spite of it. Loopback targets and requests through `[web] proxy` skip this step.
     - On the `wreq` transport, response bodies stream as chunks arrive and the body cap applies to decompressed bytes: `web-fetch` aborts as soon as a chunk would cross `maxBytes`, and `download-to-file` writes only complete chunks that stay within the cap before aborting on the crossing chunk.
     - On the `wreq` transport, `[web] proxy` routes requests through an optional proxy; `localhost`, `127.0.0.1`, and `::1` bypass it. When a proxy is configured, the proxy resolves the target, so DNS pinning applies only to direct connections; private targets are still rejected locally, and a malformed proxy URL fails the request with a sanitized error.
     - On the `wreq` transport, `identity_retry` (default `true`): a buffered GET fetch that gets a bare HTTP 403 with no bot challenge while profile headers were used (not a custom `userAgent`) retries once with the alternate profile inside the same deadline; a challenge 403, custom `userAgent`, form POST, and streaming `download-to-file` skip the retry; the first response's cookies stay in the shared jar for the retry; if the retry request errors, the original response is returned, and a second 403 is kept.
@@ -912,9 +916,11 @@ defer = ["git-show", "file-diff"] # loaded on demand; unset keeps the whole upfr
 2. **Search engines**
     - `web-search` sends your query text to an outside search engine: Google (`cse.google.com`) first, then DuckDuckGo (`html.duckduckgo.com`), Yandex (`yandex.com`), and Seznam (`search.seznam.cz`), each only when the ones before it gave no hits.
     - One query can therefore reach up to four services; a named `engine` keeps it to that one.
+    - When an engine fails, the later ones get an empty connection without the query, to find out which of them can be reached.
     - `fetchTop` also requests the pages of the top hits.
 3. **Pages and downloads**
     - `web-fetch` contacts the site you name and the hosts it redirects to; `download-to-file` and `file-read` with `isUrl` contact nothing else.
+    - After a site dropped the connection, the server opens empty connections to up to 4 public hosts that answered before, and to the site again, to tell a blocked site from a network outage.
     - When the site refuses the request, `web-fetch` sends it a second request under another browser name.
     - With `browser = true` under `[web]`, off by default, it can also open the page in an installed browser. That browser runs the page's scripts and loads what the page embeds, so third parties such as analytics or advertising hosts can see your address; it starts with an empty profile, so it carries none of your logins, cookies, or history.
     - The Wayback Machine (`web.archive.org`) gets the page address when these requests bring no readable page, or when the browser has no result within 6 seconds.
@@ -948,7 +954,7 @@ defer = ["git-show", "file-diff"] # loaded on demand; unset keeps the whole upfr
 
 1. **Output**
     - The binary lands at `target/release/rust-fs-mcp` (`rust-fs-mcp.exe` on Windows).
-    - On the maintainer's Windows host, `.cmd\build.cmd offline full` builds the default features from `vendor/`, which is the deployed flavor; without `full` it builds `--no-default-features` (no `wreq`, no BoringSSL).
+    - On the maintainer's Windows host, `.cmd\build.cmd offline full` builds the default features from `vendor/`, which is the deployed flavor; `lean` builds `--no-default-features` (no `wreq`, no BoringSSL). A missing argument is asked for in a menu, where Enter picks `offline` and `lean`.
     - The script builds and signs in `target\staging` and only then swaps the binary, so MCP clients can start the previous one during the build; a binary still in use is renamed to `rust-fs-mcp.exe.stale-<n>` and deleted by a later run.
 
 ```bash

@@ -99,8 +99,10 @@ fn search_one(item: &Value, defaults: &SearchDefaults) -> RawResult {
         .unwrap_or(defaults.fetch_top)
         .min(MAX_FETCH_TOP) as usize;
     let fetch_chars = opt_u64(item, "fetchChars").unwrap_or(defaults.fetch_chars) as usize;
+    let timeout_ms = opt_u64(item, "timeoutMs").unwrap_or(defaults.timeout_ms);
     let opts = FetchOptions {
-        timeout_ms: opt_u64(item, "timeoutMs").unwrap_or(defaults.timeout_ms),
+        timeout_ms,
+        redial: timeout_ms > DEFAULT_SEARCH_TIMEOUT_MS,
         ..FetchOptions::default()
     };
 

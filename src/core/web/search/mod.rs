@@ -5,7 +5,8 @@
 //! Yandex, and Seznam in turn until one has hits; none needs a key. Every request of one search
 //! shares one deadline, split evenly over the engines still to come.
 //! Auto rests an engine that refused (REFUSAL_PAUSE), and tries one that could not be reached
-//! (UNREACHABLE_PAUSE) only after the others.
+//! (UNREACHABLE_PAUSE) only after the others. Once one engine failed, the connections of the later
+//! ones are checked side by side (scout), so several blocked engines cost one connect limit.
 //!
 
 mod duckduckgo;
@@ -13,13 +14,16 @@ mod google;
 mod seznam;
 mod yandex;
 
-use super::http::{CONNECT_FAILED, FetchOptions, FetchedPage, NO_ANSWER};
+use super::dial::HOST_DROPPED;
+use super::http::{CONNECT_FAILED, FetchOptions, FetchedPage, NO_ANSWER, probe_host};
 use crate::core::html::html_to_text;
 use duckduckgo::search_duckduckgo;
 use google::search_google;
 use seznam::search_seznam;
 use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 use yandex::search_yandex;
 
@@ -93,6 +97,16 @@ struct SearchBackends {
     pauses: Mutex<HashMap<SearchEngine, EnginePause>>,
     cse_tokens: Mutex<HashMap<&'static str, CseToken>>,
 }
+impl SearchBackends {
+    fn url_of(&self, engine: SearchEngine) -> &str {
+        match engine {
+            SearchEngine::Auto | SearchEngine::Google => &self.google_url,
+            SearchEngine::DuckDuckGo => &self.duckduckgo_url,
+            SearchEngine::Yandex => &self.yandex_url,
+            SearchEngine::Seznam => &self.seznam_url,
+        }
+    }
+}
 #[derive(Clone)]
 struct EnginePause {
     until: Instant,
@@ -120,7 +134,10 @@ struct EngineFailure {
 }
 impl From<String> for EngineFailure {
     fn from(reason: String) -> Self {
-        let kind = if reason.contains(CONNECT_FAILED) || reason.contains(NO_ANSWER) {
+        let is_unreachable = [CONNECT_FAILED, NO_ANSWER, HOST_DROPPED]
+            .iter()
+            .any(|sentence| reason.contains(sentence));
+        let kind = if is_unreachable {
             FailureKind::Unreachable
         } else {
             FailureKind::Other
@@ -183,6 +200,7 @@ fn run_search(
 
     // 2) 결과가 나올 때까지 차례로
     let mut empty_label = None;
+    let mut scouts = HashMap::new();
     for (index, &candidate) in queue.iter().enumerate() {
         resting.retain(|(waiting, _)| *waiting != candidate);
         let now = Instant::now();
@@ -193,6 +211,9 @@ fn run_search(
                 .map(|shared| now + shared.saturating_duration_since(now) / engines_left),
             ..request
         };
+        if let Some(scout) = scouts.remove(&candidate) {
+            await_scout(&scout, turn.deadline);
+        }
         let label = candidate.label();
         let attempt = match candidate {
             SearchEngine::Auto | SearchEngine::Google => search_google(backends, turn),
@@ -217,7 +238,14 @@ fn run_search(
                 empty_label.get_or_insert(label);
                 failures.push(format!("{label}: no results"));
             }
-            Err(failure) => failures.push(format!("{label}: {}", failure.reason)),
+            Err(failure) => {
+                failures.push(format!("{label}: {}", failure.reason));
+                // 바로 다음 엔진은 스스로 연결
+                if scouts.is_empty() {
+                    let later = queue.get(index + 2..).unwrap_or_default();
+                    scouts = start_scouts(backends, later, request.opts.redial);
+                }
+            }
         }
     }
 
@@ -231,6 +259,33 @@ fn run_search(
         hits: Vec::new(),
         failures,
     })
+}
+
+// 엔진마다 연결 확인 스레드 하나, 끝나면 채널이 닫힘
+fn start_scouts(
+    backends: &SearchBackends,
+    engines: &[SearchEngine],
+    redial: bool,
+) -> HashMap<SearchEngine, Receiver<()>> {
+    let mut scouts = HashMap::new();
+    for &engine in engines {
+        let url = backends.url_of(engine).to_string();
+        let (done, scout) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            probe_host(&url, redial);
+            drop(done);
+        });
+        scouts.insert(engine, scout);
+    }
+    scouts
+}
+fn await_scout(scout: &Receiver<()>, deadline: Option<Instant>) {
+    let _ = match deadline {
+        Some(deadline) => scout
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok(),
+        None => scout.recv().is_ok(),
+    };
 }
 
 // 2. Engine rest --------------------------------------------------------------
@@ -366,6 +421,7 @@ fn inline_text(html: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::http::classify_detail;
     use super::duckduckgo::{parse_duckduckgo, percent_decode};
     use super::google::GOOGLE_CSE_IDS;
     use super::seznam::parse_seznam;
@@ -844,6 +900,13 @@ mod tests {
             "{:?}",
             outcome.failures
         );
+    }
+    #[test]
+    fn dropped_connection_counts_as_unreachable() {
+        let detail = format!("{HOST_DROPPED} 5 s ago; not tried again for 595 s");
+        let reason = classify_detail(DUCKDUCKGO_URL, &detail, true);
+        assert!(!reason.contains(CONNECT_FAILED), "{reason}");
+        assert_eq!(EngineFailure::from(reason).kind, FailureKind::Unreachable);
     }
     #[test]
     fn hurried_timeout_does_not_rest_the_engine() {

@@ -27,6 +27,7 @@ use wreq::retry::Policy as RetryPolicy;
 use wreq::{Client, NoProxy, Proxy};
 use wreq_util::{Emulation as UtilEmulation, Platform};
 
+use super::dial::DIALER;
 use super::http::{
     BodySink, FetchMeta, FetchOptions, FetchWatch, FetchedPage, LoopbackScope, MAX_ALLOWED_BYTES,
     MAX_RESET_RETRIES, UrlParts, agent_cache_key, body_limit_error, classify_detail,
@@ -55,6 +56,9 @@ impl TransportConfig {
             identity_retry: web.identity_retry,
         }
     }
+}
+pub(super) fn uses_proxy() -> bool {
+    TransportConfig::from_settings().proxy.is_some()
 }
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -275,6 +279,8 @@ async fn post_form_page(
     config: &TransportConfig,
 ) -> Result<FetchedPage, String> {
     let (parts, addrs) = resolve_off_thread(url, allow_private).await?;
+    let (parts, addrs) = dial_off_thread(url, parts, addrs, config, opts.redial).await?;
+    let pin = DIALER.hold_pin(&parts);
     let resolved = resolve_headers(config.profile, Some(opts.user_agent.as_str()))?;
     let client = cached_client(config, resolved.profile, &parts, &addrs)?;
     let mut headers = resolved.headers.clone();
@@ -298,6 +304,7 @@ async fn post_form_page(
     let response = send_after_first_tls(builder)
         .await
         .map_err(|error| classify_wreq_error(url, &error))?;
+    pin.keep_pin();
     read_page(response, url.to_string(), opts.max_bytes).await
 }
 async fn fetch_final(
@@ -358,6 +365,25 @@ async fn resolve_off_thread(
         .await
         .map_err(|error| format!("Failed to resolve the host: {error}"))?
 }
+// 프록시를 거치는 요청은 대상에 직접 연결하지 않으므로 확인 없음
+async fn dial_off_thread(
+    url: &str,
+    parts: UrlParts,
+    addrs: Vec<SocketAddr>,
+    config: &TransportConfig,
+    redial: bool,
+) -> Result<(UrlParts, Vec<SocketAddr>), String> {
+    if config.proxy.is_some() {
+        return Ok((parts, addrs));
+    }
+    let url = url.to_string();
+    tokio::task::spawn_blocking(move || {
+        let addrs = DIALER.choose_address(&url, &parts, addrs, redial)?;
+        Ok((parts, addrs))
+    })
+    .await
+    .map_err(|error| format!("Failed to reach the host: {error}"))?
+}
 // BoringSSL의 정적 잠금(winpthreads)은 첫 사용이 여러 스레드에서 겹치면 abort로 서버 전체를 끝낸다.
 // 첫 연결 하나가 끝날 때까지 나머지는 기다리되, 응답 없는 첫 호스트에 묶이지 않게 상한을 둔다.
 async fn send_after_first_tls(
@@ -388,6 +414,8 @@ async fn fetch_hop(
 ) -> Result<wreq::Response, String> {
     let (parts, addrs) = resolve_off_thread(current, allow_private).await?;
     scope.admit(&parts.host, &addrs)?;
+    let (parts, addrs) = dial_off_thread(current, parts, addrs, config, opts.redial).await?;
+    let pin = DIALER.hold_pin(&parts);
     let client = cached_client(config, resolved.profile, &parts, &addrs)?;
     let mut resets = 0u32;
     loop {
@@ -412,7 +440,11 @@ async fn fetch_hop(
                     sanitize_detail(&error.to_string())
                 ));
             }
-            other => return other.map_err(|error| classify_wreq_error(current, &error)),
+            Err(error) => return Err(classify_wreq_error(current, &error)),
+            Ok(response) => {
+                pin.keep_pin();
+                return Ok(response);
+            }
         }
     }
 }

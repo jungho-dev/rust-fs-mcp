@@ -27,7 +27,7 @@ use ureq::unversioned::transport::{
 };
 
 use super::challenge::{detect_challenge, mark_login_file, mark_login_wall};
-use super::dial::{DIALER, HOST_DROPPED};
+use super::dial::{DIALER, DialTerms, HOST_DROPPED, enter_redial_scope, is_redial_scope};
 use super::fallback::is_secret_query_key;
 use super::host_memory::note_answer;
 use crate::core::cancel::current_cancel_flag;
@@ -82,8 +82,6 @@ pub struct FetchOptions {
     pub max_bytes: u64,
     pub max_redirects: u32,
     pub user_agent: String,
-    // 연결을 버린다고 기억된 호스트도 다시 연결
-    pub redial: bool,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -92,7 +90,6 @@ impl Default for FetchOptions {
             max_bytes: DEFAULT_MAX_BYTES,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             user_agent: DEFAULT_USER_AGENT.to_string(),
-            redial: false,
         }
     }
 }
@@ -167,7 +164,7 @@ impl FetchWatch {
         }
     }
 }
-pub(super) fn timeout_error(timeout_ms: u64) -> String {
+pub(crate) fn timeout_error(timeout_ms: u64) -> String {
     format!(
         "Fetch exceeded total timeout of {timeout_ms}ms before the response was complete (could not establish a connection to the host, or the server or body is too slow); retry with a larger timeoutMs"
     )
@@ -287,15 +284,15 @@ fn fetch_buffered(
     .run_buffered()
     .map(|page| mark_login_wall(url, page))
 }
-// 요청 없이 연결 가능 여부만 확인해 기억
-pub(super) fn probe_host(url: &str, redial: bool) {
+// 요청 없이 연결만 확인해 기억, 답이 없었으면 그 사유
+pub(super) fn probe_host(url: &str, opts: &FetchOptions) -> Option<String> {
     #[cfg(feature = "web-wreq")]
     if use_wreq_transport() && super::wreq_transport::uses_proxy() {
-        return;
+        return None;
     }
-    if let Ok((parts, addrs)) = resolve_and_check(url, false) {
-        let _ = DIALER.choose_address(url, &parts, addrs, redial);
-    }
+    let (parts, addrs) = resolve_and_check(url, false).ok()?;
+    let chosen = DIALER.choose_address(url, &parts, addrs, opts.into());
+    chosen.err().filter(|reason| reason.contains(HOST_DROPPED))
 }
 // Form POST, one hop without redirect follow (search backends answer the POST directly).
 // Same SSRF guard, pinned resolver, and body cap as http_fetch.
@@ -383,9 +380,11 @@ impl FetchJob {
             .deadline
             .and_then(|deadline| deadline.checked_add(WORKER_GRACE));
         let (events, inbox) = mpsc::sync_channel(4);
+        let is_redial = is_redial_scope();
         thread::Builder::new()
             .name("web-fetch".to_string())
             .spawn(move || {
+                let _redial = enter_redial_scope(is_redial);
                 if let Err(error) = self.exchange(worker_deadline, &events) {
                     let _ = events.send(Err(error));
                 }
@@ -447,7 +446,7 @@ impl FetchJob {
         deadline: Option<Instant>,
     ) -> Result<ureq::http::Response<ureq::Body>, String> {
         let (parts, addrs) = resolve_and_check(&self.url, self.allow_private)?;
-        let addrs = DIALER.choose_address(&self.url, &parts, addrs, self.opts.redial)?;
+        let addrs = DIALER.choose_address(&self.url, &parts, addrs, DialTerms::from(&self.opts))?;
         let pin = DIALER.hold_pin(&parts);
         let agent = cached_agent(&agent_cache_key(&parts, &addrs), &addrs);
         let mut request = agent
@@ -542,7 +541,7 @@ fn fetch_hop(
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
     let (parts, addrs) = resolve_and_check(current, allow_private)?;
     scope.admit(&parts.host, &addrs)?;
-    let addrs = DIALER.choose_address(current, &parts, addrs, opts.redial)?;
+    let addrs = DIALER.choose_address(current, &parts, addrs, opts.into())?;
     let pin = DIALER.hold_pin(&parts);
     // Agent는 (scheme|host:port|검증된 IP set) 키로 캐시되어 연결·TLS 세션을 재사용한다
     // (go-fs-mcp transportFor 대응). DNS 응답이 바뀌면 키가 바뀌어 새 Agent를 받는다.
@@ -651,6 +650,7 @@ fn mask_userinfo(detail: &str) -> String {
 }
 // 서버에 닿지 못함, 닿았으나 시간 안에 무응답, 응답 도중 실패를 구분
 pub(super) const CONNECT_FAILED: &str = "could not establish a connection to the host";
+pub(super) const RESOLVE_FAILED: &str = "Failed to resolve host";
 pub(super) const NO_ANSWER: &str = "the host did not answer in time";
 pub(super) fn classify_detail(url: &str, detail: &str, unreachable_hint: bool) -> String {
     let detail = sanitize_detail(detail);
@@ -692,9 +692,12 @@ struct AgentCache {
     agents: HashMap<String, ureq::Agent>,
     order: VecDeque<String>,
 }
+// 첫 주소가 연결 순서를 정하므로 자리를 지키고, 나머지는 DNS 순서와 무관하게 정렬
 pub(super) fn agent_cache_key(parts: &UrlParts, addrs: &[SocketAddr]) -> String {
     let mut ips: Vec<String> = addrs.iter().map(|addr| addr.ip().to_string()).collect();
-    ips.sort();
+    if let Some((_, others)) = ips.split_first_mut() {
+        others.sort();
+    }
     format!(
         "{}|{}:{}|{}",
         parts.scheme,
@@ -877,7 +880,7 @@ pub(super) fn resolve_and_check(
     }
     let addrs = (parts.host.as_str(), parts.port)
         .to_socket_addrs()
-        .map_err(|error| format!("Failed to resolve host {}: {error}", parts.host))?;
+        .map_err(|error| format!("{RESOLVE_FAILED} {}: {error}", parts.host))?;
     let mut sockets = Vec::new();
     for addr in addrs {
         if !is_allowed_ip(&addr.ip()) {
@@ -1358,6 +1361,27 @@ fn meta_refresh_target(html: &str, base: Option<&str>) -> Option<String> {
     })
 }
 // 8. Test fixtures ------------------------------------------------------------
+// 기억된 주소는 닫혔고 다른 주소가 답하는 호스트, 주소는 연결할 순서
+#[cfg(test)]
+pub(super) fn host_with_stale_address(
+    host: &str,
+) -> (String, UrlParts, Vec<SocketAddr>, thread::JoinHandle<usize>) {
+    let (live_url, server) = serve_loopback_http(0, |_| {
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlive".to_string()
+    });
+    let port = parse_url(&live_url).unwrap().port;
+    let url = format!("http://{host}:{port}/");
+    let parts = parse_url(&url).unwrap();
+    // 셋째는 답이 오지 않는 문서용 주소 (RFC 5737)
+    let [live, closed, silent] =
+        [[127, 0, 0, 1], [127, 0, 0, 2], [192, 0, 2, 1]].map(|ip| SocketAddr::from((ip, port)));
+    DIALER.note_open(&parts.host, port, closed);
+    let addrs = vec![live, closed, silent];
+    let chosen = DIALER.choose_address(&url, &parts, addrs, DialTerms::default());
+    let chosen = chosen.unwrap();
+    assert_eq!(chosen[0], closed);
+    (url, parts, chosen, server)
+}
 // 응답 후 연결 유지 (127.0.0.1 리셋 회피)
 #[cfg(test)]
 pub(crate) fn serve_loopback_http<F>(
@@ -1420,6 +1444,26 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    #[test]
+    fn closed_remembered_address_gives_way_to_another() {
+        let (url, parts, addrs, server) = host_with_stale_address("stale-ureq.test");
+        let agent = cached_agent(&agent_cache_key(&parts, &addrs), &addrs);
+        let request = agent.get(&url).config();
+        let request = request.timeout_global(Some(Duration::from_secs(10)));
+        let response = request.build().call().unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        server.join().unwrap();
+    }
+    #[test]
+    fn agent_key_keeps_the_lead_and_sorts_the_rest() {
+        let parts = parse_url("http://example.test/").unwrap();
+        let key_of = |hosts: [u8; 3]| {
+            let addrs = hosts.map(|host| SocketAddr::from(([192, 0, 2, host], 80)));
+            agent_cache_key(&parts, &addrs)
+        };
+        assert_eq!(key_of([1, 2, 3]), key_of([1, 3, 2]));
+        assert_ne!(key_of([1, 2, 3]), key_of([2, 1, 3]));
+    }
     #[test]
     fn blocks_private_hosts() {
         for url in [

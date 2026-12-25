@@ -221,6 +221,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
+    fn calls_at_the_same_time_all_stage_their_file() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-add-parallel");
+        let root = dir.display().to_string();
+        let names: Vec<String> = (0..8).map(|index| format!("p{index}.txt")).collect();
+        for name in &names {
+            std::fs::write(dir.join(name), "x\n").unwrap();
+        }
+        std::thread::scope(|threads| {
+            for name in &names {
+                let args = json!({ "path": root, "paths": [name] });
+                threads.spawn(move || {
+                    let added = handle_git_add(&args);
+                    assert!(!added.is_error, "{added:?}");
+                });
+            }
+        });
+        assert_eq!(staged_names(&dir), names);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn git_add_takes_more_names_than_a_command_line() {
         let dir = temp_repo_with_subfolder("rust-fs-mcp-add-many");
         let names: Vec<String> = (0..1500)

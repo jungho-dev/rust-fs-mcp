@@ -820,6 +820,117 @@ fn max_rows_two_reports_truncated() {
     assert_eq!(reply.structured["rowCount"], 2);
 }
 
+#[test]
+fn single_row_past_the_output_limit_reports_truncated() {
+    for (length, is_cut) in [(60_000, true), (100, false)] {
+        let reply = sqlite(json!({
+            "path": ":memory:",
+            "sql": "SELECT ? AS a",
+            "params": ["x".repeat(length)]
+        }));
+        assert_eq!(reply.structured["truncated"], is_cut, "{length}");
+        assert_eq!(reply.structured["rowCount"], 1);
+        assert_eq!(reply.text.contains("\n[truncated: kept "), is_cut);
+    }
+}
+
+#[test]
+fn truncated_returning_still_reports_a_failed_commit() {
+    let dir = TestDir::new("returning-cut");
+    let db = dir.db("cut.db");
+    create_table(
+        &db,
+        "CREATE TABLE t(a); CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(p REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+    );
+    let run = |sql: &str| {
+        sqlite(json!({ "path": shown(&db), "maxRows": 1, "timeout_ms": 300, "sql": sql }))
+    };
+
+    // 1. 커밋 순간의 외래 키 위반
+    let orphan = run("INSERT INTO c VALUES (1), (2), (3) RETURNING p");
+    assert!(orphan.is_error, "{}", orphan.text);
+    assert!(orphan.text.contains("FOREIGN KEY"), "{}", orphan.text);
+    assert_eq!(query_i64(&db, "SELECT count(*) FROM c"), 0);
+
+    // 2. 다른 연결의 읽기 잠금에 막힌 커밋
+    let insert = "INSERT INTO t VALUES (1), (2), (3) RETURNING a";
+    let holder = Connection::open(&db).unwrap();
+    holder
+        .execute_batch("BEGIN; SELECT count(*) FROM t")
+        .unwrap();
+    let blocked = run(insert);
+    holder.execute_batch("ROLLBACK").unwrap();
+    assert!(blocked.is_error, "{}", blocked.text);
+    assert!(blocked.text.ends_with(BUSY_HINT), "{}", blocked.text);
+    assert_eq!(query_i64(&db, "SELECT count(*) FROM t"), 0);
+
+    // 3. 성공한 쓰기의 잘린 행
+    let written = run(insert);
+    assert_eq!(written.text, format!("[\n{{\"a\":1}}\n]\n{TRUNCATED_NOTE}"));
+    assert_eq!(written.structured["changes"], 3);
+    assert_eq!(query_i64(&db, "SELECT count(*) FROM t"), 3);
+}
+
+#[test]
+fn incremental_vacuum_frees_every_page() {
+    let dir = TestDir::new("incremental-vacuum");
+    let db = dir.db("iv.db");
+    create_table(
+        &db,
+        "PRAGMA auto_vacuum=INCREMENTAL; CREATE TABLE t(a); WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1500) INSERT INTO t SELECT zeroblob(3500) FROM n; DELETE FROM t",
+    );
+    assert!(query_i64(&db, "PRAGMA freelist_count") > 1_400);
+    let reply = sqlite(json!({ "path": shown(&db), "sql": "PRAGMA incremental_vacuum" }));
+    assert_eq!(reply.text, "OK (0 row(s) affected)");
+    assert_eq!(reply.structured["rowCount"], 0);
+    assert_eq!(query_i64(&db, "PRAGMA freelist_count"), 0);
+}
+
+#[test]
+fn sql_errors_show_the_place_and_not_the_whole_script() {
+    let fail = |sql: String| sqlite(json!({ "path": ":memory:", "sql": sql })).text;
+    assert_eq!(
+        fail("SELECT 1;\n  SELECT '한글', nope".to_string()),
+        "Error: SQLite error in statement 2: no such column: nope at line 2, column 16:   SELECT '한글', nope (statements before it stay committed)"
+    );
+    let wide = format!("SELECT '{0}', nope, '{0}';\n", "가".repeat(5_000));
+    let error = fail(format!("SELECT 1;\n{wide}{}", "SELECT 2;\n".repeat(5_000)));
+    assert!(
+        error.contains("no such column: nope at line 2, column 5012: ...가"),
+        "{error}"
+    );
+    assert!(
+        error.contains("', nope, '가") && error.contains("가... ("),
+        "{error}"
+    );
+    assert!(error.chars().count() < 300, "{}", error.len());
+    let cut = fail("SELECT (1".to_string());
+    assert!(cut.contains("incomplete input"), "{cut}");
+}
+
+#[test]
+fn read_only_busy_hint_does_not_suggest_read_only() {
+    let dir = TestDir::new("busy-readonly");
+    let db = dir.db("busy.db");
+    create_table(&db, "CREATE TABLE t(a)");
+    let holder = Connection::open(&db).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let reply = sqlite(json!({
+        "path": shown(&db),
+        "readOnly": true,
+        "timeout_ms": 200,
+        "sql": "SELECT a FROM t"
+    }));
+    holder.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        reply
+            .text
+            .ends_with(" — another connection holds the lock; retry or raise timeout_ms"),
+        "{}",
+        reply.text
+    );
+}
+
 // 9. Engine features ----------------------------------------------------------
 #[test]
 fn runs_attach_vacuum_wal_fts5_json_and_window_functions() {

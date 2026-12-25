@@ -12,7 +12,9 @@ use crate::core::batch::{
     STAT_PLAN, create_batch_response, run_batch_mutation, run_batch_parallel,
 };
 use crate::core::config::{describe_nearby, ensure_path_allowed, target_path};
-use crate::core::encoding::{decode_bytes, has_utf16_bom, looks_utf16_prefix};
+use crate::core::encoding::{
+    NulText, SNIFF_BYTES, decode_bytes, has_utf16_bom, looks_utf16_prefix, sniff_nul_text,
+};
 use crate::core::response::RawResult;
 use crate::core::sql::Sha256;
 use crate::tools::args::common::{bool_field, readable_path};
@@ -23,9 +25,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // 0-1. Content scan -----------------------------------------------------------
-// path-stat lines/hash: 64 KiB 청크 한 번 스트리밍, 첨 8 KiB NUL 이면 바이너리
+// path-stat lines/hash: 64 KiB 청크 한 번 스트리밍
 const SCAN_CHUNK_BYTES: usize = 64 * 1024;
-const BINARY_PROBE_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy)]
 struct ContentProbe {
@@ -531,9 +532,15 @@ fn scan_content(
     });
 
     // 2. 바이너리 판정과 인코딩 표본
-    let probe_end = sample.len().min(BINARY_PROBE_BYTES);
-    let binary = memchr::memchr(0, &sample[..probe_end]).is_some() && !looks_utf16_prefix(&sample);
-    if !probe.lines || binary {
+    let probe_end = sample.len().min(SNIFF_BYTES);
+    let holds_nul = probe.lines && memchr::memchr(0, &sample[..probe_end]).is_some();
+    let is_binary = holds_nul
+        && !looks_utf16_prefix(&sample)
+        && !matches!(
+            sniff_nul_text(&mut sample.as_slice(), true),
+            Ok(Some(NulText::Gaps))
+        );
+    if !probe.lines || is_binary {
         return Ok(ContentStats { sha256, text: None });
     }
     // 잘린 표본 끝의 미완성 문자는 판정에서 뚝다
@@ -1042,6 +1049,33 @@ mod tests {
         let wrong =
             handle_path_stat(&json!({ "paths": [dir.display().to_string()], "hash": "md5" }));
         assert!(wrong.is_error);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_with_a_nul_gap_is_counted_and_binary_is_not() {
+        let dir = make_temp_dir("rust-fs-mcp-stat-nul");
+        let ruler = "─".repeat(25);
+        let korean = format!("/* {ruler} */\n// 주문 목록\n\0\0\0\0int a;\n");
+        let korean = encoding_rs::EUC_KR.encode(&korean).0;
+        let long = [&[0; 916], "한글 줄\n".repeat(20_000).as_bytes()].concat();
+        let cases: [(&[u8], Option<u64>, &str); 5] = [
+            (b"start line\n\0\0\0\0needle\n", Some(2), "UTF-8"),
+            (&korean, Some(3), "EUC-KR"),
+            (&long, Some(20_000), "UTF-8"),
+            (b"\x89PNG\0\x01\x02needle\n", None, ""),
+            (b"needle\n\0\x01\x02\n", None, ""),
+        ];
+        let path = dir.join("sample.log");
+        for (index, (bytes, count, encoding)) in cases.into_iter().enumerate() {
+            std::fs::write(&path, bytes).unwrap();
+            let stat = stat_one(&path, json!({ "lines": true }));
+            assert_eq!(stat["lineCount"].as_u64(), count, "{index}: {stat}");
+            assert_eq!(stat["encoding"].as_str().unwrap_or_default(), encoding);
+            assert_eq!(stat["binary"] == true, count.is_none(), "{index}");
+            assert!(stat.get("lossy").is_none(), "{index}");
+            assert_eq!(text_line_count(&path).unwrap(), count, "{index}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

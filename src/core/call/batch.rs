@@ -14,7 +14,8 @@ use crate::core::config::canonical_key;
 use crate::core::response::{
     ITEM_OVERHEAD_BYTES, RawResult, TruncateScope, compact_enabled, content_bytes,
     drop_text_fields, effective_compress, enforce_payload_budget, error_text_copies,
-    host_output_bytes, structured_bytes, text_content, wire_len, wire_prefix_end,
+    host_output_bytes, structured_bytes, text_content, whole_reply_budget, wire_len,
+    wire_prefix_end,
 };
 use crate::core::settings::CompressMode;
 use serde_json::{Map, Value, json};
@@ -307,7 +308,14 @@ where
 pub fn create_batch_response(tool_name: &str, items: Vec<BatchItem>, full: bool) -> RawResult {
     let host = current_client_host();
     let mode = effective_compress(host);
-    batch_response_within(tool_name, items, full, host_output_bytes(host), mode)
+    let results: Vec<&RawResult> = items.iter().map(|item| &item.result).collect();
+    let labels: usize = items
+        .iter()
+        .map(|item| item_label(item, full).len() + 4)
+        .sum();
+    let label_bytes = BATCH_HEADER_BYTES + BATCH_META_BYTES + labels;
+    let budget = whole_reply_budget(host, mode, host_output_bytes(host), &results, label_bytes);
+    batch_response_within(tool_name, items, full, budget, mode)
 }
 fn batch_response_within(
     tool_name: &str,
@@ -350,23 +358,30 @@ fn batch_response_within(
             (text, row)
         })
         .unzip();
-    let sizes: Vec<usize> = texts
+    // 온전한 파일은 크기 필드가 빠져 null 만 남음
+    let sizes: Vec<usize> = items
         .iter()
-        .zip(&rows)
-        .map(|(text, row)| text + row)
+        .zip(texts.iter().zip(&rows))
+        .map(|(entry, (text, row))| {
+            let is_whole = mode == CompressMode::Lossless && shows_whole_file(&entry.result);
+            text + if is_whole { NULL_ROW_BYTES } else { *row }
+        })
         .collect();
-    let floor_sizes = |sizes: &[usize]| -> Vec<usize> {
+    let floor_sizes = |sizes: &[usize], least: usize| -> Vec<usize> {
         items
             .iter()
             .zip(sizes)
-            .map(|(entry, size)| ((MIN_ITEM_QUOTA + entry.summary.len() * 2) * copies).min(*size))
+            .map(|(entry, size)| ((least + entry.summary.len() * 2) * copies).min(*size))
             .collect()
     };
-    let floors = floor_sizes(&sizes);
-    let text_floors = floor_sizes(&texts);
+    let floors = floor_sizes(&sizes, MIN_ITEM_QUOTA);
+    let text_floors = floor_sizes(&texts, MIN_ITEM_QUOTA);
     let mut notes = String::new();
     let quotas = match room {
-        Some(room) if floors.iter().sum::<usize>() <= room => item_quotas(&sizes, &floors, room),
+        Some(room) if floors.iter().sum::<usize>() <= room => {
+            // 절단 항목 몫을 줄여 온전한 항목 우선
+            item_quotas(&sizes, &floor_sizes(&sizes, MIN_CUT_QUOTA), room)
+        }
         // 구조화 행 우선 양보
         Some(room) if text_floors.iter().sum::<usize>() <= room => {
             item_quotas(&texts, &text_floors, room)
@@ -510,7 +525,10 @@ fn batch_response_within(
                 let mut entry = Map::new();
                 entry.insert("index".to_string(), json!(index));
                 entry.insert("ok".to_string(), json!(!result.is_error));
-                if result.meta.get("outputTruncated").and_then(Value::as_bool) == Some(true) {
+                // lossless는 본문 안내문이 절단 표시
+                if mode == CompressMode::Off
+                    && result.meta.get("outputTruncated").and_then(Value::as_bool) == Some(true)
+                {
                     entry.insert("truncated".to_string(), Value::Bool(true));
                 }
                 if let Some(mut data) = result.structured
@@ -518,6 +536,13 @@ fn batch_response_within(
                 {
                     if shown_whole && let Some(fields) = data.as_object_mut() {
                         fields.retain(|key, _| !matches!(key.as_str(), "bytes" | "lineCount"));
+                    }
+                    // 절단 안내문 계산용 값
+                    if mode == CompressMode::Lossless
+                        && tool_name == "file-read"
+                        && let Some(fields) = data.as_object_mut()
+                    {
+                        fields.remove("startLine");
                     }
                     entry.insert("data".to_string(), data);
                 }
@@ -558,9 +583,11 @@ fn batch_response_within(
 // 2a. Whole-first quotas ------------------------------------------------------
 // 작은 항목부터 온전히 담고 나머지만 균등 절단
 const MIN_ITEM_QUOTA: usize = 1_024;
-const BATCH_HEADER_BYTES: usize = 96;
+const MIN_CUT_QUOTA: usize = 640;
+const NULL_ROW_BYTES: usize = 5;
+const BATCH_HEADER_BYTES: usize = 64;
 const BATCH_ENVELOPE_BYTES: usize = 672;
-const BATCH_META_BYTES: usize = 64;
+const BATCH_META_BYTES: usize = 32;
 // 합계가 예산 안인 최소 몫 전제 (초과 시 절단 없음)
 fn item_quotas(sizes: &[usize], floors: &[usize], budget: usize) -> Vec<Option<usize>> {
     let mut order: Vec<usize> = (0..sizes.len()).collect();
@@ -1177,7 +1204,7 @@ mod tests {
             return (rest, None);
         }
         let cursor = notice.split_once("next: offset=").unwrap().1;
-        let offset = cursor.split(';').next().unwrap().parse().unwrap();
+        let offset = cursor.split([' ', ']']).next().unwrap().parse().unwrap();
         (body, Some(offset))
     }
     // 편집 배치 응답 (실패 번호는 1부터)
@@ -1476,6 +1503,34 @@ mod tests {
         assert_eq!(text.matches("next: offset=").count(), 1, "{text}");
         assert!(text.contains(&files[0].1) && text.contains(&files[2].1));
         assert!(text.len() > 19_000, "used only {} bytes", text.len());
+    }
+    #[test]
+    fn a_reply_that_fits_is_sent_whole() {
+        // 남는 자리 약 100바이트
+        let whole = [(
+            "C:/near.txt",
+            "short line of text\n".repeat(1_050)[..19_850].to_string(),
+        )];
+        let (text, cut) = read_files(&whole, &[0], 20_000, CompressMode::Lossless);
+        assert!(!cut && text.len() > 19_880, "{}", text.len());
+    }
+    #[test]
+    fn crowded_small_files_are_mostly_whole_and_cut_ones_cost_little() {
+        let names: Vec<String> = (1..=30)
+            .map(|index| format!("C:/work/project/src/file-{index}.rs"))
+            .collect();
+        let files: Vec<(&str, String)> = names
+            .iter()
+            .map(|name| (name.as_str(), "let value = 1;\n".repeat(100)))
+            .collect();
+        let (text, _) = read_files(&files, &[0; 30], 38_000, CompressMode::Lossless);
+        let cut = text.matches("[truncated: kept ").count();
+        assert!((1..=15).contains(&cut), "{cut} of 30 files are cut");
+        assert!(text.len() > 35_000, "used only {}", text.len());
+        assert!(!text.contains("\"truncated\":true"), "{text}");
+        for notice in text.split("\n[truncated: ").skip(1) {
+            assert!(notice.find(']').unwrap() < 60, "{notice}");
+        }
     }
     #[test]
     fn batch_within_budget_is_never_cut() {

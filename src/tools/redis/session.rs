@@ -18,6 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const IDLE_CLOSE: Duration = Duration::from_secs(60);
+const SCAN_DEFAULT_COUNT: usize = 10;
+const SCAN_BUDGET_SPENT: &str = "nothing was read: earlier replies of this call left too little of the output budget; send this command again in a call of its own";
 const PING_LIMITS: ReplyLimits = ReplyLimits {
     max_items: 16,
     max_bytes: 64 * 1024,
@@ -55,7 +57,11 @@ enum ScanResult {
         cursor: String,
         items: Vec<Reply>,
         cut: bool,
+        // 다시 오지 않는 항목 안내
+        note: Option<String>,
     },
+    // 읽은 항목 없는 중단 사유
+    Unread(String),
     Plain(Reply),
 }
 
@@ -94,21 +100,68 @@ pub(super) fn run_batch(
             argv.iter().map(|word| word.as_bytes().to_vec()).collect();
         let mut cursor = argv[cursor_index].clone();
         let mut items = Vec::new();
+
+        // COUNT 값 위치 (없으면 끝에 추가), 항목당 응답 요소 수
+        let name = argv[0].to_ascii_uppercase();
+        let mut entry_items = if matches!(name.as_str(), "HSCAN" | "ZSCAN") {
+            2
+        } else {
+            1
+        };
+        let mut count_index = None;
+        let mut option_index = cursor_index + 1;
+        while let Some(option) = argv.get(option_index) {
+            if option.eq_ignore_ascii_case("NOVALUES") {
+                entry_items = 1;
+                option_index += 1;
+                continue;
+            }
+            if count_index.is_none() && option.eq_ignore_ascii_case("COUNT") {
+                count_index = Some(option_index + 1);
+            }
+            option_index += 2;
+        }
+        let count_index = count_index.unwrap_or(option_index + 1);
+        let full_count = argv
+            .get(count_index)
+            .and_then(|count| count.parse::<usize>().ok())
+            .unwrap_or(SCAN_DEFAULT_COUNT);
+        let full_argv = step_argv.clone();
+        let mut count = full_count;
+
+        // 읽은 항목이 있을 때만 이어 읽을 cursor
+        // - 시작 cursor 0을 돌려주면 완료로 읽힘
+        let stop_scan = |cursor: String, items: Vec<Reply>, reason: String| {
+            if items.is_empty() && cursor == argv[cursor_index] {
+                return ScanResult::Unread(reason);
+            }
+            ScanResult::Merged {
+                cursor,
+                items,
+                cut: true,
+                note: None,
+            }
+        };
         loop {
             if budget.remaining().is_err() {
-                let cut = cursor != "0";
-                return Ok(ScanResult::Merged { cursor, items, cut });
+                let reason = format!(
+                    "nothing was read before timeout_ms {} ended; send this command again in a call of its own or with a higher timeout_ms",
+                    request.timeout_ms
+                );
+                return Ok(stop_scan(cursor, items, reason));
             }
             step_argv[cursor_index] = cursor.as_bytes().to_vec();
+            let room = *limits;
             // 예산 소진 페이지 = 병합분 유지 중단
             let parts = match connection.run(&step_argv, limits)? {
                 Reply::Array(parts) if parts.len() == 2 => parts,
                 Reply::ArrayCut { .. } => {
-                    return Ok(ScanResult::Merged {
-                        cursor,
-                        items,
-                        cut: true,
-                    });
+                    let reason = if room.max_items < 2 {
+                        "nothing was read: scanAll needs maxItems 2 or more"
+                    } else {
+                        SCAN_BUDGET_SPENT
+                    };
+                    return Ok(stop_scan(cursor, items, reason.to_string()));
                 }
                 other => return Ok(ScanResult::Plain(other)),
             };
@@ -119,33 +172,107 @@ pub(super) fn run_batch(
             let next = match next {
                 Reply::Bulk(next) => next,
                 Reply::BulkCut { .. } => {
-                    return Ok(ScanResult::Merged {
-                        cursor,
-                        items,
-                        cut: true,
-                    });
+                    return Ok(stop_scan(cursor, items, SCAN_BUDGET_SPENT.to_string()));
                 }
                 _ => return Err(RedisError::Protocol("scan reply has no cursor".to_string())),
             };
-            let (page_items, cut) = match page {
-                Reply::Array(page_items) => (page_items, false),
-                Reply::ArrayCut {
-                    items: page_items, ..
-                } => (page_items, true),
+            let (page_items, page_total) = match page {
+                Reply::Array(page_items) => {
+                    let page_total = page_items.len();
+                    (page_items, page_total)
+                }
+                Reply::ArrayCut { items, total } => (items, total),
                 _ => {
                     return Err(RedisError::Protocol(
                         "scan reply has no item list".to_string(),
                     ));
                 }
             };
+            let whole_count = page_items
+                .iter()
+                .filter(|item| !matches!(item, Reply::BulkCut { .. }))
+                .count();
+            let page_cut = whole_count < page_total;
+            let is_first = items.is_empty();
+
+            // 잘린 첫 페이지 재조회 (COUNT 축소)
+            if page_cut && is_first && count > 1 && connection.is_reusable() {
+                count = (count / 2).min(room.max_items).max(1);
+                step_argv.clone_from(&full_argv);
+                step_argv.truncate(count_index);
+                if step_argv.len() < count_index {
+                    step_argv.push(b"COUNT".to_vec());
+                }
+                step_argv.push(count.to_string().into_bytes());
+                step_argv.extend(full_argv.iter().skip(count_index + 1).cloned());
+                *limits = room;
+                continue;
+            }
+
+            // 다시 보내면 온전한 첫 페이지
+            // - 64 MiB 읽기 한도, 앞선 응답이 쓴 예산
+            let is_byte_cut = limits.max_bytes == 0;
+            let is_shared = is_byte_cut && room.max_bytes < request.limits.max_bytes;
+            if page_cut && is_first && (count > 1 || is_shared) {
+                let reason = if count > 1 {
+                    format!(
+                        "nothing was kept: the page passed the 64 MiB read limit; send this command again with a COUNT below {count}"
+                    )
+                } else {
+                    SCAN_BUDGET_SPENT.to_string()
+                };
+                return Ok(stop_scan(cursor, items, reason));
+            }
             items.extend(page_items);
-            cursor = String::from_utf8_lossy(&next).into_owned();
-            let finished = cursor == "0";
-            if cut || !connection.is_reusable() || (!finished && items.len() >= limits.max_items) {
+
+            // 잘린 다음 페이지의 이전 cursor
+            // - 새 cursor는 남은 항목을 건너뜀
+            if page_cut && !is_first {
                 return Ok(ScanResult::Merged {
                     cursor,
                     items,
                     cut: true,
+                    note: None,
+                });
+            }
+            let next = String::from_utf8_lossy(&next).into_owned();
+
+            // COUNT로 나눌 수 없는 페이지의 남은 항목
+            if page_cut {
+                let entries = page_total.div_ceil(entry_items);
+                let missing = entries - whole_count / entry_items;
+                let narrower = match name.as_str() {
+                    "HSCAN" => "use HGET for single fields or a narrower MATCH",
+                    "ZSCAN" => "use ZRANGE in slices or a narrower MATCH",
+                    _ => "use a narrower MATCH",
+                };
+                let help = if !is_byte_cut && page_total <= target.max_items {
+                    format!("read cursor {cursor} again with maxItems {page_total}")
+                } else if is_byte_cut && entries == 1 {
+                    "the entry alone passes the output budget, which max_bytes under [output] in config.toml raises".to_string()
+                } else {
+                    narrower.to_string()
+                };
+                return Ok(ScanResult::Merged {
+                    cursor: next,
+                    items,
+                    cut: true,
+                    note: Some(format!(
+                        "{missing} of the {entries} entries on the page at cursor {cursor} are missing or cut, and no later cursor returns them; {help}"
+                    )),
+                });
+            }
+            cursor = next;
+            let finished = cursor == "0";
+            let shrunk = count < full_count && !items.is_empty();
+            if !connection.is_reusable()
+                || (!finished && (shrunk || items.len() >= limits.max_items))
+            {
+                return Ok(ScanResult::Merged {
+                    cursor,
+                    items,
+                    cut: true,
+                    note: None,
                 });
             }
             if finished {
@@ -153,7 +280,13 @@ pub(super) fn run_batch(
                     cursor,
                     items,
                     cut: false,
+                    note: None,
                 });
+            }
+            // 빈 페이지 뒤 원래 COUNT 복원
+            if count < full_count {
+                count = full_count;
+                step_argv.clone_from(&full_argv);
             }
         }
     };
@@ -304,9 +437,20 @@ pub(super) fn run_batch(
         // 7-3. 응답 줄
         let is_error = matches!(outcome, ScanResult::Plain(Reply::Error(_)));
         let line = match &outcome {
-            ScanResult::Merged { cursor, items, cut } => {
+            ScanResult::Merged {
+                cursor,
+                items,
+                cut,
+                note,
+            } => {
                 run.truncated |= *cut;
-                render_scan_line(&name, cursor, items, &mut run.truncated)
+                render_scan_line(&name, cursor, items, note.as_deref(), &mut run.truncated)
+            }
+            // 읽지 못한 scan 뒤 명령은 계속 실행
+            ScanResult::Unread(reason) => {
+                run.truncated = true;
+                run.error_count += 1;
+                render_command_line(&name, &Reply::Error(reason.clone()), &mut run.truncated)
             }
             ScanResult::Plain(reply) => render_command_line(&name, reply, &mut run.truncated),
         };
@@ -639,6 +783,189 @@ mod tests {
                 build_argv(&["scan", "7", "MATCH", "p:*"]),
             ]
         );
+    }
+    #[test]
+    fn cut_scan_page_returns_the_cursor_that_reads_it_again() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = b"*2\r\n$1\r\n7\r\n*1\r\n$3\r\np:1\r\n";
+        let second = b"*2\r\n$1\r\n9\r\n*3\r\n$3\r\np:2\r\n$3\r\np:3\r\n$3\r\np:4\r\n";
+        // (항목 상한, 바이트 상한, 둘째 페이지에서 남는 항목)
+        let cases = [
+            (2, 64 * 1024, r#""p:2","p:3""#),
+            (100, 9, r#""p:2",{"bytes":3,"prefix":"p","truncated":true}"#),
+            (
+                100,
+                12,
+                r#""p:3",{"bytes":3,"prefix":"p","truncated":true}"#,
+            ),
+        ];
+        for (index, (max_items, max_bytes, kept)) in cases.into_iter().enumerate() {
+            let (port, server) =
+                spawn_fake_redis(vec![Some(first.to_vec()), Some(second.to_vec())]);
+            let target = build_target(&format!("scan-page-cut-{index}"), port);
+            let commands = build_commands(&[&["SCAN", "0"]]);
+            let mut request = build_request(&commands, true, max_items);
+            request.limits.max_bytes = max_bytes;
+            let run = run_batch(&target, &request).unwrap();
+            let line = &run.lines[0];
+            assert!(line.contains(r#""cursor":"7""#), "{line}");
+            assert!(line.contains(r#""p:1""#), "{line}");
+            assert!(line.contains(kept), "{line}");
+            assert!(run.truncated);
+            assert!(take_parked(&target));
+            assert_eq!(server.join().unwrap().len(), 2);
+        }
+    }
+    #[test]
+    fn cut_first_scan_page_is_read_again_with_a_smaller_count() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let page = |cursor: u8, keys: &[&str]| {
+            let mut reply = format!("*2\r\n$1\r\n{cursor}\r\n*{}\r\n", keys.len());
+            for key in keys {
+                reply.push_str(&format!("$3\r\n{key}\r\n"));
+            }
+            Some(reply.into_bytes())
+        };
+        let wide = ["p:1", "p:2", "p:3"];
+        // (명령, 응답, 보낸 명령, 결과)
+        let cases = [
+            (
+                vec!["SCAN", "0", "MATCH", "count", "COUNT", "100", "TYPE", "set"],
+                vec![
+                    page(7, &wide),
+                    page(3, &[]),
+                    page(5, &wide),
+                    page(9, &wide[..1]),
+                ],
+                vec![
+                    vec!["SCAN", "0", "MATCH", "count", "COUNT", "100", "TYPE", "set"],
+                    vec!["SCAN", "0", "MATCH", "count", "COUNT", "2", "TYPE", "set"],
+                    vec!["SCAN", "3", "MATCH", "count", "COUNT", "100", "TYPE", "set"],
+                    vec!["SCAN", "3", "MATCH", "count", "COUNT", "2", "TYPE", "set"],
+                ],
+                r#"{"cursor":"9","items":["p:1"]}"#,
+            ),
+            // COUNT 1도 넘치는 페이지
+            (
+                vec!["HSCAN", "h", "0", "NOVALUES"],
+                vec![page(7, &wide), page(7, &wide), page(7, &wide)],
+                vec![
+                    vec!["HSCAN", "h", "0", "NOVALUES"],
+                    vec!["HSCAN", "h", "0", "NOVALUES", "COUNT", "2"],
+                    vec!["HSCAN", "h", "0", "NOVALUES", "COUNT", "1"],
+                ],
+                r#""note":"1 of the 3 entries on the page at cursor 0 are missing or cut, and no later cursor returns them; read cursor 0 again with maxItems 3","reply":{"cursor":"7","items":["p:1","p:2"]}"#,
+            ),
+        ];
+        for (command, replies, sent, reply) in cases {
+            let (port, server) = spawn_fake_redis(replies);
+            let target = build_target(&format!("scan-first-cut-{}", command[0]), port);
+            let commands = build_commands(&[&command]);
+            let run = run_batch(&target, &build_request(&commands, true, 2)).unwrap();
+            assert!(run.lines[0].contains(reply), "{}", run.lines[0]);
+            assert!(run.truncated);
+            assert!(take_parked(&target));
+            let sent: Vec<_> = sent.iter().map(|argv| build_argv(argv)).collect();
+            assert_eq!(server.join().unwrap(), sent);
+        }
+    }
+    #[test]
+    fn scan_with_nothing_read_never_returns_the_finished_cursor() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let page = b"*2\r\n$1\r\n0\r\n*1\r\n$3\r\np:1\r\n";
+        // (항목 상한, 바이트 상한, SCAN 응답 수, 사유)
+        // - GET 4바이트 뒤 남는 예산 0, cursor 한 글자, 항목 일부
+        let cases = [
+            (100, 4, 1, "in a call of its own"),
+            (100, 5, 1, "in a call of its own"),
+            (100, 7, 4, "in a call of its own"),
+            (1, 64, 1, "maxItems 2 or more"),
+        ];
+        for (index, (max_items, max_bytes, page_count, reason)) in cases.into_iter().enumerate() {
+            let mut replies = vec![Some(b"$4\r\nabcd\r\n".to_vec())];
+            replies.extend(vec![Some(page.to_vec()); page_count]);
+            replies.push(Some(b"+OK\r\n".to_vec()));
+            let (port, server) = spawn_fake_redis(replies);
+            let target = build_target(&format!("scan-unread-{index}"), port);
+            let commands = build_commands(&[&["GET", "k"], &["SCAN", "0"], &["SET", "k", "v"]]);
+            let mut request = build_request(&commands, true, max_items);
+            request.limits.max_bytes = max_bytes;
+            let run = run_batch(&target, &request).unwrap();
+            let line = &run.lines[1];
+            assert!(
+                line.starts_with(r#"{"cmd":"SCAN","error":"nothing was read"#),
+                "{line}"
+            );
+            assert!(line.contains(reason), "{line}");
+            assert!(!line.contains("cursor"), "{line}");
+            assert_eq!(run.lines[2], r#"{"cmd":"SET","reply":"OK"}"#);
+            assert_eq!((run.executed, run.error_count), (3, 1));
+            assert!(run.truncated && run.stopped.is_none());
+            assert!(take_parked(&target));
+            assert_eq!(server.join().unwrap().len(), page_count + 2);
+        }
+    }
+    #[test]
+    fn page_cut_at_count_one_says_what_is_lost() {
+        let _serial = SESSION_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let page = b"*2\r\n$1\r\n0\r\n*4\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n";
+        // (명령, 항목 상한, 바이트 상한, 대상 상한, 안내)
+        let cases = [
+            (
+                vec!["HSCAN", "h", "0"],
+                3,
+                64,
+                100,
+                "1 of the 2 entries on the page at cursor 0 are missing or cut, and no later cursor returns them; read cursor 0 again with maxItems 4",
+            ),
+            (
+                vec!["HSCAN", "h", "0"],
+                3,
+                64,
+                3,
+                "1 of the 2 entries on the page at cursor 0 are missing or cut, and no later cursor returns them; use HGET for single fields or a narrower MATCH",
+            ),
+            (
+                vec!["HSCAN", "h", "0", "NOVALUES"],
+                3,
+                64,
+                100,
+                "1 of the 4 entries",
+            ),
+            (
+                vec!["ZSCAN", "z", "0"],
+                100,
+                4,
+                100,
+                "2 of the 2 entries on the page at cursor 0 are missing or cut, and no later cursor returns them; use ZRANGE in slices or a narrower MATCH",
+            ),
+            (
+                vec!["SSCAN", "s", "0"],
+                100,
+                6,
+                100,
+                "2 of the 4 entries on the page at cursor 0 are missing or cut, and no later cursor returns them; use a narrower MATCH",
+            ),
+        ];
+        for (index, (command, max_items, max_bytes, target_items, note)) in
+            cases.into_iter().enumerate()
+        {
+            let mut command = command;
+            command.extend(["COUNT", "1"]);
+            let (port, server) = spawn_fake_redis(vec![Some(page.to_vec())]);
+            let mut target = build_target(&format!("scan-lost-{index}"), port);
+            target.max_items = target_items;
+            let commands = build_commands(&[&command]);
+            let mut request = build_request(&commands, true, max_items);
+            request.limits.max_bytes = max_bytes;
+            let run = run_batch(&target, &request).unwrap();
+            let line = &run.lines[0];
+            assert!(line.contains(&format!(r#""note":"{note}"#)), "{line}");
+            assert!(run.truncated);
+            assert_eq!(run.error_count, 0);
+            assert!(take_parked(&target));
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
     }
     #[test]
     fn skips_the_reconnect_when_the_ping_used_the_time() {

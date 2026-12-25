@@ -8,7 +8,7 @@
 
 use super::gate::check_command_batch;
 use super::render::render_batch_body;
-use super::session::{BatchRequest, run_batch};
+use super::session::{BatchRequest, BatchRun, run_batch};
 use crate::core::redis::ReplyLimits;
 use crate::core::response::{RawResult, max_output_bytes};
 use crate::core::settings::{RedisTarget, settings};
@@ -62,28 +62,17 @@ pub fn handle_redis_command(args: &Value) -> RawResult {
     };
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    // 4. 본문과 구조화 필드 (중간 실패 = 앞선 응답 동봉)
-    let body = render_batch_body(&run.lines, run.stopped, run.truncated);
-    if let Some(failure) = run.failure {
+    // 4. 응답 (중간 실패 = 앞선 응답 동봉)
+    if let Some(failure) = &run.failure {
+        let body = render_batch_body(&run.lines, run.stopped, run.truncated);
         let message = if body.is_empty() {
-            failure
+            failure.clone()
         } else {
             format!("{failure}\n{body}")
         };
         return RawResult::error(message);
     }
-    RawResult::structured(
-        body,
-        json!({
-            "target": call.target.name,
-            "db": call.db,
-            "commandCount": call.commands.len(),
-            "executed": run.executed,
-            "errorCount": run.error_count,
-            "truncated": run.truncated,
-            "elapsedMs": elapsed_ms
-        }),
-    )
+    build_batch_reply(&call, &run, elapsed_ms)
 }
 
 // 2. (내부) Argument parsing --------------------------------------------------
@@ -204,10 +193,26 @@ fn parse_redis_call<'a>(args: &Value, targets: &'a [RedisTarget]) -> Result<Redi
         timeout_ms,
     })
 }
+// 3. (내부) Batch reply -------------------------------------------------------
+fn build_batch_reply(call: &RedisCall<'_>, run: &BatchRun, elapsed_ms: u64) -> RawResult {
+    RawResult::structured(
+        render_batch_body(&run.lines, run.stopped, run.truncated),
+        json!({
+            "target": call.target.name,
+            "db": call.db,
+            "commandCount": call.commands.len(),
+            "executed": run.executed,
+            "errorCount": run.error_count,
+            "truncated": run.truncated,
+            "elapsedMs": elapsed_ms
+        }),
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::settings::PasswordSource;
+    use crate::core::response::probe_sent_reply;
+    use crate::core::settings::{CompressMode, PasswordSource};
 
     fn build_target(name: &str) -> RedisTarget {
         RedisTarget {
@@ -297,6 +302,33 @@ mod tests {
             parse_error(json!({ "commands": too_many }), &targets),
             "commands holds 101 entries; the limit is 100 per call"
         );
+    }
+    #[test]
+    fn batch_cut_at_the_output_limit_is_marked_as_truncated() {
+        let targets = [build_target("local")];
+        let call = parse_redis_call(&json!({ "commands": [["PING"]] }), &targets).unwrap();
+        let (lossless, off) = (CompressMode::Lossless, CompressMode::Off);
+        // (응답 줄, 줄 수, 모드, 잘림 여부)
+        for (line, line_count, mode, is_cut) in [
+            ("x".repeat(4_000), 14, lossless, true),
+            ("x".repeat(4_000), 14, off, true),
+            ("x".repeat(4_000), 3, lossless, false),
+            ("x".repeat(4_000), 3, off, false),
+            // 바이트만 한도를 넘는 한글
+            ("가".repeat(1_000), 11, lossless, false),
+        ] {
+            let run = BatchRun {
+                lines: vec![line; line_count],
+                executed: line_count,
+                error_count: 0,
+                truncated: false,
+                stopped: None,
+                failure: None,
+            };
+            let reply = build_batch_reply(&call, &run, 0);
+            let sent = probe_sent_reply("redis-command", reply, mode);
+            assert_eq!(sent, [is_cut; 2], "{line_count} {mode:?}");
+        }
     }
     #[test]
     fn caps_limits_by_the_target_values() {

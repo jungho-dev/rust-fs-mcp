@@ -206,6 +206,9 @@ fn describe_unknown_key(
         .map(String::as_str)
         .filter(|name| !name.starts_with("args_"))
         .collect();
+    if known.contains(&"tail_lines") {
+        known.push("end_line");
+    }
     known.sort_unstable();
     known.dedup();
     if let Some(close) = get_close_matches(key, &known, 1, CLOSE_KEY_RATIO).first() {
@@ -249,10 +252,8 @@ fn example_value(schema: &Value) -> String {
         "integer" | "number" => "1".to_string(),
         "boolean" => "true".to_string(),
         "array" if schema["items"]["type"] == "array" => "[[\"GET\",\"key\"]]".to_string(),
-        "array" if schema["items"]["type"] == "object" => {
-            format!("[{}]", example_of(&schema["items"]))
-        }
-        "array" => "[\"...\"]".to_string(),
+        "array" => format!("[{}]", example_value(&schema["items"])),
+        "object" if schema["properties"].is_object() => example_of(schema),
         "object" => "{}".to_string(),
         _ => "\"...\"".to_string(),
     }

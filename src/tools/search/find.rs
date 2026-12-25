@@ -26,6 +26,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::overrides::OverrideBuilder;
 use ignore::{WalkBuilder, WalkState};
 use regex::bytes::{Regex, RegexBuilder};
+use regex_syntax::hir::{Class, Hir, HirKind};
 use serde_json::{Value, json};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BinaryHeap;
@@ -100,6 +101,8 @@ struct FindSpec {
     name_globs: Vec<GlobRung>,
     outside_globs: Vec<String>,
     full_path: bool,
+    // fullPath 이거나 '/' 없이는 맞지 않는 정규식
+    regex_on_path: bool,
     kind: EntryKind,
     empty_only: bool,
     extensions: Vec<String>,
@@ -665,6 +668,10 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
                     })
         }
     };
+    // 이름에는 없는 '/' 를 요구하는 정규식은 상대 경로로
+    let regex_on_path = full_path
+        || (!glob_shaped
+            && regex_syntax::parse(pattern_text).is_ok_and(|regex| needs_slash(&regex)));
     let pattern_globs = if glob_shaped {
         split_globs(pattern_text)
     } else {
@@ -818,6 +825,7 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
         name_globs,
         outside_globs,
         full_path,
+        regex_on_path,
         kind,
         empty_only: bool_field(item, "empty", false),
         extensions,
@@ -860,6 +868,24 @@ fn differs_by_case(pattern: &str) -> bool {
     match (parse(false), parse(true)) {
         (Some(exact), Some(loose)) => exact != loose,
         _ => true,
+    }
+}
+// 매치마다 '/' 를 지나는 정규식
+fn needs_slash(node: &Hir) -> bool {
+    match node.kind() {
+        HirKind::Literal(literal) => literal.0.contains(&b'/'),
+        // [\\/]
+        HirKind::Class(Class::Unicode(class)) => {
+            !class.ranges().is_empty()
+                && class.ranges().iter().all(|range| {
+                    range.start() == range.end() && matches!(range.start(), '/' | '\\')
+                })
+        }
+        HirKind::Repetition(repeat) => repeat.min > 0 && needs_slash(&repeat.sub),
+        HirKind::Capture(capture) => needs_slash(&capture.sub),
+        HirKind::Concat(parts) => parts.iter().any(needs_slash),
+        HirKind::Alternation(parts) => parts.iter().all(needs_slash),
+        HirKind::Empty | HirKind::Class(Class::Bytes(_)) | HirKind::Look(_) => false,
     }
 }
 // glob 대안의 루트 기준 표기 (루트 밖은 None)
@@ -1243,7 +1269,7 @@ fn run_find_walk(spec: &FindSpec, opened: Option<&[PassedEntry]>) -> Result<Find
         || spec.details
         || spec.empty_only
         || spec.sort != SortKey::Path;
-    let needs_rel = spec.full_path
+    let needs_rel = spec.regex_on_path
         || spec
             .pattern_glob
             .iter()
@@ -1501,7 +1527,7 @@ fn name_tier(spec: &FindSpec, name: &Path, path: &Path) -> Option<u8> {
             .find(|rung| rung.globs.is_match(if rung.on_path { path } else { name }))
             .map(|rung| rung.level)
     };
-    let regex_target = if spec.full_path { path } else { name };
+    let regex_target = if spec.regex_on_path { path } else { name };
     let regex_hit = spec
         .name_regex
         .as_ref()
@@ -3327,6 +3353,27 @@ mod tests {
             listed(&root, json!({ "pattern": "^src/deep/", "fullPath": true })),
             vec!["src/deep/a.rs", "src/deep/b.md"]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn regex_that_needs_a_slash_matches_the_path() {
+        let root = sample_tree("rfm-find-slash-regex");
+        for (pattern, entries) in [
+            ("src/deep$", vec!["src/deep/"]),
+            ("^src/l", vec!["src/lib.rs"]),
+            (r"deep[\\/].*\.md$", vec!["src/deep/b.md"]),
+            ("(src|lib)/lib|deep/a", vec!["src/deep/a.rs", "src/lib.rs"]),
+            // '/' 없는 갈래가 있으면 이름
+            ("^deep$|src/lib", vec!["src/deep/"]),
+            // glob 모양은 glob 해석 유지
+            ("src/l*.rs", vec!["src/lib.rs"]),
+        ] {
+            assert_eq!(
+                listed(&root, json!({ "pattern": pattern })),
+                entries,
+                "{pattern}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

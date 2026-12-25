@@ -4,9 +4,12 @@
 //! Search-engine backends for web-search. Auto asks Google Programmable Search, DuckDuckGo HTML,
 //! Yandex, and Seznam in turn until one has hits; none needs a key. Every request of one search
 //! shares one deadline, split evenly over the engines still to come.
-//! Auto rests an engine that refused (REFUSAL_PAUSE), and tries one that could not be reached
-//! (UNREACHABLE_PAUSE) only after the others. Once one engine failed, the connections of the later
-//! ones are checked side by side (scout), so several blocked engines cost one connect limit.
+//! Auto rests an engine that refused and a Google whose every id failed (REFUSAL_PAUSE), unless each
+//! id only turned the query down (HTTP 400). It tries one that could not be reached
+//! (UNREACHABLE_PAUSE) only after the others. When the first engine fails, the next one dials while
+//! scouts check the connections of the rest, and an engine whose scout got no answer is not dialed
+//! again. So the later engines that drop connections cost one address race together, on top of the
+//! one a first engine that drops connections has cost.
 //!
 
 mod duckduckgo;
@@ -14,8 +17,10 @@ mod google;
 mod seznam;
 mod yandex;
 
-use super::dial::HOST_DROPPED;
-use super::http::{CONNECT_FAILED, FetchOptions, FetchedPage, NO_ANSWER, probe_host};
+use super::dial::{HOST_DROPPED, enter_redial_scope, is_redial_scope};
+use super::http::{
+    CONNECT_FAILED, FetchOptions, FetchWatch, FetchedPage, NO_ANSWER, RESOLVE_FAILED, probe_host,
+};
 use crate::core::html::html_to_text;
 use duckduckgo::search_duckduckgo;
 use google::search_google;
@@ -125,6 +130,8 @@ enum FailureKind {
     Refused,
     Unreachable,
     OutOfTime,
+    // 이 검색어만의 거절 (HTTP 400)
+    BadQuery,
     Other,
 }
 #[derive(Clone, Debug)]
@@ -134,7 +141,7 @@ struct EngineFailure {
 }
 impl From<String> for EngineFailure {
     fn from(reason: String) -> Self {
-        let is_unreachable = [CONNECT_FAILED, NO_ANSWER, HOST_DROPPED]
+        let is_unreachable = [CONNECT_FAILED, NO_ANSWER, HOST_DROPPED, RESOLVE_FAILED]
             .iter()
             .any(|sentence| reason.contains(sentence));
         let kind = if is_unreachable {
@@ -211,15 +218,16 @@ fn run_search(
                 .map(|shared| now + shared.saturating_duration_since(now) / engines_left),
             ..request
         };
-        if let Some(scout) = scouts.remove(&candidate) {
-            await_scout(&scout, turn.deadline);
-        }
+        let scouted_drop = scouts
+            .remove(&candidate)
+            .and_then(|scout| await_scout(&scout, turn.deadline));
         let label = candidate.label();
-        let attempt = match candidate {
-            SearchEngine::Auto | SearchEngine::Google => search_google(backends, turn),
-            SearchEngine::DuckDuckGo => search_duckduckgo(backends, turn),
-            SearchEngine::Yandex => search_yandex(backends, turn),
-            SearchEngine::Seznam => search_seznam(backends, turn),
+        let attempt = match (scouted_drop, candidate) {
+            (Some(reason), _) => Err(reason.into()),
+            (None, SearchEngine::Auto | SearchEngine::Google) => search_google(backends, turn),
+            (None, SearchEngine::DuckDuckGo) => search_duckduckgo(backends, turn),
+            (None, SearchEngine::Yandex) => search_yandex(backends, turn),
+            (None, SearchEngine::Seznam) => search_seznam(backends, turn),
         };
         let hurried = turn
             .deadline
@@ -243,7 +251,11 @@ fn run_search(
                 // 바로 다음 엔진은 스스로 연결
                 if scouts.is_empty() {
                     let later = queue.get(index + 2..).unwrap_or_default();
-                    scouts = start_scouts(backends, later, request.opts.redial);
+                    let share = FetchOptions {
+                        timeout_ms: request.opts.timeout_ms / queue.len() as u64,
+                        ..request.opts.clone()
+                    };
+                    scouts = start_scouts(backends, later, &share);
                 }
             }
         }
@@ -261,31 +273,31 @@ fn run_search(
     })
 }
 
-// 엔진마다 연결 확인 스레드 하나, 끝나면 채널이 닫힘
+// 엔진마다 연결 확인 스레드 하나, 답이 없던 엔진은 사유를 보냄
 fn start_scouts(
     backends: &SearchBackends,
     engines: &[SearchEngine],
-    redial: bool,
-) -> HashMap<SearchEngine, Receiver<()>> {
+    opts: &FetchOptions,
+) -> HashMap<SearchEngine, Receiver<Option<String>>> {
     let mut scouts = HashMap::new();
     for &engine in engines {
-        let url = backends.url_of(engine).to_string();
-        let (done, scout) = mpsc::channel::<()>();
+        let (url, opts) = (backends.url_of(engine).to_string(), opts.clone());
+        let (sender, scout) = mpsc::channel();
+        let is_redial = is_redial_scope();
         thread::spawn(move || {
-            probe_host(&url, redial);
-            drop(done);
+            let _redial = enter_redial_scope(is_redial);
+            // 먼저 끝난 검색은 결과를 받지 않음
+            let _ = sender.send(probe_host(&url, &opts));
         });
         scouts.insert(engine, scout);
     }
     scouts
 }
-fn await_scout(scout: &Receiver<()>, deadline: Option<Instant>) {
-    let _ = match deadline {
-        Some(deadline) => scout
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .is_ok(),
-        None => scout.recv().is_ok(),
-    };
+// 취소되거나 차례가 끝나면 결과 없이 반환
+fn await_scout(scout: &Receiver<Option<String>>, deadline: Option<Instant>) -> Option<String> {
+    let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    let watch = FetchWatch::start(left.map_or(u64::MAX, |left| left.as_millis() as u64));
+    watch.receive(scout).ok().flatten()
 }
 
 // 2. Engine rest --------------------------------------------------------------
@@ -421,15 +433,17 @@ fn inline_text(html: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::http::classify_detail;
+    use super::super::http::{classify_detail, resolve_and_check};
     use super::duckduckgo::{parse_duckduckgo, percent_decode};
     use super::google::GOOGLE_CSE_IDS;
     use super::seznam::parse_seznam;
     use super::yandex::{SITE_SEARCH_IDS, parse_yandex};
     use super::*;
+    use crate::core::cancel::enter_cancel_scope;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::thread;
 
     // (상태, content-type, 본문)
@@ -499,6 +513,8 @@ mod tests {
         backends: SearchBackends,
         requests: Arc<Mutex<Vec<String>>>,
         replies: Arc<Mutex<HashMap<&'static str, Reply>>>,
+        // 응답마다의 지연
+        pace: Arc<Mutex<Duration>>,
     }
     impl FakeEngines {
         // Yandex·Seznam 은 기본 거부 상태
@@ -514,7 +530,8 @@ mod tests {
                 ("/search/", YANDEX_CAPTCHA),
                 ("/seznam/", SEZNAM_CAPTCHA),
             ])));
-            let (seen, served) = (requests.clone(), replies.clone());
+            let pace = Arc::new(Mutex::new(Duration::ZERO));
+            let (seen, served, delay) = (requests.clone(), replies.clone(), pace.clone());
             thread::spawn(move || {
                 for stream in listener.incoming() {
                     let mut stream = stream.unwrap();
@@ -557,6 +574,8 @@ mod tests {
                         });
                         continue;
                     }
+                    let pause = *delay.lock().unwrap();
+                    thread::sleep(pause);
                     let _ = write!(
                         stream,
                         "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -581,6 +600,7 @@ mod tests {
                 backends,
                 requests,
                 replies,
+                pace,
             }
         }
         fn set_reply(&self, path: &'static str, reply: Reply) {
@@ -755,18 +775,101 @@ mod tests {
         assert_eq!(engines.search(SearchEngine::Auto).unwrap().engine, "Google");
     }
     #[test]
-    fn rejected_google_token_is_refreshed_without_a_pause() {
-        let engines = FakeEngines::start(TOKEN_403, DUCK_HIT);
-        for _ in 0..2 {
+    fn google_failing_on_every_id_is_paused() {
+        let no_token: Reply = (200, "text/javascript", "({})");
+        let gone: Reply = (410, "text/html", "<title>Gone</title>");
+        let garbled: Reply = (200, "text/html", "<title>moved</title>");
+        for (path, reply) in [
+            ("/cse/element/v1", TOKEN_403),
+            ("/cse/element/v1", gone),
+            ("/cse.js", (400, "text/html", "<title>Bad id</title>")),
+            ("/cse/element/v1", garbled),
+            ("/cse.js", gone),
+            ("/cse.js", no_token),
+        ] {
+            let engines = FakeEngines::start(GOOGLE_HIT, DUCK_HIT);
+            engines.set_reply(path, reply);
+            let count_tries = || {
+                let paths = engines.take_paths();
+                paths.iter().filter(|asked| *asked == path).count()
+            };
+            assert_eq!(
+                engines.search(SearchEngine::Auto).unwrap().engine,
+                "DuckDuckGo"
+            );
+            assert_eq!(count_tries(), GOOGLE_CSE_IDS.len() * 2, "{reply:?}");
+
+            let outcome = engines.search(SearchEngine::Auto).unwrap();
+            assert_eq!(engines.take_paths(), ["/html/"], "{reply:?}");
+            let note = &outcome.failures[0];
+            assert!(note.starts_with("Google: skipped for "), "{note}");
+
+            // 이름으로 부르면 시도하고, 답하면 휴지 끝
+            engines.search(SearchEngine::Google).unwrap_err();
+            assert_eq!(count_tries(), GOOGLE_CSE_IDS.len() * 2, "{reply:?}");
+            engines.set_reply("/cse.js", TOKEN_REPLY);
+            engines.set_reply("/cse/element/v1", GOOGLE_HIT);
+            engines.search(SearchEngine::Google).unwrap();
+            assert_eq!(engines.search(SearchEngine::Auto).unwrap().engine, "Google");
+        }
+    }
+    #[test]
+    fn query_every_id_turns_down_leaves_google_awake() {
+        let status_400: Reply = (400, "application/json", r#"{"error":{"code":400}}"#);
+        let payload_400: Reply = (
+            200,
+            "application/javascript",
+            r#"google.search.cse.api1({"error":{"code":400,"message":"Invalid argument"}});"#,
+        );
+        for reply in [status_400, payload_400] {
+            let engines = FakeEngines::start(reply, DUCK_HIT);
             let outcome = engines.search(SearchEngine::Auto).unwrap();
             assert_eq!(outcome.engine, "DuckDuckGo");
-            let queries = engines
-                .take_paths()
-                .iter()
-                .filter(|path| *path == "/cse/element/v1")
-                .count();
-            assert_eq!(queries, GOOGLE_CSE_IDS.len() * 2);
+            assert!(outcome.failures[0].contains("400"), "{outcome:?}");
+
+            engines.set_reply("/cse/element/v1", GOOGLE_HIT);
+            let outcome = engines.search(SearchEngine::Auto).unwrap();
+            assert_eq!(outcome.engine, "Google", "{outcome:?}");
         }
+    }
+    #[test]
+    fn slow_failing_google_is_paused_before_every_id_was_tried() {
+        let gone: Reply = (410, "text/html", "<title>Gone</title>");
+        let engines = FakeEngines::start(gone, DUCK_HIT);
+        *engines.pace.lock().unwrap() = Duration::from_millis(200);
+        let search = || engines.search_within(SearchEngine::Auto, 8_000, "rust search");
+        assert_eq!(search().unwrap().engine, "DuckDuckGo");
+        engines.take_paths();
+        let note = search().unwrap().failures.remove(0);
+        assert_eq!(engines.take_paths(), ["/html/"]);
+        assert!(note.contains("HTTP 410"), "{note}");
+    }
+    #[test]
+    fn empty_or_cancelled_google_is_not_paused() {
+        let empty: Reply = (
+            200,
+            "application/javascript",
+            r#"google.search.cse.api1({"cursor":{},"results":[]});"#,
+        );
+        let engines = FakeEngines::start(empty, DUCK_HIT);
+        for _ in 0..2 {
+            engines.search(SearchEngine::Auto).unwrap();
+            let paths = engines.take_paths();
+            assert!(paths.contains(&"/cse/element/v1".to_string()), "{paths:?}");
+        }
+
+        engines.set_engine(SearchEngine::Google, GOOGLE_HIT);
+        let scope = enter_cancel_scope(Some(Arc::new(AtomicBool::new(true))));
+        engines.search(SearchEngine::Google).unwrap_err();
+        drop(scope);
+        assert_eq!(engines.search(SearchEngine::Auto).unwrap().engine, "Google");
+    }
+    #[test]
+    fn unresolved_host_counts_as_unreachable() {
+        let reason = resolve_and_check("http://no-such-host.invalid/", false)
+            .err()
+            .unwrap();
+        assert_eq!(EngineFailure::from(reason).kind, FailureKind::Unreachable);
     }
     #[test]
     fn google_requests_carry_one_chrome_version() {
@@ -907,6 +1010,31 @@ mod tests {
         let reason = classify_detail(DUCKDUCKGO_URL, &detail, true);
         assert!(!reason.contains(CONNECT_FAILED), "{reason}");
         assert_eq!(EngineFailure::from(reason).kind, FailureKind::Unreachable);
+    }
+    #[test]
+    fn engines_blocked_together_cost_one_connect_limit() {
+        // 공개 주소로 통과하지만 답이 오지 않는 측정용 대역 (RFC 2544)
+        let mut engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+        engines.set_engine(SearchEngine::Seznam, SEZNAM_HIT);
+        engines.backends.duckduckgo_url = "http://198.18.0.1/html/".to_string();
+        engines.backends.yandex_url = "http://198.18.0.2".to_string();
+        let started = Instant::now();
+        let outcome = engines.search(SearchEngine::Auto).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.engine, "Seznam", "{:?}", outcome.failures);
+        for failure in &outcome.failures[1..] {
+            assert!(failure.contains(HOST_DROPPED), "{failure}");
+        }
+        assert!(elapsed < Duration::from_millis(4_500), "{elapsed:?}");
+    }
+    #[test]
+    fn cancelled_search_leaves_a_waiting_scout() {
+        let (_sender, scout) = mpsc::channel();
+        let _scope = enter_cancel_scope(Some(Arc::new(AtomicBool::new(true))));
+        let started = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        await_scout(&scout, Some(deadline));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
     #[test]
     fn hurried_timeout_does_not_rest_the_engine() {

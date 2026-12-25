@@ -92,7 +92,7 @@ fn settle_args(tool_name: &str, schema: &'static Value, map: &mut Fields) -> Res
                 put_once(map, &key, value, &key)?;
             }
         }
-        settle_payloads(tool_name, map, schema)?;
+        settle_payloads(tool_name, map, schema, &[])?;
         return check_fields(tool_name, map, schema, None);
     };
 
@@ -253,7 +253,12 @@ fn settle_item(
     if item_keys.is_some_and(|known| known.contains_key("tail_lines")) {
         settle_line_window(item)?;
     }
-    settle_payloads(tool_name, item, item_schema)?;
+    let outer_strays: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| own[*key].is_null())
+        .collect();
+    settle_payloads(tool_name, item, item_schema, &outer_strays)?;
     check_fields(tool_name, item, item_schema, None)
 }
 // 3. Key names and marshaled values -------------------------------------------
@@ -278,8 +283,11 @@ fn tidy_fields(
         .collect();
     for key in unknown {
         let names = own.into_iter().chain(other).flat_map(|known| known.keys());
+        let line_end = rule_of("tail_lines").map(|_| "end_line");
         let spelled = names
+            .map(String::as_str)
             .filter(|name| !name.starts_with("args_"))
+            .chain(line_end)
             .find(|name| same_name(name, &key));
         // git 도구의 file_path = 저장소 경로로 단정 불가
         let alias = KEY_ALIASES
@@ -290,7 +298,7 @@ fn tidy_fields(
                 "force" => rule_of("destination").is_some(),
                 _ => true,
             });
-        let target = spelled.map(String::as_str).or(alias.map(|(_, to)| *to));
+        let target = spelled.or(alias.map(|(_, to)| *to));
         if let Some(target) = target
             && let Some(value) = fields.remove(&key)
         {
@@ -350,6 +358,17 @@ fn tidy_fields(
             })?;
         }
 
+        // 목록 자리의 값 하나 (쉼표로 이은 패턴은 거부)
+        let is_lone_pattern = key == "excludePatterns"
+            && value.as_str().is_some_and(|text| {
+                !text.is_empty() && (!text.contains(',') || text.contains('{'))
+            });
+        let is_lone_number = rule.is_some_and(|rule| rule["items"]["type"] == "integer")
+            && whole_number(value).is_some();
+        if is_lone_pattern || is_lone_number {
+            *value = Value::Array(vec![value.take()]);
+        }
+
         // 평면 argv, 숫자 인자
         let argv_list = rule.is_some_and(|rule| rule["items"]["type"] == "array");
         let Some(argvs) = value.as_array_mut().filter(|_| argv_list) else {
@@ -389,6 +408,9 @@ fn drop_blank(fields: &mut Fields, keys: &[&str], rivals: &[&str]) {
 fn settle_line_window(item: &mut Fields) -> Result<(), String> {
     // 1. 끝에서 N줄
     let start = item.get("start_line").map(whole_number);
+    if item.contains_key("tail_lines") && item.contains_key("end_line") {
+        return Err("tail_lines and end_line were both sent; send only one".to_string());
+    }
     if let Some(tail) = item.get("tail_lines").and_then(whole_number) {
         if let Some(Some(start)) = start.filter(|start| *start > Some(1)) {
             return Err(format!(
@@ -403,9 +425,16 @@ fn settle_line_window(item: &mut Fields) -> Result<(), String> {
     }
 
     // 2. end_line = line_count로 환산
-    let Some(end) = item.get("end_line").and_then(whole_number) else {
+    let Some(sent_end) = item.remove("end_line") else {
         return Ok(());
     };
+    let Some(end) = whole_number(&sent_end) else {
+        let found = describe_value(&sent_end);
+        return Err(format!(
+            "end_line must be a whole number, 1 or more, not {found}"
+        ));
+    };
+    // 잘못된 start_line은 형식 검사가 알림
     let Some(start) = start.unwrap_or(Some(1)) else {
         return Ok(());
     };
@@ -419,12 +448,16 @@ fn settle_line_window(item: &mut Fields) -> Result<(), String> {
             "end_line {end} and line_count disagree; send only line_count"
         ));
     }
-    item.remove("end_line");
     item.insert("line_count".to_string(), json!(count));
     Ok(())
 }
 // 5. Payload references -------------------------------------------------------
-fn settle_payloads(tool_name: &str, fields: &mut Fields, schema: &Value) -> Result<(), String> {
+fn settle_payloads(
+    tool_name: &str,
+    fields: &mut Fields,
+    schema: &Value,
+    outer_strays: &[&str],
+) -> Result<(), String> {
     let properties = schema["properties"].as_object();
     for path_key in properties.into_iter().flat_map(|known| known.keys()) {
         // 1. 빈 참조 경로 = 미지정
@@ -475,8 +508,19 @@ fn settle_payloads(tool_name: &str, fields: &mut Fields, schema: &Value) -> Resu
         // 4. 본문 누락 (빈 값으로 단정하면 텍스트 삭제)
         let optional = matches!(tool_name, "file-diff" | "git-amend");
         if !optional && !fields.contains_key(inline_key) {
+            let strays: Vec<&str> = fields
+                .keys()
+                .map(String::as_str)
+                .filter(|key| !properties.is_some_and(|known| known.contains_key(*key)))
+                .chain(outer_strays.iter().copied())
+                .collect();
+            let stray = if strays.is_empty() {
+                String::new()
+            } else {
+                format!(" ({tool_name} has no {})", strays.join(", "))
+            };
             return Err(format!(
-                "{inline_key} is missing; send {inline_key} or {path_key}, such as {}",
+                "{inline_key} is missing{stray}; send {inline_key} or {path_key}, such as {}",
                 example_of(schema)
             ));
         }
@@ -655,6 +699,70 @@ mod tests {
         .unwrap();
         assert_eq!(snake["items"][0]["dryRun"], true);
         assert!(snake["items"][0].get("dry_run").is_none());
+    }
+    #[test]
+    fn a_lone_pattern_or_number_becomes_a_list() {
+        for tool in ["path-find", "fs-search"] {
+            let sent = json!({ "path": "C:/a", "pattern": "x", "excludePatterns": "*.{js,ts}" });
+            let shaped = absorb_arg_shape(tool, sent).unwrap();
+            assert_eq!(
+                shaped["items"][0]["excludePatterns"],
+                json!(["*.{js,ts}"]),
+                "{tool}"
+            );
+            let joined =
+                json!({ "path": "C:/a", "pattern": "x", "excludePatterns": "dist,target" });
+            let refused = absorb_arg_shape(tool, joined).unwrap_err();
+            assert!(
+                refused.contains("excludePatterns must be an array"),
+                "{refused}"
+            );
+        }
+        if cfg!(windows) {
+            let shaped = absorb_arg_shape("proc-list", json!({ "pids": "4" })).unwrap();
+            assert_eq!(shaped["pids"], json!([4]));
+            let refused = absorb_arg_shape("proc-list", json!({ "pids": "x" })).unwrap_err();
+            assert!(refused.contains("such as [1]"), "{refused}");
+        }
+    }
+    #[test]
+    fn end_line_is_read_in_any_spelling_and_named_when_wrong() {
+        let window = |extra: Value| {
+            let mut sent = json!({ "path": "C:/a.txt" });
+            sent.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            absorb_arg_shape("file-read-line-range", sent)
+        };
+        let shaped = window(json!({ "startLine": 3, "endLine": 5 })).unwrap();
+        assert_eq!(shaped["items"][0]["start_line"], 3);
+        assert_eq!(shaped["items"][0]["line_count"], 3);
+        for (extra, reason) in [
+            (json!({ "end_line": -1 }), "end_line must be a whole number"),
+            (
+                json!({ "start_line": -2, "end_line": 5 }),
+                "start_line must be a whole number",
+            ),
+            (
+                json!({ "tail_lines": 5, "end_line": 9 }),
+                "tail_lines and end_line were both sent",
+            ),
+            (json!({ "zzz": 1 }), "accepted: allowMissing, end_line"),
+        ] {
+            let refused = window(extra).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+        }
+    }
+    #[test]
+    fn a_missing_body_names_the_keys_sent_instead() {
+        let sent = json!({ "path": "C:/a.txt", "old_text": "a", "new_text": "b" });
+        let refused = absorb_arg_shape("file-edit", sent).unwrap_err();
+        assert!(
+            refused.contains("(file-edit has no new_text, old_text)"),
+            "{refused}"
+        );
+        let plain = absorb_arg_shape("file-write", json!({ "path": "C:/a.txt" })).unwrap_err();
+        assert!(plain.contains("content is missing; send"), "{plain}");
     }
     #[test]
     fn refuses_non_json_string_paths() {

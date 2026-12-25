@@ -20,6 +20,7 @@ mod shared;
 mod write;
 
 pub use compare::handle_file_diff;
+pub(crate) use convert::pdf_text;
 pub use dir::{handle_dir_create, handle_dir_list};
 pub use edit::{handle_file_edit, handle_file_edit_lines};
 pub use lines::handle_file_read_line_range;

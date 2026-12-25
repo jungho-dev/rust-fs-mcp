@@ -3,9 +3,12 @@
 //!
 //! The requested folder of a git call and the path names read from it.
 //! Names are relative to that folder, an existing name is taken literally, and long lists reach git through a pathspec file.
+//! Calls of this server that change the same work tree take turns, since git refuses a second one while the index is locked.
+//! A call that waited past the limit is refused, since what it stages would land in a commit whose hook still runs.
 //!
 
 use super::repo::{Repository, git_args, locate_repo, run_git};
+use crate::core::cancel::current_cancel_flag;
 use crate::core::config::ensure_path_allowed;
 use crate::core::external::{
     ExternalTool, MAX_PIPE_BYTES, ToolOutput, run_external, run_git_change,
@@ -17,10 +20,15 @@ use std::fs::{File, canonicalize, remove_file, symlink_metadata};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const LITERAL: &str = ":(literal)";
 // 명령행 인자 길이 상한 (Windows 명령행 한도 32,767자)
 pub(super) const NAMES_ON_ARGV_MAX: usize = 24_000;
+// 앞선 변경을 기다리는 한도 (넘으면 거절)
+const TURN_LIMIT: Duration = Duration::from_secs(30);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 // 1. Requested folder ---------------------------------------------------------
 pub(super) struct GitScope {
@@ -33,6 +41,10 @@ pub(super) struct GitScope {
     prefix: Vec<String>,
     // 떨어진 작업 트리를 여는 전역 옵션과 그 저장소의 요청 폴더 (읽기 전용)
     detached: Option<([String; 2], PathBuf)>,
+    // 파일로 바로 읽을 수 있는 저장소
+    pub(super) is_plain: bool,
+    // 쓰기 도구의 순번 (scope 와 함께 반납)
+    _turn: Option<ChangeTurn>,
 }
 impl GitScope {
     pub(super) fn is_root(&self) -> bool {
@@ -160,7 +172,7 @@ impl GitScope {
     ) -> Result<ToolOutput, String> {
         let mut list_file = None;
         if !specs.is_empty() && names_length(&command) + names_length(specs) > NAMES_ON_ARGV_MAX {
-            let list = PathspecFile::create(specs)
+            let list = TempFile::create(&specs.join("\0"))
                 .map_err(|error| format!("Failed to write the path list for git: {error}"))?;
             command.push(format!("--pathspec-from-file={}", list.0.display()));
             command.push("--pathspec-file-nul".to_string());
@@ -227,12 +239,18 @@ pub(super) fn open_scope(args: &Value) -> Result<GitScope, String> {
             repository.worktree.display()
         ));
     }
-    build_scope(args, repository)
+    let turn = ChangeTurn::take(&repository.worktree, TURN_LIMIT)?;
+    build_scope(args, repository, Some(turn))
 }
 pub(super) fn open_read_scope(args: &Value) -> Result<GitScope, String> {
-    build_scope(args, locate_repo(args)?)
+    build_scope(args, locate_repo(args)?, None)
 }
-fn build_scope(args: &Value, repository: Repository) -> Result<GitScope, String> {
+fn build_scope(
+    args: &Value,
+    repository: Repository,
+    turn: Option<ChangeTurn>,
+) -> Result<GitScope, String> {
+    let is_plain = repository.is_plain;
     let worktree = repository.worktree;
     let detached = repository.detached_git_dir.map(|git_dir| {
         let globals = [
@@ -265,6 +283,8 @@ fn build_scope(args: &Value, repository: Repository) -> Result<GitScope, String>
             own_spec,
             prefix: Vec::new(),
             detached,
+            is_plain,
+            _turn: turn,
         });
     };
     let prefix = inside
@@ -277,7 +297,46 @@ fn build_scope(args: &Value, repository: Repository) -> Result<GitScope, String>
         own_spec,
         prefix,
         detached,
+        is_plain,
+        _turn: turn,
     })
+}
+// 서버가 지금 바꾸고 있는 작업 트리
+static CHANGING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static TURN_ENDED: Condvar = Condvar::new();
+struct ChangeTurn(PathBuf);
+impl ChangeTurn {
+    fn take(worktree: &Path, limit: Duration) -> Result<Self, String> {
+        let give_up_at = Instant::now() + limit;
+        let cancel = current_cancel_flag();
+        let mut changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+        while changing.contains(worktree) {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Err("git was cancelled".to_string());
+            }
+            if Instant::now() >= give_up_at {
+                return Err(format!(
+                    "Another change of the work tree {} by this server is still running after a wait of {} seconds. Nothing was changed; call again once it has ended",
+                    worktree.display(),
+                    limit.as_secs()
+                ));
+            }
+            let waited = TURN_ENDED.wait_timeout(changing, CANCEL_POLL);
+            changing = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        changing.insert(worktree.to_path_buf());
+        Ok(Self(worktree.to_path_buf()))
+    }
+}
+impl Drop for ChangeTurn {
+    fn drop(&mut self) {
+        let mut changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+        changing.remove(&self.0);
+        TURN_ENDED.notify_all();
+    }
 }
 // 2. Name helpers -------------------------------------------------------------
 fn join_name(worktree: &Path, prefix: &[String], name: &str) -> Option<String> {
@@ -304,7 +363,7 @@ fn join_name(worktree: &Path, prefix: &[String], name: &str) -> Option<String> {
     }
     Some(parts.join("/"))
 }
-fn names_length(names: &[String]) -> usize {
+pub(super) fn names_length(names: &[String]) -> usize {
     names
         .iter()
         .map(|name| name.encode_utf16().count() + 3)
@@ -375,27 +434,27 @@ fn name_tool_options(detail: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-// NUL 구분 pathspec 임시 파일 (drop 시 삭제)
-struct PathspecFile(PathBuf);
-impl PathspecFile {
-    fn create(specs: &[String]) -> std::io::Result<Self> {
+// git 에 넘기는 임시 파일 (drop 시 삭제)
+pub(super) struct TempFile(pub(super) PathBuf);
+impl TempFile {
+    pub(super) fn create(text: &str) -> std::io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "rust-fs-mcp-paths-{}-{stamp}-{}",
+            "rust-fs-mcp-git-{}-{stamp}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let mut file = File::create_new(&path)?;
-        let list = Self(path);
-        file.write_all(specs.join("\0").as_bytes())?;
-        Ok(list)
+        let created = Self(path);
+        file.write_all(text.as_bytes())?;
+        Ok(created)
     }
 }
-impl Drop for PathspecFile {
+impl Drop for TempFile {
     fn drop(&mut self) {
         // 남은 임시 파일은 다음 호출에 영향 없음
         let _ = remove_file(&self.0);
@@ -453,6 +512,45 @@ mod tests {
 
         // 어디에도 없는 이름은 git이 판정
         assert_eq!(resolve(&sub, &["none.txt"]).unwrap(), ["none.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_waiting_change_ends_with_its_cancelled_call() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-scope-turn");
+        let args = json!({ "path": dir.display().to_string() });
+        let first = open_scope(&args).unwrap();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let _scope = crate::core::cancel::enter_cancel_scope(Some(flag));
+                let error = open_scope(&args).err().unwrap();
+                assert!(error.contains("was cancelled"), "{error}");
+                // 읽기는 순번 없음
+                assert!(open_read_scope(&args).is_ok());
+            });
+        });
+        drop(first);
+        assert!(open_scope(&args).unwrap()._turn.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_change_past_the_wait_limit_is_refused() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-scope-limit");
+        let args = json!({ "path": dir.display().to_string() });
+        let first = open_scope(&args).unwrap();
+        let limit = Duration::from_millis(120);
+        let started = Instant::now();
+        let refused = ChangeTurn::take(&first.worktree, limit).err().unwrap();
+        assert!(started.elapsed() >= limit);
+        assert!(
+            refused.contains("still running") && refused.contains("Nothing was changed"),
+            "{refused}"
+        );
+
+        // 거절된 호출은 앞선 순번을 남김
+        assert!(ChangeTurn::take(&first.worktree, limit).is_err());
+        drop(first);
+        assert!(open_scope(&args).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

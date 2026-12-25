@@ -13,6 +13,7 @@
 
 use super::browser::{BrowserPlan, answer_check, find_browser, render_page};
 use super::challenge::{CAPTCHA_PAGE, LOGIN_WALL, SCRIPT_CHECK, mark_login_wall};
+use super::dial::{enter_redial_scope, is_redial_scope};
 use super::host_memory::{Refusal, Step, clear_refusals, host_key, recall};
 use super::host_memory::{note_missing, note_refusal, note_success, note_unclear};
 use super::html::html_to_text;
@@ -463,6 +464,7 @@ impl Ladder<'_> {
             budget: budget.clone(),
         };
         let head_start = self.archive_head_start;
+        let is_redial = is_redial_scope();
         thread::Builder::new()
             .name("web-archive".to_string())
             .spawn(move || {
@@ -471,6 +473,7 @@ impl Ladder<'_> {
                     return;
                 }
                 let _scope = enter_cancel_scope(lookup.budget.cancel.clone());
+                let _redial = enter_redial_scope(is_redial);
                 // 수신자가 떠난 뒤의 결과는 버림
                 let _ = sender.send(lookup.find());
             })

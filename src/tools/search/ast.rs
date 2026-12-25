@@ -39,9 +39,10 @@ pub(crate) fn collect_ast_edits(spec: &AstRewriteSpec<'_>) -> Result<Vec<AstEdit
     check_rewrite_names(spec.pattern, spec.rewrite)?;
     let version = ast_grep_version()?;
     let started = Instant::now();
+    let rewrite = match_line_ends(spec)?;
     let query = [
         format!("--pattern={}", spec.pattern),
-        format!("--rewrite={}", spec.rewrite),
+        format!("--rewrite={rewrite}"),
     ];
     let mut run = run_ast_grep(spec, &query, None, spec.timeout_ms, version)?;
     // 확장자와 lang 불일치
@@ -140,6 +141,26 @@ fn check_rewrite_names(pattern: &str, rewrite: &str) -> Result<(), String> {
         "The replacement references {}, but the pattern captures {known} ($_NAME is never captured); ast-grep would delete that text, so nothing was written. Use mode regex or literal to write a literal dollar name",
         &rewrite[start..end]
     ))
+}
+
+// 여러 줄 교체문의 줄 끝을 파일 우세 줄 끝으로 (같은 수면 CRLF)
+fn match_line_ends<'a>(spec: &AstRewriteSpec<'a>) -> Result<Cow<'a, str>, String> {
+    if !spec.rewrite.contains('\n') {
+        return Ok(Cow::Borrowed(spec.rewrite));
+    }
+    let source = std::fs::read(spec.path)
+        .map_err(|error| format!("Failed to read {}: {error}", spec.path.display()))?;
+    let breaks = memchr::memchr_iter(b'\n', &source).count();
+    if breaks == 0 {
+        return Ok(Cow::Borrowed(spec.rewrite));
+    }
+    let crlf_breaks = memchr::memmem::find_iter(&source, "\r\n").count();
+    let rewrite = spec.rewrite.replace("\r\n", "\n");
+    Ok(Cow::Owned(if crlf_breaks * 2 >= breaks {
+        rewrite.replace('\n', "\r\n")
+    } else {
+        rewrite
+    }))
 }
 
 // 3. ast-grep runner ----------------------------------------------------------
@@ -721,6 +742,33 @@ mod tests {
             assert_eq!(&source[edit.start..edit.end], edit.original);
         }
         assert_eq!((edits[0].line, edits[1].line), (2, 3));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // 5-1. 여러 줄 교체문의 줄 끝 ---------------------------------------------
+    #[test]
+    fn multi_line_rewrite_takes_the_line_ends_of_the_file() {
+        if !ast_grep_ready() {
+            return;
+        }
+        let dir = temp_dir("rfm-ast-rewrite-eol");
+        let file = dir.join("eol.rs");
+        for eol in ["\n", "\r\n"] {
+            let source = "fn f() {\n    if x {\n        a();\n        b();\n    }\n}\n";
+            std::fs::write(&file, source.replace('\n', eol)).unwrap();
+            for rewrite in ["if y {\n    $$$BODY\n}", "if y {\r\n    $$$BODY\r\n}"] {
+                let edits = collect_ast_edits(&AstRewriteSpec {
+                    path: &file,
+                    pattern: "if x { $$$BODY }",
+                    rewrite,
+                    lang: None,
+                    timeout_ms: 20_000,
+                })
+                .unwrap();
+                let expected = "if y {\n        a();\n        b();\n    }".replace('\n', eol);
+                assert_eq!(edits[0].replacement, expected, "{eol:?} {rewrite:?}");
+            }
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

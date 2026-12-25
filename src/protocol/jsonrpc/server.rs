@@ -12,11 +12,12 @@
 
 use crate::core::cancel::{CancelRegistration, active_tools, cancel_active_requests};
 use crate::core::cancel::{cancel_request, enter_cancel_scope, register_request};
-use crate::core::client::record_client;
+use crate::core::client::{ClientHost, current_client_host, record_client};
 use crate::protocol::catalog::{tool_catalog, wire_tools_json};
 use crate::tools::dispatch_tool_call;
 use crate::tools::redis::close_idle_redis_session;
 use crate::tools::sql::close_idle_session;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
@@ -39,8 +40,9 @@ const LOG_LEVELS: &[&str] = &[
     "emergency",
 ];
 // MCP 버전 협상: 아는 버전이면 에코, 모르는 버전이면 서버가 지원하는 최신 버전을 제안한다.
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
-const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 // 배열 수신이 필수인 유일한 버전 (2025-06-18 에서 제거)
 const BATCH_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -81,6 +83,8 @@ const WIRE_LINE_MAX_BYTES: usize = 15 * 1024 * 1024;
 const LINE_BUFFER_KEEP_BYTES: usize = 1024 * 1024;
 // stdin 종료 뒤 유예와 취소 대기: 합계는 MCP SDK 강제 종료 시점(2초) 미만
 const EOF_GRACE: Duration = Duration::from_millis(1_000);
+// Claude Code 는 Windows 에서 stdin 을 닫고 300ms 뒤 강제 종료
+const CLAUDE_EOF_GRACE: Duration = Duration::from_millis(100);
 const CANCEL_WAIT: Duration = Duration::from_millis(700);
 const WRITE_POLL: Duration = Duration::from_millis(20);
 // 쓰기 도구 중 도중 종료에도 기존 데이터가 남는 것 (저널, 서버 측 실행, 임시 파일)
@@ -321,7 +325,11 @@ pub(super) fn drain_running_calls(in_flight: &InFlight) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         slots.running == 0
     };
-    if is_drained(EOF_GRACE) {
+    let grace = match current_client_host() {
+        ClientHost::ClaudeCode if cfg!(windows) => CLAUDE_EOF_GRACE,
+        _ => EOF_GRACE,
+    };
+    if is_drained(grace) {
         return;
     }
     let _ = writeln!(
@@ -354,6 +362,11 @@ enum Inbound {
     ToolCall(Value),
     Batch(Vec<Value>),
 }
+// 해석하지 못한 요청의 id
+#[derive(Deserialize)]
+struct MessageHead {
+    id: Value,
+}
 #[derive(Default)]
 struct ProtocolSession {
     // initialize 에서 배열 지원 버전을 협상한 경우
@@ -364,11 +377,18 @@ impl ProtocolSession {
         let message: Value = match serde_json::from_str(line) {
             Ok(message) => message,
             Err(error) => {
-                return Inbound::Reply(LineReply::Full(error_response(
-                    Value::Null,
-                    -32700,
-                    &format!("Parse error: {error}"),
-                )));
+                // 요청과 짝지을 id 복구
+                let id = match serde_json::from_str(line) {
+                    Ok(MessageHead { id }) if id.is_string() || id.is_number() => id,
+                    _ => Value::Null,
+                };
+                let hint = if error.to_string().contains("hex escape") {
+                    "; a \\u escape holds half of a surrogate pair, so send the whole character"
+                } else {
+                    ""
+                };
+                let message = format!("Parse error: {error}{hint}; nothing ran");
+                return Inbound::Reply(LineReply::Full(error_response(id, -32700, &message)));
             }
         };
         match message {
@@ -688,8 +708,6 @@ fn negotiate_version(request: &Value) -> &str {
 fn initialize_result(request: &Value) -> Value {
     json!({
       "capabilities": {
-        "logging": {},
-        "resources": {},
         "tools": {}
       },
       "protocolVersion": negotiate_version(request),
@@ -861,11 +879,34 @@ mod tests {
         // 지원 버전은 에코, 모르는 미래 버전은 서버가 지원하는 최신 버전으로 응답한다.
         let known = handle_line(r#"{"jsonrpc":"2.0","id":8,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).unwrap();
         assert_eq!(known["result"]["protocolVersion"], "2025-03-26");
-        let unknown = handle_line(r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#).unwrap();
-        assert_eq!(
-            unknown["result"]["protocolVersion"],
-            LATEST_PROTOCOL_VERSION
-        );
+        for asked in ["2025-11-25", "2099-01-01"] {
+            let request = json!({ "jsonrpc": "2.0", "id": 9, "method": "initialize", "params": { "protocolVersion": asked } });
+            let reply = handle_line(&request.to_string()).unwrap();
+            assert_eq!(reply["result"]["protocolVersion"], "2025-11-25", "{asked}");
+        }
+    }
+    #[test]
+    fn declares_only_tools_and_still_answers_the_rest() {
+        let named = handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#).unwrap();
+        assert_eq!(named["result"]["capabilities"], json!({ "tools": {} }));
+        let listed = handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#);
+        assert_eq!(listed.unwrap()["result"], json!({ "resources": [] }));
+    }
+    #[test]
+    fn unreadable_value_keeps_the_request_id() {
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        for value in [r#""\ud83d""#, r#""\udca9 x""#, "1e999", &deep] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"file-write","arguments":{{"content":{value}}}}},"id":"a7"}}"#
+            );
+            let reply = handle_line(&line).unwrap();
+            assert_eq!(reply["id"], "a7", "{reply}");
+            assert_eq!(reply["error"]["code"], -32700, "{reply}");
+        }
+        // id 를 믿을 수 없는 줄
+        for line in [r#"{"id":1,"method":"#, r#"{"id":{},"x":"\ud83d"}"#] {
+            assert_eq!(handle_line(line).unwrap()["id"], Value::Null, "{line}");
+        }
     }
     #[test]
     fn oversize_reply_becomes_tool_error_line() {

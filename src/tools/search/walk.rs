@@ -9,7 +9,7 @@
 use super::matcher::SearchMatcher;
 use crate::core::batch::available_parallelism;
 use crate::core::cancel::current_cancel_flag;
-use crate::core::encoding::{decode_bytes, decode_line, has_utf16_bom};
+use crate::core::encoding::{LineDecoder, NulText, SNIFF_BYTES, has_utf16_bom, sniff_nul_at};
 use grep_matcher::Matcher;
 use grep_searcher::{
     BinaryDetection, Encoding, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind,
@@ -115,8 +115,6 @@ const SOLO_FILE_BYTES: u64 = 1024 * 1024;
 // 줄 하나(multiline은 파일)의 메모리 상한과 격리 전환 길이
 pub(super) const LINE_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 const HAND_OVER_BYTES: usize = 256 * 1024;
-// 이진·무BOM UTF-16 판정 앞부분
-const SNIFF_BYTES: u64 = 8 * 1024;
 // 결과 0건일 때 건너뛴 항목 확인 예산
 const LOOK_LIMIT_MS: u64 = 50;
 const LOOK_MATCHES: usize = 50;
@@ -735,8 +733,11 @@ impl<'a> SearchRun<'a> {
         let spec = self.spec;
         let WalkTask { place, path, .. } = task;
 
-        // 1. 검색 (BOM 없는 UTF-16은 인코딩 지정 후 재검색)
+        // 1. 검색 (BOM 없는 UTF-16과 NUL 이 섞인 글은 읽는 법을 바꿔 재검색)
+        let decoder = LineDecoder::for_file(&path);
+        let first_nul = Cell::new(None);
         let mut utf16_searcher: Option<Searcher> = None;
+        let mut fills_gaps = false;
         let (search, sink) = loop {
             let mut sink = FileSink {
                 rows: Vec::new(),
@@ -748,6 +749,7 @@ impl<'a> SearchRun<'a> {
                 byte_room: spec.byte_budget,
                 max_columns: spec.max_columns,
                 matcher,
+                decoder: &decoder,
                 deadline: self.deadline,
                 timed_out: &self.timed_out,
                 tick: 0,
@@ -755,30 +757,53 @@ impl<'a> SearchRun<'a> {
             };
             let search = File::open(&path).and_then(|file| {
                 let feed = TextFeed {
-                    reader: SearchReader {
-                        reader: file,
-                        deadline: self.deadline,
-                        timed_out: &self.timed_out,
-                        done: stop,
-                        cancel: self.cancel.as_deref(),
+                    reader: NulGaps {
+                        reader: SearchReader {
+                            reader: file,
+                            deadline: self.deadline,
+                            timed_out: &self.timed_out,
+                            done: stop,
+                            cancel: self.cancel.as_deref(),
+                        },
+                        fills: fills_gaps,
+                        in_gap: false,
+                        passed: 0,
+                        is_wide: false,
+                        first_nul: &first_nul,
                     },
                     multiline: spec.multiline,
                     line_bytes: 0,
                     hand_over: spec.hands_over.then_some(&self.handed_over),
                     saw_crlf: spec.multiline.then_some(&self.saw_crlf),
-                    korean: spec.korean.then(KoreanLines::default),
+                    korean: spec.korean.then(|| KoreanLines {
+                        decoder: &decoder,
+                        ready: Vec::new(),
+                        taken: 0,
+                        held: Vec::new(),
+                        raw: false,
+                    }),
                 };
                 let searcher = utf16_searcher.as_mut().unwrap_or(searcher);
                 searcher.search_reader(matcher, feed, &mut sink)
             });
-            let sniffs = utf16_searcher.is_none()
-                && spec.encoding.is_none()
-                && sink.nul_at.is_some_and(|offset| offset < SNIFF_BYTES);
-            let Some(encoding) = sniffs.then(|| sniff_utf16_file(&path)).flatten() else {
-                break (search, sink);
-            };
-            let mut searchers = self.searchers.clone();
-            utf16_searcher = Some(searchers.encoding(Some(encoding)).build());
+            let sniffs = utf16_searcher.is_none() && !fills_gaps && spec.encoding.is_none();
+            // multiline 은 뒤쪽 NUL 을 알리지 않은 채 EUC-KR 변환만 멈춘다
+            let is_cut = sink.nul_at.is_some() || (spec.multiline && spec.korean);
+            let nul_at = first_nul
+                .get()
+                .filter(|_| sniffs && is_cut && search.is_ok());
+            let verdict = nul_at.and_then(|offset| {
+                let mut file = File::open(&path).ok()?;
+                sniff_nul_at(&mut file, offset).ok()?
+            });
+            match verdict {
+                Some(NulText::Utf16(encoding)) => {
+                    let label = Encoding::new(encoding.name()).ok();
+                    utf16_searcher = Some(self.searchers.clone().encoding(label).build());
+                }
+                Some(NulText::Gaps) => fills_gaps = true,
+                None => break (search, sink),
+            }
         };
 
         // 2. 끝까지 읽지 못한 이유
@@ -793,7 +818,7 @@ impl<'a> SearchRun<'a> {
             }
             // 잠긴 파일 등은 부분 결과로 계속 (rg 종료코드 2 대응)
             (Err(_), _) => Some(SkipReason::Unreadable),
-            (Ok(()), Some(offset)) if offset < SNIFF_BYTES && sink.rows.is_empty() => {
+            (Ok(()), Some(offset)) if offset < SNIFF_BYTES as u64 && sink.rows.is_empty() => {
                 Some(SkipReason::Binary)
             }
             (Ok(()), Some(_)) => Some(SkipReason::CutAtNul),
@@ -815,9 +840,9 @@ impl<'a> SearchRun<'a> {
         if !sink.rows.is_empty() {
             finished.hit = Some(FileHit {
                 bytes: path.as_os_str().len() + 1 + sink.bytes,
-                path,
                 rows: sink.rows,
                 match_lines: sink.match_lines,
+                path,
             });
         }
         finished
@@ -852,19 +877,6 @@ impl<'a> SearchRun<'a> {
             run.work(0, run.searchers.build(), matcher, None);
         });
     }
-}
-fn sniff_utf16_file(path: &Path) -> Option<Encoding> {
-    let mut head = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(SNIFF_BYTES).read_to_end(&mut head))
-        .ok()?;
-    // 끝에서 잘린 상위 서로게이트 제외
-    let even = head.len() & !1;
-    let label = [even, even.saturating_sub(2)].into_iter().find_map(|len| {
-        let label = decode_bytes(head[..len].to_vec()).legacy_label();
-        label.filter(|name| name.starts_with("UTF-16"))
-    })?;
-    Encoding::new(label).ok()
 }
 
 // 5. Search run ---------------------------------------------------------------
@@ -1146,6 +1158,47 @@ impl<R: Read> Read for SearchReader<'_, R> {
         Ok(read_bytes)
     }
 }
+// NUL 구간 하나를 공백 하나로 (줄 번호 유지)
+struct NulGaps<'a, R> {
+    reader: R,
+    fills: bool,
+    in_gap: bool,
+    // 읽은 원본 바이트 수와 EUC-KR 변환 전의 첫 NUL 위치
+    passed: u64,
+    is_wide: bool,
+    first_nul: &'a Cell<Option<u64>>,
+}
+impl<R: Read> Read for NulGaps<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let filled = self.reader.read(buffer)?;
+            if self.passed == 0 {
+                self.is_wide = has_utf16_bom(&buffer[..filled]);
+            }
+            if !self.is_wide && self.first_nul.get().is_none() {
+                let found = memchr::memchr(0, &buffer[..filled]);
+                self.first_nul
+                    .set(found.map(|index| self.passed + index as u64));
+            }
+            self.passed += filled as u64;
+            if !self.fills || filled == 0 {
+                return Ok(filled);
+            }
+            let mut kept = 0;
+            for index in 0..filled {
+                let is_nul = buffer[index] == 0;
+                if !(is_nul && self.in_gap) {
+                    buffer[kept] = if is_nul { b' ' } else { buffer[index] };
+                    kept += 1;
+                }
+                self.in_gap = is_nul;
+            }
+            if kept > 0 {
+                return Ok(kept);
+            }
+        }
+    }
+}
 // 검색 본문 공급: 줄 길이 상한, CRLF 감지, EUC-KR 변환
 struct TextFeed<'a, R> {
     reader: R,
@@ -1154,7 +1207,7 @@ struct TextFeed<'a, R> {
     line_bytes: usize,
     hand_over: Option<&'a AtomicBool>,
     saw_crlf: Option<&'a AtomicBool>,
-    korean: Option<KoreanLines>,
+    korean: Option<KoreanLines<'a>>,
 }
 impl<R: Read> Read for TextFeed<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -1189,9 +1242,9 @@ impl<R: Read> Read for TextFeed<'_, R> {
         Ok(filled)
     }
 }
-// EUC-KR 줄만 UTF-8로 변환 (표시와 같은 줄 단위 판정)
-#[derive(Default)]
-struct KoreanLines {
+// EUC-KR 줄만 UTF-8로 변환 (표시와 같은 판정)
+struct KoreanLines<'a> {
+    decoder: &'a LineDecoder<'a>,
     ready: Vec<u8>,
     taken: usize,
     // 줄이나 글자가 끝나지 않은 뒷부분
@@ -1199,7 +1252,7 @@ struct KoreanLines {
     // UTF-16·이진은 원문 그대로
     raw: bool,
 }
-impl KoreanLines {
+impl KoreanLines<'_> {
     fn fill<R: Read>(&mut self, reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
         while self.taken == self.ready.len() {
             if self.raw {
@@ -1256,7 +1309,7 @@ impl KoreanLines {
             self.held = self.ready.split_off(cut);
             let mut text = Vec::with_capacity(self.ready.len() * 3 / 2);
             for line in self.ready.split_inclusive(|byte| *byte == b'\n') {
-                match decode_line(line) {
+                match self.decoder.decode(line) {
                     (decoded, true) => text.extend_from_slice(decoded.as_bytes()),
                     _ => text.extend_from_slice(line),
                 }
@@ -1282,6 +1335,7 @@ struct FileSink<'a> {
     byte_room: usize,
     max_columns: usize,
     matcher: &'a SearchMatcher,
+    decoder: &'a LineDecoder<'a>,
     deadline: Option<Instant>,
     timed_out: &'a AtomicBool,
     tick: u32,
@@ -1302,7 +1356,7 @@ impl FileSink<'_> {
             return Ok(false);
         }
         // 비UTF-8 줄 EUC-KR 디코딩
-        let (text, _) = decode_line(bytes);
+        let (text, _) = self.decoder.decode(bytes);
         let text = text.strip_suffix('\n').unwrap_or(&text);
         // multiline 매치는 한 SinkMatch에 여러 줄이 실려 온다: 줄별로 실제 줄번호를 잇는다.
         for (number, searched) in (number.unwrap_or(0)..).zip(text.split('\n')) {
@@ -1515,6 +1569,7 @@ mod tests {
             byte_room: usize::MAX,
             max_columns: DEFAULT_MAX_COLUMNS,
             matcher: &matcher,
+            decoder: &LineDecoder::for_bytes(b""),
             deadline,
             timed_out: &timed_out,
             tick: 0,
@@ -1557,6 +1612,7 @@ mod tests {
             byte_room: usize::MAX,
             max_columns: DEFAULT_MAX_COLUMNS,
             matcher: &matcher,
+            decoder: &LineDecoder::for_bytes(b""),
             deadline,
             timed_out: &timed_out,
             tick: 0,

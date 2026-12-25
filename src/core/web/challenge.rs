@@ -2,9 +2,9 @@
 //! core::web::challenge
 //!
 //! Bot-protection detection on a fetched response: names the vendor gate (Cloudflare, Vercel,
-//! AWS WAF, DataDome, Akamai, generic JS check) from response headers and small challenge bodies.
-//! Gates sent with HTTP 200 are named too: CAPTCHA pages, forms a script submits by itself, and
-//! a login page that a redirect put in place of the requested address.
+//! AWS WAF, DataDome, Akamai, DuckDuckGo, generic JS check) from response headers and small
+//! challenge bodies. Gates sent with HTTP 200 are named too: CAPTCHA pages, forms a script submits
+//! by itself, and a login page that a redirect put in place of the requested address.
 //! A detected gate makes callers switch to fallback sources.
 //!
 
@@ -20,6 +20,7 @@ pub const VERCEL_CHALLENGE: &str = "Vercel bot challenge";
 pub const AWS_WAF_CHALLENGE: &str = "AWS WAF challenge";
 pub const DATADOME_BLOCK: &str = "DataDome bot protection";
 pub const AKAMAI_BLOCK: &str = "Akamai bot protection";
+pub const DUCKDUCKGO_CHALLENGE: &str = "DuckDuckGo bot challenge";
 pub const JS_CHALLENGE: &str = "JavaScript/cookie challenge";
 pub const CAPTCHA_PAGE: &str = "CAPTCHA page";
 pub const SCRIPT_CHECK: &str = "self-submitting JavaScript check";
@@ -62,6 +63,8 @@ static CAPTCHA_WORDING: LazyLock<Regex> = LazyLock::new(|| {
 static INPUT_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<input\b[^>]*>").unwrap());
 static TEXTAREA_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<textarea\b[^>]*>").unwrap());
 static FORM_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<form\b[^>]*>").unwrap());
+static ANOMALY_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<(form|script)\b[^>]*\banomaly\.js\b").unwrap());
 static POST_METHOD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<form\b[^>]*\bmethod\s*=\s*["']?post"#).unwrap());
 
@@ -123,7 +126,14 @@ pub fn detect_challenge(status: u16, headers: &HeaderMap, body: &[u8]) -> Option
     if matches!(status, 401 | 403) && text.contains(DATADOME_SCRIPT) {
         return Some(DATADOME_BLOCK);
     }
+    if is_duckduckgo_challenge(&text) {
+        return Some(DUCKDUCKGO_CHALLENGE);
+    }
     detect_disguised_gate(&text)
+}
+// 결과 없이 문제 양식이나 검사 스크립트의 태그만 있는 페이지 (소문자 본문)
+pub(super) fn is_duckduckgo_challenge(text: &str) -> bool {
+    ANOMALY_TAG.is_match(text) && !text.contains("result__a")
 }
 // 정상 상태 코드로 온 관문. 비싼 본문 변환은 표지 문자열이 있을 때만 한다.
 fn detect_disguised_gate(text: &str) -> Option<&'static str> {
@@ -296,6 +306,21 @@ mod tests {
             detect_challenge(401, &HeaderMap::new(), datadome),
             Some(DATADOME_BLOCK)
         );
+    }
+
+    #[test]
+    fn detects_the_duckduckgo_challenge() {
+        // 2026-12-24 응답에서 줄인 본문
+        let page = b"<form id=\"challenge-form\" action=\"//duckduckgo.com/anomaly.js?sv=html&cc=sre\" method=\"POST\"><p>Unfortunately, bots use DuckDuckGo too.</p><input type=\"checkbox\" name=\"image-check_1\"></form>";
+        assert_eq!(
+            detect_challenge(202, &HeaderMap::new(), page),
+            Some(DUCKDUCKGO_CHALLENGE)
+        );
+        let article = b"<p>The form has id=\"challenge-form\" and posts to anomaly.js</p><pre>&lt;form id=\"challenge-form\" action=\"//duckduckgo.com/anomaly.js\"&gt;</pre>";
+        let results = b"<script src=\"/anomaly.js\"></script><a class=\"result__a\" href=\"https://a.test/\">hit</a>";
+        for ordinary in [article.as_slice(), results.as_slice()] {
+            assert_eq!(detect_challenge(200, &HeaderMap::new(), ordinary), None);
+        }
     }
 
     #[test]

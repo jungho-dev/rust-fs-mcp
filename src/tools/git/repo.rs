@@ -391,6 +391,8 @@ pub(super) struct Repository {
     // Git directory of a work tree that core.worktree or GIT_WORK_TREE puts elsewhere.
     // From inside such a tree git opens another repository, or none.
     pub(super) detached_git_dir: Option<String>,
+    // Found by the walk: no discovery variables, no repository extensions.
+    pub(super) is_plain: bool,
 }
 // Folder where a plain git command answers for the repository.
 pub(super) fn open_repo(args: &Value) -> Result<PathBuf, String> {
@@ -417,6 +419,7 @@ pub(super) fn locate_repo(args: &Value) -> Result<Repository, String> {
             folder: path,
             worktree,
             detached_git_dir: None,
+            is_plain: true,
         });
     }
     let locate = git_args(&["rev-parse", "--show-toplevel", "--absolute-git-dir"]);
@@ -456,6 +459,7 @@ pub(super) fn locate_repo(args: &Value) -> Result<Repository, String> {
         folder: path,
         worktree,
         detached_git_dir: (!leads_back).then(|| git_dir.to_string()),
+        is_plain: false,
     })
 }
 // 3. Argument readers ---------------------------------------------------------

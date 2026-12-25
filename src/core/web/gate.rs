@@ -4,11 +4,12 @@
 //! Loopback filtering proxy that a started browser is bound to. Every connection of the page goes
 //! through the same SSRF check as http_fetch and is dialed to the checked address, so scripts of a
 //! public page reach neither private hosts nor this computer. A closed gate refuses everything.
-//! A host known to drop connections is refused at once (dial), so it does not hold up the page.
+//! A host known to drop connections is refused at once (dial), so it does not hold up the page,
+//! unless the gate was opened in a redial scope.
 //!
 
-use super::dial::DIALER;
-use super::http::{UrlParts, resolve_and_check};
+use super::dial::{DIALER, DialTerms, enter_redial_scope, is_redial_scope};
+use super::http::{FetchOptions, UrlParts, resolve_and_check};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -54,9 +55,10 @@ impl Gate {
             .port();
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stopping);
+        let is_redial = is_redial_scope();
         let acceptor = thread::Builder::new()
             .name("web-gate".to_string())
-            .spawn(move || accept_clients(&listener, reach, &stop_flag))
+            .spawn(move || accept_clients(&listener, reach, is_redial, &stop_flag))
             .map_err(|error| format!("filter proxy could not start: {error}"))?;
         Ok(Self {
             port,
@@ -83,7 +85,7 @@ impl Drop for Gate {
 }
 
 // 3. Connections --------------------------------------------------------------
-fn accept_clients(listener: &TcpListener, reach: Reach, stopping: &AtomicBool) {
+fn accept_clients(listener: &TcpListener, reach: Reach, is_redial: bool, stopping: &AtomicBool) {
     for client in listener.incoming() {
         if stopping.load(Ordering::Relaxed) {
             return;
@@ -93,7 +95,10 @@ fn accept_clients(listener: &TcpListener, reach: Reach, stopping: &AtomicBool) {
         };
         let served = thread::Builder::new()
             .name("web-gate-link".to_string())
-            .spawn(move || serve_client(client, reach));
+            .spawn(move || {
+                let _redial = enter_redial_scope(is_redial);
+                serve_client(client, reach);
+            });
         if let Err(error) = served {
             eprintln!("[rust-fs-mcp] web filter proxy dropped a connection: {error}");
         }
@@ -157,8 +162,9 @@ fn open_route(head: &str, reach: Reach) -> Result<(TcpStream, Option<String>), S
     }
 
     // 2) 검사한 주소로만 연결
+    let terms = DialTerms::from(&FetchOptions::default());
     let server = DIALER
-        .connect_host(&parts.host, parts.port, &addrs, false)
+        .connect_host(&parts.host, parts.port, &addrs, terms)
         .map_err(|reason| format!("no address of {target} answered: {reason}"))?;
     if tunnel {
         return Ok((server, None));
@@ -216,6 +222,7 @@ fn relay(mut source: TcpStream, mut sink: TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::web::dial::{enter_redial_scope, remember_drop};
     use crate::core::web::http::serve_loopback_http;
 
     fn ask(gate: &Gate, request: &str) -> String {
@@ -284,6 +291,25 @@ mod tests {
         );
         assert!(answer.ends_with("hello"), "{answer}");
         assert_eq!(server.join().unwrap(), 1);
+    }
+    #[test]
+    fn gate_threads_keep_the_redial_scope() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        remember_drop(addr);
+        for (is_redial, status) in [(false, 403), (true, 200)] {
+            let _redial = enter_redial_scope(is_redial);
+            let gate = Gate::open(Reach::Open {
+                private: false,
+                loopback: true,
+            })
+            .unwrap();
+            let answer = ask(&gate, &format!("CONNECT {addr} HTTP/1.1\r\n\r\n"));
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}")),
+                "{answer}"
+            );
+        }
     }
     #[test]
     fn reach_follows_the_page_network() {

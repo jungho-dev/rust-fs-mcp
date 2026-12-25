@@ -16,7 +16,7 @@ rust-fs-mcp/
 │   │   │   └── stdio_tests.rs : exit after stdin closes, array calls, and memory of large lines
 │   │   └── catalog/
 │   │       ├── mod.rs : tool catalog gateway
-│   │       └── tools.rs : tool names, titles, input schemas, published schemas without rarely sent keys, annotations, always-load set minus [tools] defer, proc-list on Windows only, sqlite-query always listed, mysql-query and redis-command listed only when configured
+│   │       └── tools.rs : tool names, titles, one short description per tool, input schemas, published schemas without rarely sent keys, annotations, always-load set minus [tools] defer, proc-list on Windows only, sqlite-query always listed, mysql-query and redis-command listed only when configured
 │   ├── tools/
 │   │   ├── mod.rs : tool-name dispatcher, legacy module aliases
 │   │   ├── args/
@@ -49,7 +49,8 @@ rust-fs-mcp/
 │   │   ├── git/
 │   │   │   ├── mod.rs : git domain gateway
 │   │   │   ├── repo.rs : git CLI runner, ancestor-walk toplevel resolution with rev-parse fallback, detached work trees read-only
-│   │   │   ├── scope.rs : names read from the requested folder, pathspecs
+│   │   │   ├── scope.rs : names read from the requested folder, pathspecs, turns of calls that change one work tree
+│   │   │   ├── snapshot.rs : index listing and HEAD commit read from the git folder without a git run, git asked for every other shape
 │   │   │   ├── worktree.rs : git-status, git-add
 │   │   │   ├── commit.rs : git-commit, git-amend, message checks, messagePath without its BOM
 │   │   │   ├── content.rs : git output that carries file contents, UTF-8 or EUC-KR/CP949 decoding per file
@@ -58,6 +59,7 @@ rust-fs-mcp/
 │   │   │   ├── mod.rs : web domain gateway, shared field readers
 │   │   │   ├── search.rs : web-search, engine choice, page reads for fetchTop
 │   │   │   ├── fetch.rs : web-fetch, fallback and page completion, notes on nearly empty pages, cached text for offset
+│   │   │   ├── pdf.rs : text of a fetched PDF through pdftotext, from a temporary file deleted afterwards, shared with web-search and file-read, removal of files a killed server left
 │   │   │   ├── extract.rs : web-extract
 │   │   │   └── download.rs : download-to-file, removal of temporary files a killed server left
 │   │   ├── sys/
@@ -88,6 +90,9 @@ rust-fs-mcp/
 │       │   ├── args_ref.rs : args_path argument indirection
 │       │   ├── batch.rs : batch runners, worker pool, batch result format
 │       │   ├── budget.rs : one deadline and cancel flag for database waits
+│       │   ├── budget/
+│       │   │   ├── loopback.rs : test-only accept for fake servers, ends by itself when a client never connects or goes silent
+│       │   │   └── stopwatch.rs : test-only clock for end-on-time checks, widens a limit by the delay of a busy machine
 │       │   ├── cancel.rs : tools/call cancel registry, per-thread cancel scope
 │       │   └── response.rs : RawResult, response envelope, per-host output budget
 │       ├── config/
@@ -123,7 +128,7 @@ rust-fs-mcp/
 │       ├── text/
 │       │   ├── mod.rs : text layer gateway
 │       │   ├── diff.rs : shared unified-diff engine (similar), CRLF folding, edit-span diff for large replace previews
-│       │   └── encoding.rs : UTF-16 and EUC-KR/CP949 decode and re-encode
+│       │   └── encoding.rs : UTF-16 and EUC-KR/CP949 decode and re-encode, test that tells text with NUL bytes from binary
 │       └── web/
 │           ├── mod.rs : web layer gateway
 │           ├── browser.rs : short headless run of an installed Chromium-based browser with an empty profile
@@ -152,6 +157,7 @@ rust-fs-mcp/
 │   ├── web_runtime.rs : web tools of the real binary against loopback servers, profile headers, SSRF rejection, unreadable and login pages, failed downloads
 │   ├── sqlite_query.rs : sqlite-query against real database files, transactions, lock waits, cancel, read-only and row limits
 │   ├── performance.rs : ignored local timing workload
+│   ├── support/disk_watch.rs : disk counterpart of stopwatch.rs, measures how long the disk held a file step up
 │   └── fixtures/web-search/ : saved Yandex and Seznam result pages for the parser tests
 ├── bench/
 │   └── results/ : benchmark result snapshots

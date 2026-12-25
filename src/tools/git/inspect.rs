@@ -113,23 +113,27 @@ pub fn handle_git_show(args: &Value) -> RawResult {
         objects.push("HEAD".to_string());
     }
     // object 문자열에 섞여 온 " --stat" 플래그는 stat 필드로 승격하고 rev만 남긴다.
+    // `rev:path`, `:/text`, `@{date}`, `^{/text}` 의 공백은 이름의 일부다.
     let mut stat_flag = bool_field(args, "stat", false);
     for object in objects.iter_mut() {
         if !object.trim().contains(char::is_whitespace) {
             continue;
         }
-        let mut parts = object.split_whitespace();
-        let head = parts.next().unwrap_or("").to_string();
-        for extra in parts {
-            if extra == "--stat" {
-                stat_flag = true;
-            } else {
-                return RawResult::error(format!(
-                    "unsupported token '{extra}' in object '{object}'; pass options via schema fields (stat, format, filePath)"
-                ));
-            }
+        let mut name = object.trim();
+        while let Some(rest) = name.strip_suffix("--stat")
+            && rest.ends_with(char::is_whitespace)
+        {
+            stat_flag = true;
+            name = rest.trim_end();
         }
-        *object = head;
+        let mut parts = name.split_whitespace();
+        let takes_spaces = parts.next().is_some_and(|head| head.contains([':', '{']));
+        if let Some(extra) = parts.find(|part| !takes_spaces || part.starts_with("--")) {
+            return RawResult::error(format!(
+                "unsupported token '{extra}' in object '{object}'; pass options via schema fields (stat, format, filePath)"
+            ));
+        }
+        *object = name.to_string();
     }
     // 선행 '-' object는 git이 옵션(--output 등)으로 해석해 임의 파일 쓰기가 되므로 거부.
     for object in &objects {
@@ -239,6 +243,28 @@ mod tests {
     fn git_show_rejects_unknown_token_in_object() {
         let result = handle_git_show(&json!({ "object": "HEAD --patch" }));
         assert!(result.is_error, "{result:?}");
+    }
+    #[test]
+    fn git_show_keeps_the_spaces_of_an_object_name() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-show-spaces");
+        let root = dir.display().to_string();
+        std::fs::write(dir.join("새  문서 - 1.txt"), "body\n").unwrap();
+        run_git(&dir, &git_args(&["add", "."])).unwrap();
+        run_git(&dir, &git_args(&["commit", "-qm", "test: spaced subject"])).unwrap();
+        for (object, part) in [
+            ("HEAD:새  문서 - 1.txt", "body"),
+            (":/test: spaced", "test: spaced subject"),
+            ("HEAD^{/spaced subject} --stat", "1 file changed"),
+        ] {
+            let shown = handle_git_show(&json!({ "path": root, "object": object }));
+            assert!(!shown.is_error, "{shown:?}");
+            assert!(text_of(&shown).contains(part), "{object}: {shown:?}");
+        }
+        for object in ["HEAD:base.txt --patch", "HEAD HEAD~1"] {
+            let refused = handle_git_show(&json!({ "path": root, "object": object }));
+            assert!(text_of(&refused).contains("unsupported token"), "{object}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn git_show_rejects_option_like_object() {

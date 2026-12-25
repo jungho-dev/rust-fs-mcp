@@ -7,7 +7,8 @@
 
 use super::shared::{
     FileStamp, LOCK_WAIT, NOT_TEXT, Swap, Target, adapt_eol, detect_dominant_eol,
-    ensure_parent_dir, hash_name, lock_targets, swap_for, write_touched,
+    ensure_parent_dir, has_name, hash_name, lock_targets, open_regular_file, replace_name,
+    swap_for, write_touched,
 };
 use crate::core::batch::{create_batch_response, run_batch_mutation};
 use crate::core::config::target_path;
@@ -122,18 +123,25 @@ fn write_item(item: &Value) -> RawResult {
             }
             RawResult::structured(text, structured)
         }
+        Err(_) if target.real.is_dir() => {
+            RawResult::error(format!("Path is a directory: {}", path.display()))
+        }
         Err(error) => RawResult::error(format!("Failed to write {}: {error}", path.display())),
     }
 }
 // 교체로 바뀌는 인코딩과 줄 끝 (새 파일, 빈 내용, 바이너리는 None)
 fn describe_conversion(path: &Path, content: &str) -> Option<String> {
     // 1. 원본
-    let metadata = fs::metadata(path).ok()?;
-    let is_comparable = metadata.is_file() && (1..=COMPARE_MAX_BYTES).contains(&metadata.len());
-    if !is_comparable || content.is_empty() {
+    if content.is_empty() {
         return None;
     }
-    let before = fs::read(path).ok()?;
+    let (mut file, metadata) = open_regular_file(path).ok()?;
+    let is_comparable = metadata.is_file() && (1..=COMPARE_MAX_BYTES).contains(&metadata.len());
+    if !is_comparable {
+        return None;
+    }
+    let mut before = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut before).ok()?;
     let has_nul = before[..before.len().min(BINARY_PROBE_BYTES)].contains(&0);
     if has_nul && !looks_utf16_prefix(&before) {
         return None;
@@ -319,8 +327,9 @@ pub(super) fn commit_file(
 
     // 4. 이름 하나를 한 번에 바꾼다
     if swap == Swap::Rename
+        && let Some((file, _)) = &current
         && let Some(source) = copy.as_mut().or(staged.as_mut())
-        && fs::rename(&source.path, name_on_disk(path)).is_ok()
+        && replace_name(&source.path, &name_on_disk(path, file)).is_ok()
     {
         source.keep = true;
         return Ok(());
@@ -362,7 +371,10 @@ fn stage_copy(
     Ok(Some(copy))
 }
 // 요청 표기와 다른 디스크의 이름 (대소문자, 8.3 짧은 이름)
-fn name_on_disk(path: &Path) -> PathBuf {
+fn name_on_disk(path: &Path, current: &File) -> PathBuf {
+    if path.file_name().is_some_and(|name| has_name(current, name)) {
+        return path.to_path_buf();
+    }
     let resolved = fs::canonicalize(path).ok();
     let folder = path
         .parent()
@@ -1178,6 +1190,33 @@ mod tests {
                 assert_eq!(seen, old, "{tool}, stream {stream}");
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_name_of_any_length_is_replaced() {
+        let dir = make_temp_dir("rust-fs-mcp-commit-names");
+        for length in 1..=17 {
+            let path = dir.join("가".repeat(length));
+            std::fs::write(&path, "old").unwrap();
+            commit_file(&path, b"new", None).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new", "{length}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), length);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn writing_to_a_folder_says_so() {
+        let dir = make_temp_dir("rust-fs-mcp-write-folder");
+        let folder = dir.join("sub");
+        std::fs::create_dir_all(&folder).unwrap();
+        for mode in ["rewrite", "append"] {
+            let path = folder.display().to_string();
+            let result = write_items(json!([{ "path": path, "content": "x", "mode": mode }]));
+            let text = result.content[0]["text"].as_str().unwrap();
+            assert!(result.is_error, "{text}");
+            assert!(text.contains("Path is a directory: "), "{text}");
+        }
+        assert!(temp_files(&dir).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

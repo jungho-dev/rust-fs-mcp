@@ -1,7 +1,7 @@
 //! tools.rs
 //! protocol::catalog::tools
 //!
-//! Single source of truth for the public tool catalog (name, title, annotation, JSON input schema) exposed by tools/list.
+//! Single source of truth for the public tool catalog (name, title, description, annotation, JSON input schema) exposed by tools/list.
 //! Caches the fixed full catalog in OnceLock.
 //! Marks the fixed always-load tool set with _meta {"anthropic/alwaysLoad": true} so
 //! schema-deferring hosts expose those tools upfront; config.toml `[tools] defer` takes names out of that set.
@@ -122,6 +122,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-read",
             "Read Files",
+            "Read whole files: text (UTF-8, UTF-16, EUC-KR), images, and PDF text. Put every file of one step in paths[]; one call replaces a chain of shell cat commands. A cut item ends with next: offset=N to continue.",
             read_schema(),
             true,
             None,
@@ -130,6 +131,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-read-line-range",
             "Read Line Ranges",
+            "Read line ranges or the last lines of files, each line numbered. items[] takes many ranges and many files in one call, so it replaces chained shell sed -n, head, and tail.",
             line_range_schema(),
             true,
             None,
@@ -138,6 +140,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-write",
             "Write Files",
+            "Create, overwrite, or append to files. No prior read, no shell quoting or heredoc; content_path takes a long body from a file.",
             write_schema(),
             false,
             Some(true),
@@ -146,6 +149,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "dir-create",
             "Create Directories",
+            "Create directories, parents included.",
             dir_create_schema(),
             false,
             Some(false),
@@ -154,6 +158,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "dir-list",
             "List Directories",
+            "List directory trees to a chosen depth, like ls or tree. Skips node_modules, target, and .git.",
             dir_list_schema(),
             true,
             None,
@@ -162,6 +167,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-copy",
             "Copy Paths",
+            "Copy files or directories.",
             copy_schema(),
             false,
             Some(false),
@@ -170,6 +176,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-move",
             "Move Paths",
+            "Move or rename files or directories.",
             move_schema(),
             false,
             Some(true),
@@ -178,6 +185,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-remove",
             "Remove Paths",
+            "Delete files or directories.",
             remove_schema(),
             false,
             Some(true),
@@ -186,6 +194,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "fs-search",
             "Search File Contents",
+            "Search file contents with ripgrep regex; hidden, gitignored, node_modules, and target files are skipped by default. items[] runs many patterns and folders in one call with numbered context lines, replacing chained rg and grep.",
             search_regex_schema(),
             true,
             None,
@@ -194,6 +203,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-find",
             "Find Paths",
+            "Find files and folders by name, glob, type, size, or mtime, like fd: hidden, gitignored, node_modules, target, and .git entries are skipped by default (includeHidden, respectGitignore, noDefaultExcludes). lines and details add metadata.",
             path_find_schema(),
             true,
             None,
@@ -202,6 +212,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-stat",
             "Path Metadata",
+            "Check that paths exist and get size, time, line count, line endings, encoding, or SHA-256, like ls -l, wc -l, and sha256sum. allowMissing makes a missing path no error.",
             infos_schema(),
             true,
             None,
@@ -210,6 +221,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-edit",
             "Replace Text Blocks",
+            "Replace exact text blocks in files; items[] applies many edits in one call. An item whose old_string does not match the expected count changes nothing, but the other items are still applied.",
             edit_schema(),
             false,
             Some(true),
@@ -218,6 +230,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-edit-lines",
             "Edit File Lines",
+            "Replace, insert, or delete lines by line number. Items on one file apply in order, each to the result of the one before, so list them bottom-up.",
             edit_lines_schema(),
             false,
             Some(true),
@@ -226,6 +239,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-replace",
             "Replace by Pattern",
+            "Find and replace in many files by regex, literal, or syntax pattern, like sed or sd, with a match-count guard and dryRun diff. A failed item check writes nothing; a failed disk write can leave earlier files written.",
             replace_schema(),
             false,
             Some(true),
@@ -234,6 +248,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-diff",
             "Compare Files",
+            "Compare two files, or a file with given text, as a unified diff.",
             file_diff_schema(),
             true,
             None,
@@ -242,6 +257,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-add",
             "Stage Git Files",
+            "Stage changes. Without paths[], every change below path is staged, untracked files included; name the files in paths[] to stage only those.",
             git_add_schema(),
             false,
             Some(true),
@@ -250,6 +266,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-amend",
             "Amend Git Commit",
+            "Amend the last commit; without a message the old one stays.",
             git_amend_schema(),
             false,
             Some(true),
@@ -258,6 +275,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-commit",
             "Create Git Commit",
+            "Create a commit; filesToStage commits only those files.",
             git_commit_schema(),
             false,
             Some(true),
@@ -266,6 +284,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-diff",
             "Show Git Diff",
+            "Show working tree, staged, or revision diffs.",
             git_diff_schema(),
             true,
             None,
@@ -274,6 +293,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-show",
             "Show Git Objects",
+            "Show commits or file content at a revision; stat returns a summary.",
             git_show_schema(),
             true,
             None,
@@ -282,6 +302,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-status",
             "Show Git Status",
+            "Show working tree status, staging, and conflicts.",
             git_status_schema(),
             true,
             None,
@@ -290,6 +311,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "web-search",
             "Search the Web",
+            "Search the web and return title, URL, and snippet. queries[] runs several searches at once; fetchTop also returns the text of the top hits.",
             web_search_schema(),
             true,
             None,
@@ -298,6 +320,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "web-fetch",
             "Fetch URLs",
+            "Fetch web pages as markdown, text, links, or HTML; a headless browser runs only as a fallback, when config.toml sets [web] browser = true. A cut body ends with next offset=N to continue.",
             web_fetch_schema(),
             true,
             None,
@@ -306,6 +329,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "web-extract",
             "Extract HTML Content",
+            "Convert HTML already at hand (text or local file) into markdown, text, or links, without network.",
             web_extract_schema(),
             true,
             None,
@@ -314,6 +338,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "download-to-file",
             "Download Files",
+            "Download URLs to local files; a partial download never reaches the destination.",
             download_schema(),
             false,
             Some(true),
@@ -324,6 +349,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tools.push(tool(
             "proc-list",
             "List Processes",
+            "List running Windows processes with PID and memory, filtered by name glob or PID, like tasklist.",
             proc_list_schema(),
             true,
             None,
@@ -333,6 +359,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
     tools.push(tool(
         "sqlite-query",
         "Run SQLite SQL",
+        "Run SQL on a local SQLite file, rows as JSON lines. Writes apply at once; readOnly opens it read-only, transaction rolls everything back on an error.",
         sqlite_query_schema(),
         false,
         Some(true),
@@ -342,6 +369,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tools.push(tool(
             "mysql-query",
             "Query MySQL",
+            "Run one read-only SQL statement on the configured MySQL server.",
             mysql_query_schema(),
             true,
             None,
@@ -352,6 +380,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tools.push(tool(
             "redis-command",
             "Run Redis Commands",
+            "Run Redis commands, given as argv arrays, on a server from config.toml. Writes apply at once; scanAll repeats SCAN up to maxItems, so a returned cursor other than 0 means more keys remain.",
             redis_command_schema(),
             false,
             Some(true),
@@ -426,6 +455,7 @@ fn trim_schema(schema: &mut Value) {
 fn tool(
     name: &str,
     title: &str,
+    description: &str,
     input_schema: Value,
     read_only: bool,
     destructive: Option<bool>,
@@ -443,6 +473,7 @@ fn tool(
     json!({
       "name": name,
       "title": title,
+      "description": description,
       "inputSchema": input_schema,
       "annotations": annotations
     })
@@ -1308,6 +1339,16 @@ mod tests {
         assert_eq!(rules["respectGitignore"]["default"], true);
         assert_eq!(rules["contextLines"]["default"], 2);
         assert!(rules["literal"]["default"].is_null());
+    }
+    // 설명 없는 도구는 클라이언트 모델이 셸로 대신함
+    #[test]
+    fn every_tool_carries_a_short_description() {
+        let tools = publish_catalog(build_tool_catalog(true, true), &[]);
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            let length = tool["description"].as_str().map_or(0, str::len);
+            assert!((10..=260).contains(&length), "{name} {length}");
+        }
     }
     #[test]
     fn deferred_names_leave_the_upfront_set_only() {

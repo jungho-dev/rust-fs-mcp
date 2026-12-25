@@ -76,7 +76,7 @@ fn run_edits(items: &[Value], kind: EditKind) -> Vec<BatchItem> {
         }
     }
 
-    // 2. 묶을 항목이 없거나 본문 파일이 편집 대상이면 항목별 순서대로
+    // 2. 묶을 항목이 없거나, 본문 파일이 편집 대상이거나, 한 파일을 여러 표기로 부르면 항목별 순서대로
     let payloads: Vec<String> = items
         .iter()
         .flat_map(|item| {
@@ -86,12 +86,17 @@ fn run_edits(items: &[Value], kind: EditKind) -> Vec<BatchItem> {
                 .map(canonical_key)
         })
         .collect();
-    let feeds_target = !payloads.is_empty()
-        && groups
-            .iter()
-            .filter_map(|(path, _)| path.as_deref())
-            .any(|path| payloads.contains(&canonical_key(&path.to_string_lossy())));
-    if groups.len() == items.len() || feeds_target {
+    let has_groups = groups.len() < items.len();
+    let targets: Vec<String> = groups
+        .iter()
+        .filter(|_| has_groups && (groups.len() > 1 || !payloads.is_empty()))
+        .filter_map(|(path, _)| path.as_deref())
+        .map(|path| canonical_key(&path.to_string_lossy()))
+        .collect();
+    let feeds_target = targets.iter().any(|target| payloads.contains(target));
+    // 대소문자나 링크만 다른 같은 파일은 묶으면 요청 순서가 뒤바뀐다
+    let is_aliased = (1..targets.len()).any(|index| targets[..index].contains(&targets[index]));
+    if !has_groups || feeds_target || is_aliased {
         return match kind {
             EditKind::Block => run_batch_mutation(items, edit_touched, edit_item),
             EditKind::Lines => run_batch_mutation(items, edit_lines_touched, edit_lines_item),
@@ -1545,6 +1550,28 @@ mod tests {
             "file_path": display, "start_line": 1, "replacement": "X"
         }));
         assert!(refused.is_error, "{refused:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn same_file_in_another_letter_case_keeps_the_edit_order() {
+        let dir = make_temp_dir("rust-fs-mcp-edit-case");
+        let path = dir.join("Sample.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let plain = path.display().to_string();
+        let lower = dir.join("sample.txt").display().to_string();
+        let result = handle_file_edit(&json!({ "items": [
+            { "file_path": plain, "old_string": "one", "new_string": "two" },
+            { "file_path": lower, "old_string": "two", "new_string": "three" },
+            { "file_path": plain, "old_string": "three", "new_string": "four" }
+        ] }));
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(
+            result.structured.as_ref().unwrap()["failedCount"],
+            0,
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "four\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1432,6 +1432,45 @@ fn korean_patterns_match_euc_kr_lines() {
 }
 
 #[test]
+fn symbol_and_hanja_lines_follow_the_file_encoding() {
+    let dir = temp_dir("rust-fs-mcp-note-ruler");
+    let ruler = format!("/* {} */", "─".repeat(25));
+    let source = format!("{ruler}\n// 주문 목록 조회 화면\n// 大韓民國 needle\n{ruler}\n");
+    let gap = format!("{ruler}\n// 주문 목록\n\0\0\0\0needle\n{ruler}\n");
+    write_tree(
+        &dir,
+        &[
+            ("gap.c", &encoding_rs::EUC_KR.encode(&gap).0),
+            ("latin.txt", b"caf\xE9\xE9 needle\n"),
+            ("legacy.c", &encoding_rs::EUC_KR.encode(&source).0),
+        ],
+    );
+    let heading = dir.display().to_string().replace('\\', "/");
+    let around = regex_item(&json!({
+        "path": dir.display().to_string(), "pattern": "needle", "contextLines": 1
+    }));
+    let text = around.content[0]["text"].as_str().unwrap();
+    assert_eq!(
+        text.replace('\\', "/"),
+        format!(
+            "{heading}/gap.c\n2-// 주문 목록\n3: needle\n4-{ruler}\n{heading}/latin.txt\n1:caf\u{FFFD}\u{FFFD} needle\n{heading}/legacy.c\n2-// 주문 목록 조회 화면\n3:// 大韓民國 needle\n4-{ruler}"
+        )
+    );
+    // 화면에 보이는 기호와 한자로도 검색
+    for multiline in [false, true] {
+        let item = json!({ "pattern": "大韓|─{25}", "multiline": multiline });
+        assert_eq!(
+            note_search(&dir, item).1,
+            format!(
+                "{heading}/gap.c\n1:{ruler}\n4:{ruler}\n{heading}/legacy.c\n1:{ruler}\n3:// 大韓民國 needle\n4:{ruler}"
+            ),
+            "{multiline}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn korean_utf8_text_survives_every_chunk_offset() {
     let dir = temp_dir("rust-fs-mcp-note-chunk");
     for shift in 0..6 {
@@ -1561,7 +1600,8 @@ fn matches_keep_one_line_for_what_was_not_searched() {
     let late_nul = [
         b"needle\n".as_slice(),
         &b"text\n".repeat(4_000),
-        b"\0needle\n",
+        &b"\0\x01\x02\x03".repeat(100),
+        b"needle\n",
     ]
     .concat();
     write_tree(
@@ -1579,6 +1619,98 @@ fn matches_keep_one_line_for_what_was_not_searched() {
     let (is_error, text) = note_search(&dir.join("pic.png"), json!({ "pattern": "needle" }));
     assert!(!is_error, "{text}");
     assert_eq!(text, "[not searched: 1 binary file (pic.png)]");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// 전원 차단 뒤 JSONL 로그에 남은 NUL 구간
+#[test]
+fn text_after_a_nul_gap_is_searched_with_its_line_numbers() {
+    let dir = temp_dir("rust-fs-mcp-nul-gap");
+    let row = "{\"display\":\"한글 줄\"}\n".repeat(700);
+    // 사용자가 친 U+FFFD 와 제어 문자 하나는 글
+    let after = "needle 한글\n{\"display\":\"현재 `\u{FFFD}` 처럼 \u{1}\"}\n";
+    let late = [row.as_bytes(), &[0; 916], after.as_bytes()].concat();
+    // 판정 폭보다 긴 줄 안에서 글자를 자른 NUL 구간
+    let words = "한글 줄 ".repeat(9_000);
+    let long = [
+        words.as_bytes(),
+        &"한".as_bytes()[..2],
+        &[0; 500],
+        words.as_bytes(),
+        b"\nneedle\n",
+    ]
+    .concat();
+    let wide = [row.as_bytes(), &[0; 200_000], b"needle\n"].concat();
+    let korean = [EUC_KR_HANGUL, b" old\n\0\0\0needle ", EUC_KR_HANGUL, b"\n"].concat();
+    write_tree(
+        &dir,
+        &[
+            ("early.log", b"start line\n\0\0\0\0needle\n"),
+            ("euc.log", &korean),
+            ("late.jsonl", &late),
+            ("long.jsonl", &long),
+            ("wide.jsonl", &wide),
+        ],
+    );
+    let heading = dir.display().to_string().replace('\\', "/");
+    for multiline in [false, true] {
+        let item = json!({ "pattern": "needle", "multiline": multiline });
+        assert_eq!(
+            note_search(&dir, item).1,
+            format!(
+                "{heading}/early.log\n2: needle\n{heading}/euc.log\n2: needle 한글\n{heading}/late.jsonl\n701: needle 한글\n{heading}/long.jsonl\n2:needle\n{heading}/wide.jsonl\n701: needle"
+            ),
+            "{multiline}"
+        );
+    }
+    let (_, text) = note_search(&dir, json!({ "pattern": "needle 한글" }));
+    assert_eq!(text.matches(": needle 한글").count(), 2, "{text}");
+
+    // 글자 사이마다 NUL 이거나 제어 문자가 많으면 이진
+    std::fs::remove_file(dir.join("long.jsonl")).unwrap();
+    let bytes: Vec<u8> = (0..=255).cycle().take(4_096).collect();
+    // 짧은 글 머리 뒤로 줄 바꿈 없는 이진
+    let packed: Vec<u8> = b"needle\n\0"
+        .iter()
+        .copied()
+        .chain((0x80..=0xFF).cycle().take(70_000))
+        .collect();
+    write_tree(
+        &dir,
+        &[
+            ("early.log", b"\0n\0e\0e\0d\0l\0e\0\0\0"),
+            ("euc.log", b"needle\n\0\x01\x02\n"),
+            (
+                "late.jsonl",
+                &[row.as_bytes(), &bytes, b"\nneedle\n"].concat(),
+            ),
+            ("wide.jsonl", &packed),
+        ],
+    );
+    let (_, text) = note_search(&dir, json!({ "pattern": "needle" }));
+    assert_eq!(
+        text,
+        "[not searched: 3 binary files (early.log, euc.log +1 more); text after a NUL byte (late.jsonl)]"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_late_nul_gap_in_euc_kr_text_is_found_by_its_raw_position() {
+    let dir = temp_dir("rust-fs-mcp-nul-gap-late");
+    let row = encoding_rs::EUC_KR.encode("한글로 쓴 기록 한 줄\n").0;
+    let after = encoding_rs::EUC_KR.encode("찾을 줄 needle\n").0;
+    let late = [&row.repeat(12_000), [0u8; 900].as_slice(), &after].concat();
+    write_tree(&dir, &[("late.log", &late)]);
+    let heading = dir.display().to_string().replace('\\', "/");
+    for (pattern, multiline) in [("needle", false), ("찾을 줄", false), ("찾을 줄", true)] {
+        let item = json!({ "pattern": pattern, "multiline": multiline });
+        assert_eq!(
+            note_search(&dir, item).1,
+            format!("{heading}/late.log\n12001: 찾을 줄 needle"),
+            "{pattern} {multiline}"
+        );
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

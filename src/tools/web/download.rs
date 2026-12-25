@@ -11,8 +11,8 @@ use crate::core::cancel::current_cancel_flag;
 use crate::core::config::{canonical_key, target_path};
 use crate::core::response::RawResult;
 use crate::core::web::{
-    DEFAULT_TIMEOUT_MS, FetchMeta, FetchOptions, MAX_ALLOWED_BYTES, http_fetch_to_writer,
-    sanitize_detail,
+    DEFAULT_TIMEOUT_MS, FetchMeta, FetchOptions, MAX_ALLOWED_BYTES, enter_redial_scope,
+    http_fetch_to_writer, sanitize_detail,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -25,12 +25,15 @@ use std::time::{Duration, Instant};
 
 // No default cap below the hard ceiling: an omitted maxBytes downloads up to MAX_ALLOWED_BYTES.
 const DOWNLOAD_DEFAULT_MAX_BYTES: u64 = MAX_ALLOWED_BYTES;
+// 임시 파일 이름의 앞부분과 확장자
+const TEMP_NAME: (&str, &str) = (".download-", ".tmp");
 // 목적지 확인·게시 직렬화
 static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
-// 디렉터리별 마지막 고아 임시 파일 정리 시각
-static SWEPT_DIRS: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+// 디렉터리와 이름 앞부분별 마지막 고아 임시 파일 정리 시각
+type SweepKey = (PathBuf, &'static str);
+static SWEPT_DIRS: Mutex<BTreeMap<SweepKey, Instant>> = Mutex::new(BTreeMap::new());
 // 고아 판정 나이 겸 디렉터리별 정리 간격
-const ORPHAN_AGE: Duration = Duration::from_secs(600);
+pub(super) const ORPHAN_AGE: Duration = Duration::from_secs(600);
 
 // 1. download-to-file (sandboxed URL -> file) ---------------------------------
 pub fn handle_download_to_file(args: &Value) -> RawResult {
@@ -76,8 +79,8 @@ fn download_one(item: &Value, base_opts: &FetchOptions, allow_private: bool) -> 
     }
     if let Some(value) = opt_u64(item, "timeoutMs") {
         opts.timeout_ms = value;
-        opts.redial = value > DEFAULT_TIMEOUT_MS;
     }
+    let _redial = enter_redial_scope(opts.timeout_ms > DEFAULT_TIMEOUT_MS);
     match fetch_to_target(url, &target, overwrite, &opts, allow_private) {
         Ok(meta) => RawResult::structured(
             format!(
@@ -181,7 +184,7 @@ impl Drop for DownloadTemp {
 // 파일 잠금은 다른 서버의 고아 정리에 살아 있는 다운로드임을 알린다.
 fn create_download_temp(target: &Path) -> Result<(DownloadTemp, File), String> {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    sweep_orphans(dir, Instant::now());
+    sweep_orphans(dir, TEMP_NAME, Instant::now());
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
@@ -200,13 +203,19 @@ fn create_download_temp(target: &Path) -> Result<(DownloadTemp, File), String> {
     Err("Failed to create temp file: exhausted candidates".to_string())
 }
 // 강제 종료된 서버가 남긴 임시 파일 정리 (디렉터리별 간격마다 1회)
-fn sweep_orphans(dir: &Path, now: Instant) {
+// - 이름은 앞부분, 숫자와 하이픈, 확장자
+pub(super) fn sweep_orphans(
+    dir: &Path,
+    (prefix, suffix): (&'static str, &'static str),
+    now: Instant,
+) {
     let mut swept = SWEPT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
-    let last_sweep = swept.get(dir);
+    let key = (dir.to_path_buf(), prefix);
+    let last_sweep = swept.get(&key);
     if last_sweep.is_some_and(|last| now.saturating_duration_since(*last) < ORPHAN_AGE) {
         return;
     }
-    swept.insert(dir.to_path_buf(), now);
+    swept.insert(key, now);
     drop(swept);
 
     let Ok(entries) = fs::read_dir(dir) else {
@@ -216,8 +225,8 @@ fn sweep_orphans(dir: &Path, now: Instant) {
         let name = entry.file_name();
         let ours = name
             .to_str()
-            .and_then(|name| name.strip_prefix(".download-"))
-            .and_then(|name| name.strip_suffix(".tmp"))
+            .and_then(|name| name.strip_prefix(prefix))
+            .and_then(|name| name.strip_suffix(suffix))
             .is_some_and(|stamp| stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
         if !ours {
             continue;
@@ -226,12 +235,16 @@ fn sweep_orphans(dir: &Path, now: Instant) {
         let stale = modified
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > ORPHAN_AGE);
+        // 여는 것만으로 쓰는 중인 쪽이 막힘
+        if !stale {
+            continue;
+        }
         let path = entry.path();
         let abandoned = fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .is_ok_and(|file| file.try_lock().is_ok());
-        if stale && abandoned {
+        if abandoned {
             let _ = fs::remove_file(&path);
         }
     }
@@ -433,12 +446,12 @@ mod tests {
         };
         let start = Instant::now();
         let first = leave_orphan(1);
-        sweep_orphans(&dir, start);
+        sweep_orphans(&dir, TEMP_NAME, start);
         assert!(!first.exists());
 
         // 간격 안의 다운로드는 훑지 않음
         let second = leave_orphan(2);
-        sweep_orphans(&dir, start + ORPHAN_AGE / 2);
+        sweep_orphans(&dir, TEMP_NAME, start + ORPHAN_AGE / 2);
         assert!(second.exists());
 
         // 간격 뒤 정리, 새 파일과 잠긴 파일은 유지
@@ -447,9 +460,26 @@ mod tests {
         let locked = leave_orphan(4);
         let live = File::open(&locked).unwrap();
         live.try_lock().unwrap();
-        sweep_orphans(&dir, start + ORPHAN_AGE);
+        sweep_orphans(&dir, TEMP_NAME, start + ORPHAN_AGE);
         assert!(!second.exists());
         assert!(fresh.exists() && locked.exists());
+        drop(live);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn sweep_never_locks_a_fresh_file() {
+        let dir = make_download_dir("fresh");
+        let mut live = File::create_new(dir.join(".download-5-0.tmp")).unwrap();
+        let (folder, start) = (dir.clone(), Instant::now());
+        let sweeper = std::thread::spawn(move || {
+            for turn in 1..=2_000 {
+                sweep_orphans(&folder, TEMP_NAME, start + ORPHAN_AGE * turn);
+            }
+        });
+        while !sweeper.is_finished() {
+            io::Write::write_all(&mut live, b"live").unwrap();
+        }
+        sweeper.join().unwrap();
         drop(live);
         fs::remove_dir_all(&dir).unwrap();
     }

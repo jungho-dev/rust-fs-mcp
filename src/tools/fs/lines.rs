@@ -7,7 +7,7 @@
 use super::shared::{OpenFailure, open_regular_file, read_items, usize_field};
 use crate::core::batch::{READ_PLAN, create_batch_response, run_batch_parallel};
 use crate::core::config::describe_nearby;
-use crate::core::encoding::{decode_bytes, decode_line, looks_utf16_prefix};
+use crate::core::encoding::{LineDecoder, decode_bytes, looks_utf16_prefix};
 use crate::core::response::RawResult;
 use crate::tools::args::common::{bool_field, readable_path};
 use serde_json::{Value, json};
@@ -215,6 +215,7 @@ fn read_lines_native(
     let mut raw = Vec::new();
     let mut returned = 0usize;
     let mut legacy = false;
+    let decoder = LineDecoder::for_file(path);
     loop {
         if let Some(line_count) = line_count
             && returned >= line_count
@@ -234,7 +235,7 @@ fn read_lines_native(
                 raw.pop();
             }
         }
-        let (line, is_legacy) = decode_line(&raw);
+        let (line, is_legacy) = decoder.decode(&raw);
         legacy |= is_legacy;
         if returned > 0 {
             body.push('\n');
@@ -447,6 +448,31 @@ mod tests {
             format!("{batch:?}")
                 .contains("tail_lines cannot be combined with start_line or line_count")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn symbol_and_hanja_lines_follow_the_file_encoding() {
+        let dir = make_temp_dir("rust-fs-mcp-lines-legacy");
+        let path = dir.join("legacy.c");
+        let text = "/* ───── */\n// 주문 목록 조회 화면\n// 大韓民國\nint a;\n";
+        let bytes = encoding_rs::EUC_KR.encode(text).0;
+        std::fs::write(&path, &bytes).unwrap();
+        for (start, line) in [(1, "/* ───── */"), (3, "// 大韓民國")] {
+            let item = json!({
+                "path": path.display().to_string(), "start_line": start, "line_count": 1
+            });
+            let read = lines_item(&item, false);
+            assert_eq!(
+                read.content[0]["text"],
+                format!("{}:\n{start}: {line}", path.display())
+            );
+            assert_eq!(read.structured.as_ref().unwrap()["encoding"], "EUC-KR");
+        }
+        // 한글이 없는 파일은 그대로
+        std::fs::write(&path, b"caf\xE9\xE9\n").unwrap();
+        let read = lines_item(&json!({ "path": path.display().to_string() }), false);
+        let shown = read.content[0]["text"].as_str().unwrap();
+        assert!(shown.ends_with("1: caf\u{FFFD}\u{FFFD}"), "{shown}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

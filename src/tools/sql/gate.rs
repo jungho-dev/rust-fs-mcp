@@ -177,16 +177,17 @@ pub(super) fn check_read_only(sql: &str) -> Result<(), String> {
             "NEXT" if next == "VALUE" && word_at(index + 2) == "FOR" => {
                 return Err("NEXT VALUE FOR advances a sequence".to_string());
             }
-            "LOCK" if next == "IN" => {
+            "LOCK" if next == "IN" && word_at(index + 2) == "SHARE" => {
                 return Err("LOCK IN SHARE MODE is a locking read".to_string());
             }
             "ANALYZE" if matches!(lead.as_str(), "EXPLAIN" | "DESCRIBE" | "DESC") => {
                 return Err("EXPLAIN ANALYZE executes the statement; use plain EXPLAIN".to_string());
             }
-            // REPLACE(), INSERT() 함수 호출은 쓰기 아님
+            // REPLACE(), INSERT() 함수 호출과 열 이름 t.update 는 쓰기 아님
             _ if lead == "WITH"
                 && depth == 0
                 && !is_call
+                && (index == 0 || body[index - 1] != SqlToken::Symbol(b'.'))
                 && WRITE_KEYWORDS.contains(&word.as_str()) =>
             {
                 return Err(format!("WITH may only lead a SELECT (found {word})"));
@@ -374,6 +375,8 @@ mod tests {
             "SELECT IS_FREE_LOCK('name'), IS_USED_LOCK('name')",
             "SELECT version_tokens_show(), group_replication_get_write_concurrency()",
             "SELECT keyring_key_store FROM sample_table",
+            "SELECT s.id FROM sample_table s WHERE s.lock IN (1, 3)",
+            "WITH t AS (SELECT * FROM sample_table) SELECT t.update, t.`delete` FROM t",
         ];
         for sql in accepted {
             assert_eq!(check_read_only(sql), Ok(()), "{sql}");
@@ -400,6 +403,14 @@ mod tests {
             (
                 "SELECT * FROM sample_table LOCK IN SHARE MODE",
                 "locking read",
+            ),
+            (
+                "SELECT s.lock IN (1) FROM sample_table s LOCK /* c */ IN\nshare MODE",
+                "locking read",
+            ),
+            (
+                "WITH old AS (SELECT 1 id) DELETE t.* FROM sample_table t",
+                "WITH",
             ),
             ("SELECT SLEEP(5)", "SLEEP()"),
             ("select benchmark (1000000, md5('x'))", "BENCHMARK()"),

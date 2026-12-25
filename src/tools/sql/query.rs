@@ -8,11 +8,15 @@
 use super::gate::check_read_only;
 use super::render::render_result_rows;
 use super::session::run_read_only;
-use crate::core::response::{RawResult, max_output_bytes};
-use crate::core::settings::settings;
-use crate::core::sql::{RowLimits, StatementOutcome};
+use crate::core::client::current_client_host;
+use crate::core::response::{RawResult, effective_compress, max_output_bytes};
+use crate::core::settings::{CompressMode, settings};
+use crate::core::sql::{ResultSet, RowLimits, StatementOutcome};
 use crate::tools::args::common::item_content;
 use serde_json::{Value, json};
+
+// 안내문, 메타데이터, 봉투 몫
+const REPLY_RESERVE_BYTES: usize = 1_024;
 
 // 1. MySQL query tool ---------------------------------------------------------
 pub fn handle_mysql_query(args: &Value) -> RawResult {
@@ -63,21 +67,8 @@ pub fn handle_mysql_query(args: &Value) -> RawResult {
     let query_ms = u64::try_from(run.elapsed.as_millis()).unwrap_or(u64::MAX);
     match run.outcome {
         StatementOutcome::Rows(result) => {
-            let mut body = render_result_rows(&result);
-            if result.truncated {
-                body.push_str(
-                    "\n[truncated: more rows exist past the row or size cap; add LIMIT/OFFSET or a narrower WHERE]",
-                );
-            }
-            RawResult::structured(
-                body,
-                json!({
-                    "rowCount": result.rows.len(),
-                    "columnCount": result.columns.len(),
-                    "truncated": result.truncated,
-                    "queryMs": query_ms
-                }),
-            )
+            let mode = effective_compress(current_client_host());
+            build_rows_reply(&result, mode, query_ms)
         }
         StatementOutcome::Done(summary) => RawResult::structured(
             format!("OK ({} row(s) affected)", summary.affected_rows),
@@ -87,5 +78,65 @@ pub fn handle_mysql_query(args: &Value) -> RawResult {
                 "queryMs": query_ms
             }),
         ),
+    }
+}
+
+// 2. (내부) Rows reply --------------------------------------------------------
+fn build_rows_reply(result: &ResultSet, mode: CompressMode, query_ms: u64) -> RawResult {
+    // 온전한 행 본문
+    let room = max_output_bytes().saturating_sub(REPLY_RESERVE_BYTES);
+    let (mut body, shown) = render_result_rows(result, room, mode);
+    let truncated = result.truncated || shown < result.rows.len();
+    if truncated {
+        body.push_str(
+            "\n[truncated: more rows exist past the row or size cap; add LIMIT/OFFSET or a narrower WHERE]",
+        );
+    }
+    RawResult::structured(
+        body,
+        json!({
+            "rowCount": shown,
+            "columnCount": result.columns.len(),
+            "truncated": truncated,
+            "queryMs": query_ms
+        }),
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::response::probe_sent_reply;
+    use crate::core::sql::{BINARY_CHARSET, ColumnMeta, column_type};
+
+    #[test]
+    fn row_cut_inside_itself_is_marked_as_truncated() {
+        let column = ColumnMeta {
+            name: "a".to_string(),
+            column_type: column_type::VAR_STRING,
+            flags: 0,
+            charset: BINARY_CHARSET,
+            decimals: 0,
+        };
+        let (lossless, off) = (CompressMode::Lossless, CompressMode::Off);
+        // (값, 모드, 잘림 여부)
+        for (cell, mode, is_cut) in [
+            ("x".repeat(60_000), lossless, true),
+            ("x".repeat(60_000), off, true),
+            ("x".repeat(29_000), lossless, false),
+            ("x".repeat(29_000), off, false),
+            // 바이트만 한도를 넘는 한글
+            ("가".repeat(11_000), lossless, false),
+        ] {
+            let length = cell.len();
+            let result = ResultSet {
+                columns: vec![column.clone()],
+                rows: vec![vec![Some(cell.into_bytes())]],
+                truncated: false,
+            };
+            let reply = build_rows_reply(&result, mode, 0);
+            assert_eq!(reply.structured.as_ref().unwrap()["rowCount"], 1);
+            let sent = probe_sent_reply("mysql-query", reply, mode);
+            assert_eq!(sent, [is_cut; 2], "{length} {mode:?}");
+        }
     }
 }

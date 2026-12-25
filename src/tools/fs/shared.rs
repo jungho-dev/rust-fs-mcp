@@ -55,8 +55,10 @@ impl Target {
             keyed = folder.join(rest);
 
             // 2. 파일 심링크는 가리키는 파일로
-            let linked = fs::symlink_metadata(&real).is_ok_and(|metadata| metadata.is_symlink());
-            let Some(link) = fs::read_link(&real).ok().filter(|_| linked) else {
+            if !fs::symlink_metadata(&real).is_ok_and(|metadata| metadata.is_symlink()) {
+                break;
+            }
+            let Ok(link) = fs::read_link(&real) else {
                 break;
             };
             keyed.pop();
@@ -471,7 +473,7 @@ pub(super) enum Swap {
     // 같은 파일에 써야 함 (하드 링크, 옮길 수 없는 정보)
     InPlace,
 }
-pub(super) use native::swap_for;
+pub(super) use native::{has_name, replace_name, swap_for};
 // 서버 빌드가 달라도 같은 이름 해시 (FNV-1a)
 pub(super) fn hash_name(name: &str) -> u64 {
     name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -481,10 +483,12 @@ pub(super) fn hash_name(name: &str) -> u64 {
 #[cfg(windows)]
 mod native {
     use super::{Swap, Target, hash_name};
-    use std::ffi::c_void;
-    use std::fs::{File, Metadata, OpenOptions};
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::fs::{self, File, Metadata, OpenOptions};
     use std::io;
     use std::marker::PhantomData;
+    use std::mem::offset_of;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
@@ -502,6 +506,10 @@ mod native {
     const FILE_BASIC_INFO: i32 = 0;
     const FILE_STANDARD_INFO: i32 = 1;
     const FILE_STREAM_INFO: i32 = 7;
+    const FILE_RENAME_INFO_EX: i32 = 22;
+    // REPLACE_IF_EXISTS, POSIX_SEMANTICS
+    const RENAME_OVER_OPEN: u32 = 0x1 | 0x2;
+    const FINAL_PATH_UNITS: usize = 1024;
     const DELETE: u32 = 0x0001_0000;
     const OWNER_PART: u32 = 0x1;
     const DACL_PART: u32 = 0x4;
@@ -539,6 +547,14 @@ mod native {
         delete_pending: u8,
         directory: u8,
     }
+    // FILE_RENAME_INFO 앞부분 (이름은 name 자리부터 이어짐)
+    #[repr(C)]
+    struct RenameHead {
+        flags: u32,
+        root: Handle,
+        name_bytes: u32,
+        name: [u16; 1],
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
@@ -557,6 +573,7 @@ mod native {
             info: *const c_void,
             size: u32,
         ) -> i32;
+        fn GetFinalPathNameByHandleW(file: Handle, path: *mut u16, length: u32, flags: u32) -> u32;
         fn DeviceIoControl(
             device: Handle,
             code: u32,
@@ -641,6 +658,58 @@ mod native {
         fn drop(&mut self) {
             // SAFETY: 이 스레드가 소유한 뮤텍스 (!Send)
             unsafe { ReleaseMutex(self.mutex.as_raw_handle()) };
+        }
+    }
+    // 디스크의 파일 이름이 요청 표기와 글자까지 같은지 (알 수 없으면 거짓)
+    pub(in crate::tools::fs) fn has_name(file: &File, name: &OsStr) -> bool {
+        let mut units = [0u16; FINAL_PATH_UNITS];
+        // SAFETY: 유효 파일 핸들, 버퍼 길이 일치
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                units.as_mut_ptr(),
+                FINAL_PATH_UNITS as u32,
+                0,
+            )
+        } as usize;
+        // 0 은 실패, 버퍼보다 길면 필요한 길이
+        let path = units.get(..length).map(OsString::from_wide);
+        path.is_some_and(|path| Path::new(&path).file_name() == Some(name))
+    }
+    // 열려 있는 to 의 이름을 한 번에 넘겨받는다. fs::rename 은 이때 늘 거부되는 MoveFileExW 부터 불러 느리다.
+    pub(in crate::tools::fs) fn replace_name(from: &Path, to: &Path) -> io::Result<()> {
+        // 이 이름 교체를 모르는 파일 시스템, 긴 경로
+        rename_over_open(from, to).or_else(|_| fs::rename(from, to))
+    }
+    fn rename_over_open(from: &Path, to: &Path) -> io::Result<()> {
+        // 1. 이름을 붙인 요청 (8바이트 정렬). Win32 는 이름 길이와 별도로 NUL 까지 읽는다.
+        let name: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
+        let size = offset_of!(RenameHead, name) + size_of_val(name.as_slice());
+        let mut words = vec![0u64; size.max(size_of::<RenameHead>()).div_ceil(8)];
+        let head = words.as_mut_ptr().cast::<RenameHead>();
+        // SAFETY: 정렬된 버퍼가 앞부분과 이름 전체보다 크다
+        unsafe {
+            (*head).flags = RENAME_OVER_OPEN;
+            (*head).name_bytes = size_of_val(&name[..name.len() - 1]) as u32;
+            let start = (&raw mut (*head).name).cast::<u16>();
+            ptr::copy_nonoverlapping(name.as_ptr(), start, name.len());
+        }
+
+        // 2. 교체
+        let source = OpenOptions::new().access_mode(DELETE).open(from)?;
+        // SAFETY: DELETE 권한의 유효 핸들, 버퍼 크기 일치
+        let is_renamed = unsafe {
+            SetFileInformationByHandle(
+                source.as_raw_handle(),
+                FILE_RENAME_INFO_EX,
+                words.as_ptr().cast(),
+                size_of_val(words.as_slice()) as u32,
+            )
+        } != 0;
+        if is_renamed {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
     // 원본에만 있는 것을 새 파일에 옮기고 다시 읽어 견준다. copied 는 staged 가 원본의 사본인지.
@@ -846,6 +915,7 @@ mod native {
 #[cfg(not(windows))]
 mod native {
     use super::{Swap, Target};
+    use std::ffi::OsStr;
     use std::fs::{self, File, Metadata, TryLockError};
     use std::io;
     use std::os::unix::fs::MetadataExt;
@@ -898,6 +968,13 @@ mod native {
                 }
             }
         }
+    }
+    // 이름은 경로로 다시 확인
+    pub(in crate::tools::fs) fn has_name(_file: &File, _name: &OsStr) -> bool {
+        false
+    }
+    pub(in crate::tools::fs) fn replace_name(from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
     }
     // 원본에만 있는 것: 하드 링크, 소유자
     pub(in crate::tools::fs) fn swap_for(

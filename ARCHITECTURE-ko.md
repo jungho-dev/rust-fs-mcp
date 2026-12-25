@@ -16,7 +16,7 @@ rust-fs-mcp/
 │   │   │   └── stdio_tests.rs : stdin이 닫힌 뒤 종료, 배열 호출, 큰 줄의 메모리 테스트
 │   │   └── catalog/
 │   │       ├── mod.rs : 도구 catalog 묶음
-│   │       └── tools.rs : 도구 이름, title, 입력 스키마, 드물게 쓰는 키를 뺀 공개 스키마, annotation, [tools] defer를 뺀 항상 로드 집합, proc-list는 Windows에서만, sqlite-query는 항상, mysql-query와 redis-command는 설정 시에만 노출
+│   │       └── tools.rs : 도구 이름, title, 도구별 짧은 설명, 입력 스키마, 드물게 쓰는 키를 뺀 공개 스키마, annotation, [tools] defer를 뺀 항상 로드 집합, proc-list는 Windows에서만, sqlite-query는 항상, mysql-query와 redis-command는 설정 시에만 노출
 │   ├── tools/
 │   │   ├── mod.rs : 도구 이름 분기, 기존 모듈 경로 alias
 │   │   ├── args/
@@ -49,7 +49,8 @@ rust-fs-mcp/
 │   │   ├── git/
 │   │   │   ├── mod.rs : git 도메인 묶음
 │   │   │   ├── repo.rs : git CLI 실행, 조상 탐색 toplevel 해석과 rev-parse 폴백, 분리된 작업 트리는 읽기 전용
-│   │   │   ├── scope.rs : 요청 폴더 기준 이름 해석, pathspec
+│   │   │   ├── scope.rs : 요청 폴더 기준 이름 해석, pathspec, 한 작업 트리를 바꾸는 호출의 순번
+│   │   │   ├── snapshot.rs : git 실행 없이 git 폴더에서 읽는 index 목록과 HEAD 커밋, 그 밖의 형태는 git에 물음
 │   │   │   ├── worktree.rs : git-status, git-add
 │   │   │   ├── commit.rs : git-commit, git-amend, 메시지 검사, BOM을 뺀 messagePath
 │   │   │   ├── content.rs : 파일 내용이 든 git 출력, 파일별 UTF-8 또는 EUC-KR/CP949 디코딩
@@ -58,6 +59,7 @@ rust-fs-mcp/
 │   │   │   ├── mod.rs : web 도메인 묶음, 공통 필드 읽기
 │   │   │   ├── search.rs : web-search, 엔진 선택, fetchTop 페이지 읽기
 │   │   │   ├── fetch.rs : web-fetch, fallback과 페이지 완성, 거의 빈 페이지의 안내, offset용 텍스트 캐시
+│   │   │   ├── pdf.rs : 가져온 PDF의 텍스트를 pdftotext로 읽음, 끝나면 지우는 임시 파일, web-search와 file-read도 함께 씀, 강제 종료된 서버가 남긴 파일 삭제
 │   │   │   ├── extract.rs : web-extract
 │   │   │   └── download.rs : download-to-file, 강제 종료된 서버가 남긴 임시 파일 삭제
 │   │   ├── sys/
@@ -88,6 +90,9 @@ rust-fs-mcp/
 │       │   ├── args_ref.rs : args_path 인자 파일 처리
 │       │   ├── batch.rs : batch 실행기, worker pool, batch 결과 형식
 │       │   ├── budget.rs : 데이터베이스 대기용 마감 시각과 취소 플래그
+│       │   ├── budget/
+│       │   │   ├── loopback.rs : 테스트 전용 가짜 서버 연결 수락, 클라이언트가 연결하지 않거나 조용해지면 스스로 종료
+│       │   │   └── stopwatch.rs : 테스트 전용 제시간 종료 검사 시계, 바쁜 PC의 지연만큼 제한을 늘림
 │       │   ├── cancel.rs : tools/call 취소 등록부, 스레드별 취소 범위
 │       │   └── response.rs : RawResult, 응답 envelope, 호스트별 출력 예산
 │       ├── config/
@@ -123,7 +128,7 @@ rust-fs-mcp/
 │       ├── text/
 │       │   ├── mod.rs : 텍스트 계층 묶음
 │       │   ├── diff.rs : 공용 unified diff 엔진(similar), CRLF 정규화, 대형 replace 미리보기용 스팬 diff
-│       │   └── encoding.rs : UTF-16, EUC-KR/CP949 디코딩과 재인코딩
+│       │   └── encoding.rs : UTF-16, EUC-KR/CP949 디코딩과 재인코딩, NUL 바이트가 섞인 텍스트와 바이너리 구분
 │       └── web/
 │           ├── mod.rs : 웹 계층 묶음
 │           ├── browser.rs : 설치된 Chromium 계열 브라우저를 빈 프로필로 잠깐 띄우는 headless 실행
@@ -152,6 +157,7 @@ rust-fs-mcp/
 │   ├── web_runtime.rs : loopback 서버 상대로 실제 바이너리의 웹 도구, 프로파일 헤더, SSRF 거부, 읽을 수 없는 페이지와 로그인 페이지, 실패한 다운로드 검증
 │   ├── sqlite_query.rs : 실제 데이터베이스 파일로 sqlite-query, 트랜잭션, 잠금 대기, 취소, 읽기 전용, 행 상한 검증
 │   ├── performance.rs : 기본 제외된 로컬 시간 측정
+│   ├── support/disk_watch.rs : stopwatch.rs의 디스크판, 디스크가 파일 작업을 붙잡은 시간 측정
 │   └── fixtures/web-search/ : 파서 테스트용으로 저장한 Yandex, Seznam 결과 페이지
 ├── bench/
 │   └── results/ : 벤치마크 결과 스냅샷

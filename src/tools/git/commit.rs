@@ -5,21 +5,26 @@
 //! filesToStage commits through `commit --only` so already staged entries stay staged.
 //! A refused, failed, or cancelled commit leaves the index as it was, and a commit that exists is reported even when git did not finish.
 //! Git writes the index only after the branch moved and its hooks ran, so a run cut in between is completed here.
+//! A plain commit is one git run: the index and HEAD are read from their files, and the identity is asked for only after git refused to commit without one.
+//! Where git may know the author but not the committer it refuses only after the pre-commit hook, so the identity is asked for first.
 //!
 
 use super::repo::{GIT_TIMEOUT_MS, checked_stdout, git_args, run_git, string_array};
-use super::scope::{GitScope, NAMES_ON_ARGV_MAX, failure_text, open_scope, split_for_argv};
+use super::scope::{
+    GitScope, NAMES_ON_ARGV_MAX, TempFile, failure_text, names_length, open_scope, split_for_argv,
+};
+use super::snapshot::{read_head, read_index, read_landed};
 use crate::core::args_ref::read_text_slice;
 use crate::core::cancel::enter_cancel_scope;
-use crate::core::config::{describe_nearby, ensure_path_allowed};
+use crate::core::config::{describe_nearby, ensure_path_allowed, home_dir};
 use crate::core::external::{ExternalTool, run_external};
-use crate::core::process::tree::{ChangeKind, git_folder};
+use crate::core::process::tree::{ChangeKind, GitFolders};
 use crate::core::response::RawResult;
 use crate::tools::args::common::bool_field;
 use serde_json::{Value, json};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // 이름을 모두 적는 안내의 길이 한도
@@ -58,12 +63,8 @@ pub fn handle_git_commit(args: &Value) -> RawResult {
         Ok(specs) => specs,
         Err(error) => return RawResult::error(error),
     };
-    // 신원 우선순위: author 인자 > git config(local/global) > rust-fs-mcp 폴백.
-    // -c 무조건 주입은 local config 보다 우선해 author/committer 가 항상
-    // rust-fs-mcp 로 기록되던 버그였다. config 부재 시에만 폴백을 주입한다.
     let author = author_identity(args);
-    let mut command: Vec<String> = identity_flags(&scope.worktree, author.as_ref());
-    command.push("commit".to_string());
+    let mut command = vec!["commit".to_string()];
     if !files.is_empty() {
         command.push("--only".to_string());
     }
@@ -71,8 +72,6 @@ pub fn handle_git_commit(args: &Value) -> RawResult {
         command.push("--author".to_string());
         command.push(format!("{name} <{email}>"));
     }
-    command.push("-m".to_string());
-    command.push(message.clone());
     let amend = bool_field(args, "amend", false);
     if amend {
         command.push("--amend".to_string());
@@ -85,7 +84,14 @@ pub fn handle_git_commit(args: &Value) -> RawResult {
     if bool_field(args, "noVerify", false) {
         command.push("--no-verify".to_string());
     }
-    let landed = match run_commit(&scope, command, &specs, amend) {
+    let landed = match run_commit(
+        &scope,
+        author.as_ref(),
+        command,
+        Some(&message),
+        &specs,
+        amend,
+    ) {
         Ok(landed) => landed,
         Err(error) => return RawResult::error(error),
     };
@@ -108,17 +114,14 @@ pub fn handle_git_amend(args: &Value) -> RawResult {
     };
 
     // Amend rewrites HEAD, so a commit must already exist; report it clearly instead of git's raw error.
-    // filesToStage 가 있으면 intent-to-add 가 빈 저장소에 상태를 남기므로 먼저 확인한다. 없으면 사전
-    // rev-parse 를 생략해 성공 경로 spawn 1회를 줄이고, 실패 응답 직전에만 확인해 기존 우선순위
-    // (커밋 없음 > 인자 오류 > git 오류)를 그대로 지킨다.
+    // filesToStage 가 있으면 intent-to-add 가 빈 저장소에 상태를 남기므로 먼저 확인한다. 없으면
+    // 실패 응답 직전에만 확인해 기존 우선순위 (커밋 없음 > 인자 오류 > git 오류)를 그대로 지킨다.
     let no_commits = "Cannot amend: repository has no commits yet";
     let files = string_array(args, "filesToStage").unwrap_or_default();
     let head_missing = || {
-        run_git(
-            &scope.worktree,
-            &git_args(&["rev-parse", "--verify", "HEAD"]),
-        )
-        .is_err()
+        let is_recorded = scope.is_plain && read_head(&scope.worktree).is_some();
+        let probe = git_args(&["rev-parse", "--verify", "HEAD"]);
+        !is_recorded && run_git(&scope.worktree, &probe).is_err()
     };
     if !files.is_empty() && head_missing() {
         return RawResult::error(no_commits);
@@ -151,11 +154,7 @@ pub fn handle_git_amend(args: &Value) -> RawResult {
         Ok(specs) => specs,
         Err(error) => return fail(error),
     };
-    // 신원 우선순위: author 인자 > git config > 폴백. --reset-author 는 이 신원으로
-    // author 를 다시 쓰므로 config 신원이 그대로 반영된다.
-    let mut command: Vec<String> = identity_flags(&scope.worktree, author.as_ref());
-    command.push("commit".to_string());
-    command.push("--amend".to_string());
+    let mut command = git_args(&["commit", "--amend"]);
     // --amend 는 author date 를 원래 커밋 시각으로 보존하므로 --date=now 로
     // 커밋 시간을 amend 시각으로 갱신한다(committer date 는 항상 현재).
     command.push("--date=now".to_string());
@@ -169,12 +168,8 @@ pub fn handle_git_amend(args: &Value) -> RawResult {
     if reset_author {
         command.push("--reset-author".to_string());
     }
-    match &new_message {
-        Some(message) => {
-            command.push("-m".to_string());
-            command.push(message.clone());
-        }
-        None => command.push("--no-edit".to_string()),
+    if new_message.is_none() {
+        command.push("--no-edit".to_string());
     }
     if bool_field(args, "allowEmpty", false) {
         command.push("--allow-empty".to_string());
@@ -182,7 +177,14 @@ pub fn handle_git_amend(args: &Value) -> RawResult {
     if bool_field(args, "noVerify", false) {
         command.push("--no-verify".to_string());
     }
-    let landed = match run_commit(&scope, command, &specs, true) {
+    let landed = match run_commit(
+        &scope,
+        author.as_ref(),
+        command,
+        new_message.as_deref(),
+        &specs,
+        true,
+    ) {
         Ok(landed) => landed,
         Err(error) => return fail(error),
     };
@@ -211,14 +213,42 @@ struct LandedCommit {
 // filesToStage 는 commit --only pathspec 으로 지정 파일만 커밋 (기존 staged 항목 유지)
 fn run_commit(
     scope: &GitScope,
-    command: Vec<String>,
+    author: Option<&(String, String)>,
+    mut command: Vec<String>,
+    message: Option<&str>,
     specs: &[String],
     amend: bool,
 ) -> Result<LandedCommit, String> {
-    // 1. untracked 파일 추적 시작
+    // 1. 커밋 신원 (작성자만 아는 커밋과 amend 는 훅 뒤에야 거절되므로 먼저 조회)
+    let is_known = author.is_some() || amend || has_own_author(&scope.worktree);
+    let identity = if is_known {
+        identity_flags(&scope.worktree, author)?
+    } else {
+        git_args(&["-c", "user.useConfigOnly=true"])
+    };
+
+    // 2. 메시지 (명령행 한도를 넘는 글은 파일로)
+    let mut message_file = None;
+    if let Some(message) = message {
+        let mut text = message.to_string();
+        if names_length(std::slice::from_ref(&text)) > NAMES_ON_ARGV_MAX / 2 {
+            // -m 처럼 끝 줄 완성
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            let file = TempFile::create(&text)
+                .map_err(|error| format!("Failed to write the message for git: {error}"))?;
+            command.push(format!("--file={}", file.0.display()));
+            message_file = Some(file);
+        } else {
+            command.extend(["-m".to_string(), text]);
+        }
+    }
+
+    // 3. untracked 파일 추적 시작
     let (added, old_index) = track_new_files(scope, specs)?;
 
-    // 2. 커밋 실행
+    // 4. 커밋 실행
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -230,19 +260,42 @@ fn run_commit(
     } else {
         ChangeKind::CommitPaths
     };
-    let output = scope.run_on_names(command, specs, Some(kind));
+    let run =
+        |identity: &[String]| scope.run_on_names([identity, &command].concat(), specs, Some(kind));
+    // git이 커밋 뒤 인덱스 쓰기에 실패한 문구
+    let is_updated = |error: &str| {
+        error.contains("repository has been updated")
+            || error.contains("aborted by the reference-transaction hook")
+    };
+    let mut output = run(&identity);
+    // 설정에 신원이 없으면 git 은 훅보다 먼저 거절
+    let is_refused = output.as_ref().is_ok_and(|output| {
+        output.status_code == Some(128) && !output.stdout_capped && !is_updated(&output.stderr)
+    });
+    if !is_known
+        && is_refused
+        && old_log == head_log_size(&scope.worktree)
+        && let Ok(fallback) = identity_flags(&scope.worktree, None)
+        && !fallback.is_empty()
+    {
+        output = run(&fallback);
+    }
+    drop(message_file);
     // 취소된 호출도 결과 확인과 되돌리기는 완료
     let _cleanup = enter_cancel_scope(None);
     let (error, is_cut_short) = match &output {
         Ok(output) => match failure_text(output) {
             Some(error) => {
-                // git이 커밋 뒤 인덱스 쓰기에 실패한 문구
-                let is_updated = error.contains("repository has been updated")
-                    || error.contains("aborted by the reference-transaction hook");
-                (error, output.stdout_capped || is_updated)
+                let is_landed = output.stdout_capped || is_updated(&error);
+                (error, is_landed)
             }
             None => {
-                let (oid, subject) = head_oid_subject(&scope.worktree);
+                let landed = scope
+                    .is_plain
+                    .then(|| read_landed(&scope.worktree, &output.stdout));
+                let (oid, subject) = landed
+                    .flatten()
+                    .unwrap_or_else(|| head_oid_subject(&scope.worktree));
                 return Ok(LandedCommit {
                     oid,
                     subject,
@@ -256,7 +309,7 @@ fn run_commit(
         }
     };
 
-    // 3. 중단 전 만들어진 커밋
+    // 5. 중단 전 만들어진 커밋
     let is_logged = old_log.is_none() || old_log != head_log_size(&scope.worktree);
     if is_cut_short && is_logged && head_commit_is_new(&scope.worktree, started, amend) {
         let finish = finish_commit(scope, specs, old_index.as_deref(), &old_states);
@@ -268,7 +321,7 @@ fn run_commit(
         });
     }
 
-    // 4. 추적 시작 되돌리기
+    // 6. 추적 시작 되돌리기
     match untrack_files(scope, &added) {
         Ok(()) => Err(error),
         Err(left) => Err(format!("{error}\n{left}")),
@@ -312,7 +365,10 @@ fn finish_commit(
 
     // 2. 커밋 전부터 그대로 남은 병합, 체리픽, 되돌리기 표시
     let states = state_marks(&scope.worktree);
-    let has_autostash = git_folder(&scope.worktree).join("MERGE_AUTOSTASH").exists();
+    let has_autostash = GitFolders::locate(&scope.worktree)
+        .git_dir
+        .join("MERGE_AUTOSTASH")
+        .exists();
     for (index, (marker, command)) in ENDED_STATES.iter().enumerate() {
         if states[index].is_none() || states[index] != old_states[index] {
             continue;
@@ -450,19 +506,24 @@ fn track_new_files(
     }
 
     // 1. 인덱스에 없는 이름만 (없는 파일은 commit이 판정)
-    let command = git_args(&["ls-files", "-s", "-z"]);
-    let output = run_external(
-        ExternalTool::Git,
-        &command,
-        Some(&scope.worktree),
-        Some(GIT_TIMEOUT_MS),
-    )?;
-    // 출력 상한을 넘는 인덱스는 이름만
-    let is_whole = !output.stdout_capped;
-    let listing = if is_whole {
-        checked_stdout(output)?
+    let snapshot = scope.is_plain.then(|| read_index(&scope.worktree));
+    let (listing, is_whole) = if let Some(listing) = snapshot.flatten() {
+        (listing, true)
     } else {
-        run_git(&scope.worktree, &git_args(&["ls-files", "-z"]))?
+        let command = git_args(&["ls-files", "-s", "-z"]);
+        let output = run_external(
+            ExternalTool::Git,
+            &command,
+            Some(&scope.worktree),
+            Some(GIT_TIMEOUT_MS),
+        )?;
+        // 출력 상한을 넘는 인덱스는 이름만
+        if output.stdout_capped {
+            let names = git_args(&["ls-files", "-z"]);
+            (run_git(&scope.worktree, &names)?, false)
+        } else {
+            (checked_stdout(output)?, true)
+        }
     };
     // 끝 NUL 뒤의 빈 이름은 저장소 루트와 겹친다
     let tracked: BTreeSet<&str> = listing
@@ -562,11 +623,11 @@ fn untrack_files(scope: &GitScope, added: &[String]) -> Result<(), String> {
 }
 // HEAD 기록 파일 크기 (같은 초에 만들어진 이전 커밋 구분, 파일이 없으면 시각만으로 판정)
 fn head_log_size(worktree: &Path) -> Option<u64> {
-    let log = git_folder(worktree).join("logs/HEAD");
+    let log = GitFolders::locate(worktree).git_dir.join("logs/HEAD");
     log.metadata().ok().map(|meta| meta.len())
 }
 fn state_marks(worktree: &Path) -> [Option<Vec<u8>>; ENDED_STATES.len()] {
-    let git_dir = git_folder(worktree);
+    let git_dir = GitFolders::locate(worktree).git_dir;
     ENDED_STATES.map(|(marker, _)| std::fs::read(git_dir.join(marker)).ok())
 }
 // 시작 시각 이후 이 저장소의 HEAD에 기록된 같은 종류의 커밋
@@ -649,18 +710,21 @@ fn author_identity(args: &Value) -> Option<(String, String)> {
         .unwrap_or("rust-fs-mcp@example.invalid");
     Some((name.to_string(), email.to_string()))
 }
-// 커밋터 신원 -c 플래그: author 인자가 있으면 그 신원을 커밋터에도 쓰고,
-// 없으면 git config 를 그대로 듐(주입 없음) 부재 항목만 rust-fs-mcp 로 폴백한다.
-fn identity_flags(worktree: &Path, author: Option<&(String, String)>) -> Vec<String> {
+// 신원 우선순위: author 인자(커밋터 겸용) > git config > rust-fs-mcp 폴백.
+// -c 는 local config 보다 우선하므로 폴백은 config 에 없는 항목에만 주입한다.
+fn identity_flags(
+    worktree: &Path,
+    author: Option<&(String, String)>,
+) -> Result<Vec<String>, String> {
     if let Some((name, email)) = author {
-        return vec![
+        return Ok(vec![
             "-c".to_string(),
             format!("user.name={name}"),
             "-c".to_string(),
             format!("user.email={email}"),
-        ];
+        ]);
     }
-    let (name, email) = config_identity(worktree);
+    let (name, email) = config_identity(worktree)?;
     let mut flags = Vec::new();
     if name.is_none() {
         flags.push("-c".to_string());
@@ -670,7 +734,45 @@ fn identity_flags(worktree: &Path, author: Option<&(String, String)>) -> Vec<Str
         flags.push("-c".to_string());
         flags.push("user.email=rust-fs-mcp@example.invalid".to_string());
     }
-    flags
+    Ok(flags)
+}
+// user 설정 없이도 작성자가 정해질 수 있는 커밋 (넓게 답해도 신원 조회 한 번만 추가)
+fn has_own_author(worktree: &Path) -> bool {
+    // 1. 환경 변수와 진행 중인 체리픽 (reftable 은 그 표시를 파일로 두지 않음)
+    let folders = GitFolders::locate(worktree);
+    if ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+        || folders.git_dir.join("CHERRY_PICK_HEAD").exists()
+        || folders.common_dir.join("reftable").is_dir()
+    {
+        return true;
+    }
+
+    // 2. author, committer, include 를 적은 저장소와 사용자 설정
+    let mut files = vec![
+        folders.common_dir.join("config"),
+        folders.git_dir.join("config.worktree"),
+    ];
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        files.push(global.into());
+    } else {
+        let homes = [std::env::var_os("HOME").map(PathBuf::from), home_dir()];
+        for home in homes.into_iter().flatten() {
+            files.extend([home.join(".gitconfig"), home.join(".config/git/config")]);
+        }
+        let shared = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        files.extend(shared.map(|folder| folder.join("git/config")));
+    }
+    files.iter().any(|file| {
+        let config = std::fs::read(file).unwrap_or_default();
+        String::from_utf8_lossy(&config).lines().any(|line| {
+            let line = line.trim_start().to_ascii_lowercase();
+            ["[author", "[committer", "[include"]
+                .iter()
+                .any(|section| line.starts_with(section))
+        })
+    })
 }
 // HEAD의 oid와 subject를 git show 1회로 함께 읽는다(커밋/어멘드 후 프로브 스폰 절감, 서명 검증 글 제외).
 fn head_oid_subject(worktree: &Path) -> (String, String) {
@@ -691,14 +793,20 @@ fn head_oid_subject(worktree: &Path) -> (String, String) {
     (oid, subject)
 }
 // user.name/user.email 을 git config 1회 호출로 읽는다(system>global>local 순 출력, 마지막 값 우선).
-// worktree별 캐시로 커밋당 spawn 1회를 지울 수 있으나 추가하지 않음: .git 이 파일인 링크된
-// worktree·서브모듈은 .git/config 가 없고 system·XDG(git/config) 설정도 mtime 무효화가
-// 닿지 않아, 낡은 신원이 rust-fs-mcp 폴백으로 커밋되는 회귀 위험이 남음. 커밋은
-// 사용자 주도 저변도 경로라 신원 정확성을 우선함.
-fn config_identity(worktree: &Path) -> (Option<String>, Option<String>) {
-    let Ok(output) = run_git(worktree, &git_args(&["config", "--get-regexp", "^user\\."])) else {
-        return (None, None);
-    };
+// 캐시 금지: 낡은 신원이 폴백으로 커밋될 위험
+fn config_identity(worktree: &Path) -> Result<(Option<String>, Option<String>), String> {
+    let probe = git_args(&["config", "--get-regexp", "^user\\."]);
+    let output = run_external(
+        ExternalTool::Git,
+        &probe,
+        Some(worktree),
+        Some(GIT_TIMEOUT_MS),
+    )?;
+    // 종료 코드 1은 항목 없음, 그 밖의 실패는 폴백 신원으로 넘기지 않음
+    if output.status_code == Some(1) {
+        return Ok((None, None));
+    }
+    let output = checked_stdout(output)?;
     let mut name = None;
     let mut email = None;
     for line in output.lines() {
@@ -708,7 +816,7 @@ fn config_identity(worktree: &Path) -> (Option<String>, Option<String>) {
             email = Some(value.trim().to_string());
         }
     }
-    (name, email)
+    Ok((name, email))
 }
 fn looks_conventional(message: &str) -> bool {
     let Some(header) = message.lines().next() else {
@@ -764,6 +872,31 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+    // 전역 설정을 `.git/global` 로 바꾼 프로세스의 시험 (없으면 빈 설정)
+    fn run_child_test(dir: &Path, name: &str, envs: &[(&str, &str)]) {
+        let global = dir.join(".git/global");
+        let mut options = std::fs::File::options();
+        options.create(true).append(true).open(&global).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("tools::git::commit::tests::{name}"),
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("RFM_GIT_CHILD_PATH", dir)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(envs.iter().copied())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{envs:?}\n{stdout}\n{stderr}"
+        );
     }
     #[test]
     fn conventional_header_detected() {
@@ -848,6 +981,168 @@ mod tests {
         assert!(!authored.is_error, "{authored:?}");
         let line = run_git(&dir, &git_args(&["show", "-s", "--format=%an|%cn", "HEAD"])).unwrap();
         assert_eq!(line.trim(), "Jane|Jane");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_commit_starts_git_once_and_fills_in_a_missing_identity() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-commit-starts");
+        let trace = dir.join(".git/trace").display().to_string();
+        run_child_test(
+            &dir,
+            "commit_starts_child_run",
+            &[("GIT_TRACE2_EVENT", &trace)],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    #[ignore = "child process of a_commit_starts_git_once_and_fills_in_a_missing_identity"]
+    fn commit_starts_child_run() {
+        let dir = std::path::PathBuf::from(std::env::var_os("RFM_GIT_CHILD_PATH").unwrap());
+        let path = dir.display().to_string();
+        write_hook(&dir, "pre-commit", "echo ran >> .git/hook-runs");
+        // git 이 스스로 띄운 자식은 부모 id 뒤에 `/` 로 이어진다
+        let starts = || {
+            let trace = std::fs::read_to_string(dir.join(".git/trace")).unwrap_or_default();
+            let events = trace
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap());
+            events
+                .filter(|event| event["event"] == "start")
+                .filter(|event| !event["sid"].as_str().unwrap().contains('/'))
+                .count()
+        };
+        let mut turn = 0;
+        let mut assert_starts = |file: Option<&str>, amend: bool, expected: usize| {
+            turn += 1;
+            let mut args = json!({ "path": path, "message": "test: starts", "allowEmpty": true });
+            if let Some(file) = file {
+                std::fs::write(dir.join(file), format!("{turn}\n")).unwrap();
+                args["filesToStage"] = json!([file]);
+            }
+            let handler = if amend {
+                handle_git_amend
+            } else {
+                handle_git_commit
+            };
+            let before = starts();
+            let landed = handler(&args);
+            assert!(!landed.is_error, "{landed:?}");
+            assert_eq!(starts() - before, expected, "{file:?} {amend}");
+            let hooks = std::fs::read_to_string(dir.join(".git/hook-runs")).unwrap();
+            assert_eq!(hooks.lines().count(), turn, "{file:?} {amend}");
+        };
+
+        // 1. 신원이 있는 저장소
+        assert_starts(None, false, 1);
+        assert_starts(Some("base.txt"), false, 1);
+        assert_starts(Some("new.txt"), false, 2);
+        assert_starts(None, true, 2);
+        assert_starts(Some("base.txt"), true, 2);
+
+        // 2. 이름만 있거나 아무것도 없는 설정
+        let identity = || {
+            let show = git_args(&["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"]);
+            run_git(&dir, &show).unwrap().trim().to_string()
+        };
+        let fallback = "rust-fs-mcp@example.invalid";
+        for (key, name) in [("user.email", "Scope Tester"), ("user.name", "rust-fs-mcp")] {
+            run_git(&dir, &git_args(&["config", "--unset", key])).unwrap();
+            assert_starts(Some("base.txt"), false, 3);
+            assert_eq!(identity(), format!("{name}|{fallback}|{name}|{fallback}"));
+            assert_starts(None, true, 2);
+            assert_eq!(identity(), format!("{name}|{fallback}|{name}|{fallback}"));
+        }
+    }
+    #[test]
+    fn a_commit_without_an_identity_runs_its_hook_once_in_every_state() {
+        let fallback = "rust-fs-mcp <rust-fs-mcp@example.invalid>";
+        let env_author = [
+            ("GIT_AUTHOR_NAME", "Env"),
+            ("GIT_AUTHOR_EMAIL", "env@example.invalid"),
+        ];
+        let env_committer = [
+            ("GIT_COMMITTER_NAME", "Env"),
+            ("GIT_COMMITTER_EMAIL", "env@example.invalid"),
+        ];
+        let env = "Env <env@example.invalid>";
+        let side = "Side <side@example.invalid>";
+        for (state, envs, author, committer) in [
+            ("cherry-pick", &[][..], side, fallback),
+            ("reftable", &[], side, fallback),
+            ("rebase", &[], fallback, fallback),
+            ("merge", &[], fallback, fallback),
+            ("revert", &[], fallback, fallback),
+            (".git/config", &[], side, fallback),
+            (".git/global", &[], side, fallback),
+            (".git/included", &[], side, fallback),
+            ("", &env_author, env, fallback),
+            ("", &env_committer, fallback, env),
+        ] {
+            // 1. 충돌을 푼 작업 트리
+            let dir = temp_repo_with_subfolder("rust-fs-mcp-commit-state");
+            let git = |args: &[&str]| run_git(&dir, &git_args(args));
+            git(&["checkout", "-qb", "side"]).unwrap();
+            std::fs::write(dir.join("base.txt"), "side\n").unwrap();
+            git(&["commit", "-qam", "test: side", "--author", side]).unwrap();
+            git(&["checkout", "-q", "-"]).unwrap();
+            std::fs::write(dir.join("base.txt"), "main\n").unwrap();
+            git(&["commit", "-qam", "test: main"]).unwrap();
+            let is_reftable = state == "reftable";
+            // 옛 git 에 없는 참조 형식
+            if is_reftable && git(&["refs", "migrate", "--ref-format=reftable"]).is_err() {
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
+            // 작성자만 적은 설정 파일
+            if state.starts_with(".git/") {
+                let email = "side@example.invalid";
+                git(&["config", "--file", state, "author.name", "Side"]).unwrap();
+                git(&["config", "--file", state, "author.email", email]).unwrap();
+            } else if !state.is_empty() {
+                let command = if is_reftable { "cherry-pick" } else { state };
+                assert!(git(&[command, "side"]).is_err(), "{state}");
+            }
+            if state == ".git/included" {
+                git(&["config", "include.path", "included"]).unwrap();
+            }
+            std::fs::write(dir.join("base.txt"), "resolved\n").unwrap();
+            git(&["add", "base.txt"]).unwrap();
+
+            // 2. 신원 없는 커밋
+            git(&["config", "--unset", "user.name"]).unwrap();
+            git(&["config", "--unset", "user.email"]).unwrap();
+            write_hook(&dir, "pre-commit", "echo ran >> .git/hook-runs");
+            run_child_test(&dir, "commit_state_child_run", envs);
+            let hooks = std::fs::read_to_string(dir.join(".git/hook-runs")).unwrap();
+            assert_eq!(hooks.lines().count(), 1, "{state} {envs:?}");
+            let landed = git(&["show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD"]).unwrap();
+            assert_eq!(landed.trim(), format!("{author}|{committer}"), "{state}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    #[test]
+    #[ignore = "child process of a_commit_without_an_identity_runs_its_hook_once_in_every_state"]
+    fn commit_state_child_run() {
+        let path = std::env::var("RFM_GIT_CHILD_PATH").unwrap();
+        let landed = handle_git_commit(&json!({ "path": path, "message": "test: resolved" }));
+        assert!(!landed.is_error, "{landed:?}");
+    }
+    #[test]
+    fn a_message_longer_than_a_command_line_is_committed() {
+        let dir = temp_repo_with_subfolder("rust-fs-mcp-commit-long-message");
+        let message = format!("test: long\n\n{}", "# 본문 \"줄\"\n".repeat(20_000));
+        std::fs::write(dir.join("message.txt"), &message).unwrap();
+        let args = json!({
+            "path": dir.display().to_string(),
+            "messagePath": dir.join("message.txt").display().to_string(),
+            "allowEmpty": true
+        });
+        for handler in [handle_git_commit, handle_git_amend] {
+            let landed = handler(&args);
+            assert!(!landed.is_error, "{landed:?}");
+            let raw = run_git(&dir, &git_args(&["cat-file", "commit", "HEAD"])).unwrap();
+            assert_eq!(raw.split_once("\n\n").unwrap().1, message);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

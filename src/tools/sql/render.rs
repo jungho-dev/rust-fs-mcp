@@ -4,8 +4,11 @@
 //! Renders a MySQL text-protocol result set as one compact JSON object per row, columns in SELECT order.
 //! Integers and floats become JSON numbers; DECIMAL and temporal values stay strings so no digit is lost;
 //! JSON columns embed their text verbatim; binary values that are not printable UTF-8 become 0x-prefixed hex.
+//! Whole rows only: rendering stops before the row that passes the room, and the first row always stays.
 //!
 
+use crate::core::response::wire_len;
+use crate::core::settings::CompressMode;
 use crate::core::sql::{BINARY_CHARSET, ColumnMeta, ResultSet, column_type};
 use serde::de::IgnoredAny;
 use serde_json::Number;
@@ -16,7 +19,12 @@ use std::fmt::Write;
 const HEX_PREVIEW_BYTES: usize = 256;
 
 // 1. Row rendering ------------------------------------------------------------
-pub(super) fn render_result_rows(result: &ResultSet) -> String {
+// 본문과 담은 행 수 (room = 전송 크기 상한)
+pub(super) fn render_result_rows(
+    result: &ResultSet,
+    room: usize,
+    mode: CompressMode,
+) -> (String, usize) {
     // 1. 중복 열 이름 구분
     let mut names: Vec<String> = Vec::with_capacity(result.columns.len());
     let mut taken: HashSet<String> = HashSet::with_capacity(result.columns.len());
@@ -43,22 +51,31 @@ pub(super) fn render_result_rows(result: &ResultSet) -> String {
 
     // 2. 행별 JSON 객체
     let mut body = String::from("[");
-    for (row_index, row) in result.rows.iter().enumerate() {
-        body.push_str(if row_index == 0 { "\n{" } else { ",\n{" });
+    let mut sent_bytes = 0usize;
+    let mut shown = 0usize;
+    for row in &result.rows {
+        let mut line = String::from(if shown == 0 { "\n{" } else { ",\n{" });
         for (cell_index, ((key, column), cell)) in
             keys.iter().zip(&result.columns).zip(row).enumerate()
         {
             if cell_index > 0 {
-                body.push(',');
+                line.push(',');
             }
-            body.push_str(key);
-            body.push(':');
-            body.push_str(&render_cell(column, cell.as_deref()));
+            line.push_str(key);
+            line.push(':');
+            line.push_str(&render_cell(column, cell.as_deref()));
         }
-        body.push('}');
+        line.push('}');
+        // 열 이름과 이스케이프까지 센 크기
+        sent_bytes = sent_bytes.saturating_add(wire_len(&line, mode));
+        if shown > 0 && sent_bytes > room {
+            break;
+        }
+        body.push_str(&line);
+        shown += 1;
     }
-    body.push_str(if result.rows.is_empty() { "]" } else { "\n]" });
-    body
+    body.push_str(if shown == 0 { "]" } else { "\n]" });
+    (body, shown)
 }
 // 2. Cell rendering -----------------------------------------------------------
 fn render_cell(column: &ColumnMeta, cell: Option<&[u8]>) -> String {
@@ -131,6 +148,9 @@ mod tests {
             decimals: 0,
         }
     }
+    fn render_all(result: &ResultSet) -> String {
+        render_result_rows(result, usize::MAX, CompressMode::Lossless).0
+    }
     fn cell(text: &str) -> Option<Vec<u8>> {
         Some(text.as_bytes().to_vec())
     }
@@ -160,7 +180,7 @@ mod tests {
             truncated: false,
         };
         assert_eq!(
-            render_result_rows(&result),
+            render_all(&result),
             "[\n{\"zeta\":18446744073709551615,\"amount\":\"123.450\",\"ratio\":0.5,\"created\":\"2026-11-11 10:20:30\",\"note\":\"\\\"quoted\\\" 한글\\nline\",\"payload\":{\"b\": 1, \"a\": [1, 2]},\"flags\":258,\"missing\":null}\n]"
         );
     }
@@ -187,13 +207,35 @@ mod tests {
             truncated: false,
         };
         assert_eq!(
-            render_result_rows(&result),
+            render_all(&result),
             "[\n{\"id\":42,\"id_2\":-7,\"hash\":\"0x00FF10\",\"token\":\"printable-text\",\"broken\":\"{not json\"},\n{\"id\":null,\"id_2\":null,\"hash\":null,\"token\":null,\"broken\":null}\n]"
         );
     }
+    // 값은 비어도 열 이름이 본문을 채우는 결과
+    #[test]
+    fn long_column_names_stop_at_whole_rows_inside_the_room() {
+        let names = ["first", "second", "third"].map(|name| format!("a_very_long_{name}_name"));
+        let result = ResultSet {
+            columns: names
+                .iter()
+                .map(|name| column(name, column_type::LONG, BINARY_CHARSET))
+                .collect(),
+            rows: vec![vec![None, None, None]; 500],
+            truncated: false,
+        };
+        for mode in [CompressMode::Lossless, CompressMode::Off] {
+            let (body, shown) = render_result_rows(&result, 4_000, mode);
+            assert!((20..60).contains(&shown), "{shown}");
+            assert!(wire_len(&body, mode) <= 4_004, "{}", wire_len(&body, mode));
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+            assert_eq!(rows.len(), shown);
+        }
+        let (body, shown) = render_result_rows(&result, 1, CompressMode::Lossless);
+        assert_eq!((body.lines().count(), shown), (3, 1));
+    }
     #[test]
     fn renders_empty_result_and_long_binary_preview() {
-        assert_eq!(render_result_rows(&ResultSet::default()), "[]");
+        assert_eq!(render_all(&ResultSet::default()), "[]");
         let rendered = render_cell(
             &column("blob", column_type::BLOB, BINARY_CHARSET),
             Some(&[0xAB; 300]),

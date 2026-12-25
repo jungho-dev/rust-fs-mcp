@@ -26,6 +26,8 @@ const DEFAULT_MAX_ROWS: usize = 1_000;
 const MAX_ROWS_CAP: usize = 10_000;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const TIMEOUT_CAP_MS: u64 = 600_000;
+// 오류 위치 앞뒤로 보일 글자 수
+const EXCERPT_CHARS: usize = 60;
 
 // 행 수·본문 상한 상태
 struct RowCap {
@@ -264,12 +266,41 @@ pub fn handle_sqlite_query(args: &Value) -> RawResult {
         if interrupted {
             return format!("The call ran past {timeout_ms} ms; {step} was interrupted{scope}");
         }
-        let hint = if busy {
-            " — another connection holds the lock; retry, raise timeout_ms, or use readOnly:true"
-        } else {
-            ""
+        let hint = match (busy, read_only) {
+            (true, false) => {
+                " — another connection holds the lock; retry, raise timeout_ms, or use readOnly:true"
+            }
+            (true, true) => " — another connection holds the lock; retry or raise timeout_ms",
+            (false, _) => "",
         };
-        format!("SQLite error {joiner} {step}: {error}{scope}{hint}")
+        // 오류 위치 앞뒤만 표시 (rusqlite 문구는 남은 스크립트 전체를 붙임)
+        let located = match error {
+            rusqlite::Error::SqlInputError {
+                msg,
+                sql: rest,
+                offset,
+                ..
+            } => usize::try_from(*offset)
+                .ok()
+                .map(|offset| sql.len().saturating_sub(rest.len()) + offset)
+                .and_then(|at| sql.split_at_checked(at))
+                .map(|(before, after)| {
+                    let line_no = before.matches('\n').count() + 1;
+                    let head: Vec<char> = before.chars().rev().take_while(|ch| *ch != '\n').collect();
+                    let tail = after.lines().next().unwrap_or_default();
+                    let lead: String = head.iter().take(EXCERPT_CHARS).rev().collect();
+                    let follow: String = tail.chars().take(EXCERPT_CHARS).collect();
+                    let cut_head = if head.len() > EXCERPT_CHARS { "..." } else { "" };
+                    let cut_tail = if follow.len() < tail.len() { "..." } else { "" };
+                    let column_no = head.len() + 1;
+                    format!(
+                        "{msg} at line {line_no}, column {column_no}: {cut_head}{lead}{follow}{cut_tail}"
+                    )
+                }),
+            _ => None,
+        };
+        let detail = located.unwrap_or_else(|| error.to_string());
+        format!("SQLite error {joiner} {step}: {detail}{scope}{hint}")
     };
     let committed_scope = |in_transaction: bool| {
         if transaction {
@@ -399,13 +430,22 @@ fn run_script(
                         keys: &[String],
                         cap: &mut RowCap|
      -> rusqlite::Result<Vec<String>> {
+        // 쓰는 문장은 끝까지 실행 (중간에 멈추면 커밋 실패를 놓침)
+        let is_writer = !statement.readonly();
         let mut rows = statement.raw_query();
         let mut kept = Vec::new();
         while let Some(row) = rows.next()? {
+            // 열 없는 행 = PRAGMA incremental_vacuum 진행 단계
+            if keys.is_empty() || (is_writer && cap.truncated) {
+                continue;
+            }
             let line = render_row(keys, row)?;
             let fits = cap.row_count < cap.max_rows && cap.row_bytes + line.len() <= cap.max_bytes;
             if cap.row_count > 0 && (cap.truncated || !fits) {
                 cap.truncated = true;
+                if is_writer {
+                    continue;
+                }
                 break;
             }
             cap.row_count += 1;

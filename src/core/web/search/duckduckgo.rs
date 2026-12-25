@@ -4,6 +4,7 @@
 //! DuckDuckGo HTML results through the form POST of html.duckduckgo.com.
 //!
 
+use super::super::challenge::is_duckduckgo_challenge;
 use super::super::fallback::percent_encode;
 use super::super::http::http_post_form;
 use super::{
@@ -31,17 +32,17 @@ pub(super) fn search_duckduckgo(
         &budgeted,
         false,
     )?;
-    check_refusal(&page)?;
     let html = page.body_text();
-    let hits = parse_duckduckgo(&html, request.count);
-    if !hits.is_empty() {
-        return Ok(hits);
-    }
-    if html.contains("anomaly.js") || html.contains("challenge-form") {
+    if is_duckduckgo_challenge(&html.to_ascii_lowercase()) {
         return Err(EngineFailure {
             reason: format!("HTTP {} with a bot challenge (anomaly page)", page.status),
             kind: FailureKind::Refused,
         });
+    }
+    check_refusal(&page)?;
+    let hits = parse_duckduckgo(&html, request.count);
+    if !hits.is_empty() {
+        return Ok(hits);
     }
     if html.contains("no-results") {
         return Ok(hits);

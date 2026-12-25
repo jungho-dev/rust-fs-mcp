@@ -27,7 +27,7 @@ use wreq::retry::Policy as RetryPolicy;
 use wreq::{Client, NoProxy, Proxy};
 use wreq_util::{Emulation as UtilEmulation, Platform};
 
-use super::dial::DIALER;
+use super::dial::{DIALER, DialTerms};
 use super::http::{
     BodySink, FetchMeta, FetchOptions, FetchWatch, FetchedPage, LoopbackScope, MAX_ALLOWED_BYTES,
     MAX_RESET_RETRIES, UrlParts, agent_cache_key, body_limit_error, classify_detail,
@@ -279,7 +279,7 @@ async fn post_form_page(
     config: &TransportConfig,
 ) -> Result<FetchedPage, String> {
     let (parts, addrs) = resolve_off_thread(url, allow_private).await?;
-    let (parts, addrs) = dial_off_thread(url, parts, addrs, config, opts.redial).await?;
+    let (parts, addrs) = dial_off_thread(url, parts, addrs, config, opts).await?;
     let pin = DIALER.hold_pin(&parts);
     let resolved = resolve_headers(config.profile, Some(opts.user_agent.as_str()))?;
     let client = cached_client(config, resolved.profile, &parts, &addrs)?;
@@ -369,16 +369,19 @@ async fn resolve_off_thread(
 async fn dial_off_thread(
     url: &str,
     parts: UrlParts,
-    addrs: Vec<SocketAddr>,
+    mut addrs: Vec<SocketAddr>,
     config: &TransportConfig,
-    redial: bool,
+    opts: &FetchOptions,
 ) -> Result<(UrlParts, Vec<SocketAddr>), String> {
     if config.proxy.is_some() {
+        // DNS 순서와 무관한 클라이언트 캐시 키
+        addrs.sort();
         return Ok((parts, addrs));
     }
     let url = url.to_string();
+    let terms = DialTerms::from(opts);
     tokio::task::spawn_blocking(move || {
-        let addrs = DIALER.choose_address(&url, &parts, addrs, redial)?;
+        let addrs = DIALER.choose_address(&url, &parts, addrs, terms)?;
         Ok((parts, addrs))
     })
     .await
@@ -414,7 +417,7 @@ async fn fetch_hop(
 ) -> Result<wreq::Response, String> {
     let (parts, addrs) = resolve_off_thread(current, allow_private).await?;
     scope.admit(&parts.host, &addrs)?;
-    let (parts, addrs) = dial_off_thread(current, parts, addrs, config, opts.redial).await?;
+    let (parts, addrs) = dial_off_thread(current, parts, addrs, config, opts).await?;
     let pin = DIALER.hold_pin(&parts);
     let client = cached_client(config, resolved.profile, &parts, &addrs)?;
     let mut resets = 0u32;
@@ -1449,6 +1452,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn closed_remembered_address_gives_way_to_another() {
+        let host = "stale-wreq.test";
+        let (url, parts, addrs, server) = crate::core::web::http::host_with_stale_address(host);
+        let config = test_config(false);
+        let client = cached_client(&config, config.profile, &parts, &addrs).unwrap();
+        let request = client.get(&url).timeout(Duration::from_secs(10));
+        let response = runtime().block_on(request.send()).unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        server.join().unwrap();
+    }
     #[test]
     fn client_cache_keys_include_pins_and_config() {
         let parts = crate::core::web::http::parse_url("http://example.test/").unwrap();

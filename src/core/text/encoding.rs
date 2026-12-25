@@ -7,6 +7,22 @@
 
 use encoding_rs::{EUC_KR, Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+// 줄만으로 판정이 안 될 때 전체를 읽는 파일 크기 상한
+const PROBE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+// 이진 판정 앞부분
+pub const SNIFF_BYTES: usize = 8 * 1024;
+// NUL 이 섞인 글의 판정 폭과 NUL 구간당 최소 글자 바이트
+const NUL_WINDOW_BYTES: usize = 64 * 1024;
+const TEXT_BYTES_PER_GAP: usize = 8;
+// 깨진 글자 하나당 최소 글자 수 (실측: 글 0.4% 이하, 이진 1.9% 이상)
+const TEXT_CHARS_PER_BROKEN: usize = 100;
+// 기호를 빼야 통과하는 글의 최소 한글 글자 수
+const MIN_PROOF_SYLLABLES: usize = 3;
 
 // 1. Decoded text -------------------------------------------------------------
 pub struct DecodedText {
@@ -99,18 +115,88 @@ pub fn decode_line(bytes: &[u8]) -> (Cow<'_, str>, bool) {
     }
     (String::from_utf8_lossy(bytes), false)
 }
-// CP1252 등 오탐 방지: 비ASCII 문자의 절반 이상이 한글일 때만 EUC-KR 채택
-fn looks_korean(text: &str) -> bool {
-    let mut non_ascii = 0usize;
-    let mut korean = 0usize;
-    for ch in text.chars().filter(|ch| !ch.is_ascii()) {
-        non_ascii += 1;
-        if matches!(ch, '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}')
-        {
-            korean += 1;
+// 줄의 출처
+enum LineSource<'a> {
+    File(&'a Path),
+    Bytes(&'a [u8]),
+}
+// 기호나 한자뿐인 줄은 출처 전체로 판정
+pub struct LineDecoder<'a> {
+    source: LineSource<'a>,
+    is_euc_kr: OnceCell<bool>,
+}
+impl<'a> LineDecoder<'a> {
+    pub fn for_file(path: &'a Path) -> Self {
+        Self {
+            source: LineSource::File(path),
+            is_euc_kr: OnceCell::new(),
         }
     }
-    korean > 0 && korean * 2 >= non_ascii
+    pub fn for_bytes(bytes: &'a [u8]) -> Self {
+        Self {
+            source: LineSource::Bytes(bytes),
+            is_euc_kr: OnceCell::new(),
+        }
+    }
+    // EUC-KR 디코딩 여부 동반
+    pub fn decode<'b>(&self, line: &'b [u8]) -> (Cow<'b, str>, bool) {
+        let (text, is_legacy) = decode_line(line);
+        if is_legacy || matches!(text, Cow::Borrowed(_)) {
+            return (text, is_legacy);
+        }
+        let is_euc_kr = *self.is_euc_kr.get_or_init(|| {
+            let whole = match self.source {
+                LineSource::File(path) => fs::metadata(path)
+                    .ok()
+                    .filter(|metadata| metadata.len() <= PROBE_MAX_BYTES)
+                    .and_then(|_| fs::read(path).ok()),
+                LineSource::Bytes(bytes) => Some(bytes.to_vec()),
+            };
+            whole.is_some_and(|bytes| decode_bytes(bytes).encoding == EUC_KR)
+        });
+        if !is_euc_kr {
+            return (text, false);
+        }
+        (EUC_KR.decode_without_bom_handling(line).0, true)
+    }
+}
+// CP1252·GBK·EUC-JP 오탐 방지: 비ASCII 문자의 절반 이상이 한글일 때만 EUC-KR 채택
+fn looks_korean(text: &str) -> bool {
+    let mut drawn = 0usize;
+    let mut letters = 0usize;
+    let mut syllables = 0usize;
+    let mut jamo = 0usize;
+    for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+        if is_drawn(ch) {
+            drawn += 1;
+            continue;
+        }
+        letters += 1;
+        syllables += usize::from(matches!(ch, '\u{AC00}'..='\u{D7A3}'));
+        jamo += usize::from(matches!(ch, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'));
+    }
+    let korean = syllables + jamo;
+    if korean > 0 && korean * 2 >= letters + drawn {
+        return true;
+    }
+
+    // 괘선 같은 기호를 빼면 글자의 2/3 이상이 한글
+    syllables >= MIN_PROOF_SYLLABLES && syllables * 3 >= letters * 2
+}
+// 가운뎃점, 줄표, 말줄임, ※, 화살표, 수학, 번호, 괘선, 도형, 전각 공백, 괄호 문자, 단위
+fn is_drawn(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{B7}'
+            | '\u{2015}'
+            | '\u{2025}'
+            | '\u{2026}'
+            | '\u{203B}'
+            | '\u{2190}'..='\u{22FF}'
+            | '\u{2460}'..='\u{26FF}'
+            | '\u{3000}'
+            | '\u{3200}'..='\u{33FF}'
+    )
 }
 // 양쪽 바이트 순서로 읽어 친숙한 문자(ASCII·한글)가 75% 이상이고 더 많은 쪽, 없으면 0x00 위치 다수결(75%)
 // (가 U+AC00, 저 U+C800, 였 U+C600 은 반대쪽 자리에 0x00 을 두어 다수결만으로는 순서가 뒤집힘)
@@ -128,11 +214,11 @@ fn sniff_utf16(bytes: &[u8]) -> Option<(&'static Encoding, String)> {
         }
     }
     let total_zeros = even_zeros + odd_zeros;
-    // NUL 이 섞인 유효 UTF-8 ("hello\0") 은 0x00 이 40% 이상일 때만 후보 (ASCII 위주 UTF-16 은 약 50%)
-    if total_zeros * 5 < bytes.len() * 2 && std::str::from_utf8(bytes).is_ok() {
+    if total_zeros == 0 {
         return None;
     }
-    if total_zeros == 0 {
+    // NUL 이 섞인 유효 UTF-8 ("hello\0") 은 0x00 이 40% 이상일 때만 후보 (ASCII 위주 UTF-16 은 약 50%)
+    if total_zeros * 5 < bytes.len() * 2 && std::str::from_utf8(bytes).is_ok() {
         return None;
     }
     let little = familiar_share(bytes, true);
@@ -173,7 +259,88 @@ fn familiar_share(bytes: &[u8], little: bool) -> Option<usize> {
     }
     (familiar * 100).checked_div(total)
 }
-// 4. Re-encode for writes -----------------------------------------------------
+// 4. Text with NUL bytes ------------------------------------------------------
+// NUL 이 있어도 이진이 아닌 파일
+pub enum NulText {
+    // BOM 없는 UTF-16
+    Utf16(&'static Encoding),
+    // 전원 차단 등이 남긴 NUL 구간
+    Gaps,
+}
+// NUL 주변 판정 창
+pub fn sniff_nul_text(reader: &mut impl Read, at_start: bool) -> io::Result<Option<NulText>> {
+    let mut window = Vec::new();
+    let head = reader
+        .by_ref()
+        .take(SNIFF_BYTES as u64)
+        .read_to_end(&mut window)?;
+
+    // 1. BOM 없는 UTF-16 (끝에서 잘린 상위 서로게이트 제외)
+    if at_start {
+        let even = head & !1;
+        let wide = [even, even.saturating_sub(2)]
+            .into_iter()
+            .map(|len| decode_bytes(window[..len].to_vec()).encoding)
+            .find(|encoding| *encoding == UTF_16LE || *encoding == UTF_16BE);
+        if let Some(encoding) = wide {
+            return Ok(Some(NulText::Utf16(encoding)));
+        }
+    }
+
+    // 2. NUL 주변의 글 (이진은 앞부분에서 탈락)
+    if !holds_text(&window, !at_start, head == SNIFF_BYTES) {
+        return Ok(None);
+    }
+    let rest = (NUL_WINDOW_BYTES - SNIFF_BYTES) as u64;
+    reader.take(rest).read_to_end(&mut window)?;
+    let is_cut = window.len() == NUL_WINDOW_BYTES;
+    Ok(holds_text(&window, !at_start, is_cut).then_some(NulText::Gaps))
+}
+// 파일의 첫 NUL 위치(원본 바이트) 주변으로 판정
+pub fn sniff_nul_at(file: &mut (impl Read + Seek), nul_at: u64) -> io::Result<Option<NulText>> {
+    let head = SNIFF_BYTES as u64;
+    let start = if nul_at < head { 0 } else { nul_at - head / 2 };
+    file.seek(SeekFrom::Start(start))?;
+    sniff_nul_text(file, start == 0)
+}
+// NUL 구간을 뺀 나머지가 거의 다 UTF-8·EUC-KR 글자
+fn holds_text(window: &[u8], cut_front: bool, cut_back: bool) -> bool {
+    let gaps = window
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .count();
+    let text: Vec<u8> = window.iter().copied().filter(|byte| *byte != 0).collect();
+    if text.len() < gaps * TEXT_BYTES_PER_GAP {
+        return false;
+    }
+    let mut lines: Vec<&[u8]> = text.split(|byte| *byte == b'\n').collect();
+    if cut_back {
+        lines.pop();
+    }
+    // 잘린 양끝 줄은 온전한 줄이 절반이 안 될 때만
+    let whole = &lines[usize::from(cut_front).min(lines.len())..];
+    let whole_bytes: usize = whole.iter().map(|line| line.len() + 1).sum();
+    let judged = if whole_bytes * 2 >= text.len() {
+        whole
+    } else {
+        &[text.as_slice()]
+    };
+    let joined = judged.join(&b'\n');
+    let decoder = LineDecoder::for_bytes(&joined);
+    let mut chars = 0usize;
+    let mut broken = 0usize;
+    for line in judged {
+        for ch in decoder.decode(line).0.chars() {
+            chars += 1;
+            let is_text = ch != '\u{FFFD}'
+                && (!ch.is_control()
+                    || matches!(ch, '\n' | '\t' | '\r' | '\x07' | '\x08' | '\x0C' | '\x1B'));
+            broken += usize::from(!is_text);
+        }
+    }
+    chars > 0 && broken * TEXT_CHARS_PER_BROKEN <= chars
+}
+// 5. Re-encode for writes -----------------------------------------------------
 // UTF-16 직접 직렬화 (라이브러리 미지원)
 pub fn encode_text<'a>(
     text: &'a str,
@@ -201,11 +368,36 @@ pub fn encode_text<'a>(
     let (bytes, _, unmappable) = encoding.encode(text);
     if unmappable {
         return Err(format!(
-            "text contains characters that {} cannot represent",
-            encoding.name()
+            "text contains characters that {} cannot represent: {}",
+            encoding.name(),
+            list_unmappable(text, encoding)
         ));
     }
     Ok(Cow::Owned(bytes.into_owned()))
+}
+// 바꿀 글자를 알 수 있게 처음 몇 개의 문자와 코드
+fn list_unmappable(text: &str, encoding: &'static Encoding) -> String {
+    const SHOWN_CHARS: usize = 3;
+    let mut found: Vec<char> = Vec::new();
+    let mut utf8 = [0u8; 4];
+    for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+        if found.contains(&ch) || !encoding.encode(ch.encode_utf8(&mut utf8)).2 {
+            continue;
+        }
+        found.push(ch);
+        if found.len() > SHOWN_CHARS {
+            break;
+        }
+    }
+    let mut listed: Vec<String> = found
+        .iter()
+        .take(SHOWN_CHARS)
+        .map(|ch| format!("{ch:?} (U+{:04X})", u32::from(*ch)))
+        .collect();
+    if found.len() > SHOWN_CHARS {
+        listed.push("...".to_string());
+    }
+    listed.join(", ")
 }
 #[cfg(test)]
 mod tests {
@@ -329,5 +521,46 @@ mod tests {
         let (text, legacy) = decode_line(b"plain");
         assert_eq!(text, "plain");
         assert!(!legacy);
+    }
+    #[test]
+    fn drawn_rulers_do_not_hide_korean_text() {
+        let ruler = "─".repeat(25);
+        for text in [
+            format!("/* {ruler} */\n/* 주문 목록 */\nint a = 1;\n/* {ruler} */\n"),
+            format!("제1장 {} 3\n※ ㈜가 → ①\n", "·".repeat(20)),
+        ] {
+            let bytes = encode_text(&text, EUC_KR, false).unwrap().into_owned();
+            let decoded = decode_bytes(bytes.clone());
+            assert_eq!(decoded.text, text);
+            assert_eq!(decoded.encoding, EUC_KR);
+            assert!(!decoded.lossy);
+        }
+        // 한글이 없으면 채택하지 않는다
+        let bytes = encode_text(&ruler, EUC_KR, false).unwrap().into_owned();
+        assert!(decode_bytes(bytes).lossy);
+    }
+    #[test]
+    fn symbols_alone_do_not_make_other_encodings_korean() {
+        let samples: [&[u8]; 4] = [
+            // GBK "// 错误……", GBK "■配置■"
+            b"// \xB4\xED\xCE\xF3\xA1\xAD\xA1\xAD\n",
+            b"\xA1\xF6\xC5\xE4\xD6\xC3\xA1\xF6\n",
+            // EUC-JP "△□ 日本", "■■ 設定 ■■"
+            b"\xA2\xA4\xA2\xA2 \xC6\xFC\xCB\xDC\n",
+            b"\xA2\xA3\xA2\xA3 \xC0\xDF\xC4\xEA \xA2\xA3\xA2\xA3\n",
+        ];
+        for bytes in samples {
+            let decoded = decode_bytes(bytes.to_vec());
+            assert!(decoded.lossy, "{}", EUC_KR.decode(bytes).0);
+            assert_eq!(decoded.encoding, UTF_8);
+        }
+    }
+    #[test]
+    fn unmappable_error_names_the_characters() {
+        let error = encode_text("가 — 🙂 — ✅ ❌", EUC_KR, false).unwrap_err();
+        assert_eq!(
+            error,
+            "text contains characters that EUC-KR cannot represent: '—' (U+2014), '🙂' (U+1F642), '✅' (U+2705), ..."
+        );
     }
 }

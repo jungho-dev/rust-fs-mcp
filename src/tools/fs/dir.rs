@@ -13,7 +13,11 @@ use crate::core::response::RawResult;
 use crate::tools::args::common::{bool_field, path_in_heavy_dir, readable_path};
 use serde_json::{Value, json};
 use std::fs;
+use std::io;
 use std::path::Path;
+
+// 못 읽은 하위 폴더 안내의 이름 수 상한
+const SHOWN_UNREADABLE: usize = 5;
 
 // 1. Directory tools ----------------------------------------------------------
 pub fn handle_dir_create(args: &Value) -> RawResult {
@@ -110,16 +114,20 @@ fn list_dir_item(item: &Value, allow_missing: bool) -> RawResult {
     }
     // Collect max+1 entries so "exactly max" and "actually truncated" are distinguishable
     // (the previous len >= max check reported a false positive at the boundary).
-    let (mut entries, backend) = match list_dir_native(
+    let (listing, backend) = match list_dir_native(
         &path,
         depth,
         max_entries.saturating_add(1),
         include_files,
         &excludes,
     ) {
-        Ok(entries) => (entries, Some("native-rust")),
+        Ok(listing) => (listing, Some("native-rust")),
         Err(error) => return RawResult::error(error),
     };
+    let Listing {
+        mut entries,
+        unreadable,
+    } = listing;
     let truncated = entries.len() > max_entries;
     entries.truncate(max_entries);
 
@@ -134,6 +142,13 @@ fn list_dir_item(item: &Value, allow_missing: bool) -> RawResult {
         && let Some(Value::String(text)) = result.content[0].get_mut("text")
     {
         text.push_str(&note);
+    }
+    if let Some(structured) = result.structured.as_mut()
+        && let Some(Value::String(text)) = result.content[0].get_mut("text")
+        && !unreadable.is_empty()
+    {
+        structured["unreadable"] = json!(unreadable.len());
+        text.push_str(&describe_unreadable(&unreadable));
     }
     result
 }
@@ -155,6 +170,16 @@ fn describe_unlisted(path: &Path, asked: &ExcludeSet, defaults: &ExcludeSet) -> 
         "[0 entries, but {} hidden by default (noDefaultExcludes: true)]",
         names.join(", ")
     ))
+}
+fn describe_unreadable(unreadable: &[String]) -> String {
+    let shown = &unreadable[..unreadable.len().min(SHOWN_UNREADABLE)];
+    let left = unreadable.len() - shown.len();
+    let more = if left > 0 {
+        format!(", and {left} more")
+    } else {
+        String::new()
+    };
+    format!("\n[not listed: {}{more}]", shown.join(", "))
 }
 fn dir_list_result(
     path: &Path,
@@ -187,16 +212,22 @@ fn dir_list_result(
     result
 }
 // 2. Native directory walk ----------------------------------------------------
+#[derive(Default)]
+struct Listing {
+    entries: Vec<String>,
+    // 못 읽은 하위 폴더와 까닭
+    unreadable: Vec<String>,
+}
 fn list_dir_native(
     path: &Path,
     depth: usize,
     max_entries: usize,
     include_files: bool,
     excludes: &[String],
-) -> Result<Vec<String>, String> {
-    let mut entries = Vec::new();
+) -> Result<Listing, String> {
+    let mut listing = Listing::default();
     if depth == 0 || max_entries == 0 {
-        return Ok(entries);
+        return Ok(listing);
     }
     let excludes = ExcludeSet::new(excludes);
     let ctx = DirCollect {
@@ -207,9 +238,10 @@ fn list_dir_native(
         excludes: &excludes,
     };
 
-    collect_dir_entries(&ctx, path, 1, &mut entries)?;
-    entries.sort();
-    Ok(entries)
+    collect_dir_entries(&ctx, path, 1, &mut listing)
+        .map_err(|error| format!("Failed to list {}: {error}", path.display()))?;
+    listing.entries.sort();
+    Ok(listing)
 }
 struct DirCollect<'a> {
     root: &'a Path,
@@ -222,25 +254,23 @@ fn collect_dir_entries(
     ctx: &DirCollect<'_>,
     dir: &Path,
     current_depth: usize,
-    entries: &mut Vec<String>,
-) -> Result<(), String> {
-    if entries.len() >= ctx.max_entries {
+    listing: &mut Listing,
+) -> io::Result<()> {
+    if listing.entries.len() >= ctx.max_entries {
         return Ok(());
     }
-    let mut dir_entries = fs::read_dir(dir)
-        .map_err(|error| format!("Failed to list {}: {error}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
+    let mut dir_entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     // 전역 정렬(list_dir_native)이 최종 순서를 잡으므로, 절단이 없을 때(maxEntries 무제한)는
     // 디렉터리별 정렬을 건너뛴다(이중 정렬 제거).
     if ctx.max_entries != usize::MAX {
         dir_entries.sort_by_cached_key(|entry| entry.file_name());
     }
 
+    let entries = &mut listing.entries;
     let mut children = Vec::new();
     for entry in dir_entries {
         let path = entry.path();
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        let file_type = entry.file_type()?;
         let is_dir = file_type.is_dir();
         let Some(mut rel) = native_entry_name(ctx.root, &path, is_dir) else {
             continue;
@@ -272,8 +302,12 @@ fn collect_dir_entries(
         }
     }
     for child in children {
-        collect_dir_entries(ctx, &child, current_depth + 1, entries)?;
-        if entries.len() >= ctx.max_entries {
+        // 못 읽는 하위 폴더는 나머지 목록을 막지 않는다
+        if let Err(error) = collect_dir_entries(ctx, &child, current_depth + 1, listing) {
+            let name = native_entry_name(ctx.root, &child, true).unwrap_or_default();
+            listing.unreadable.push(format!("{name} ({error})"));
+        }
+        if listing.entries.len() >= ctx.max_entries {
             return Ok(());
         }
     }
@@ -648,6 +682,61 @@ mod tests {
         assert!(text.contains("node_modules/"), "{text}");
         assert!(text.contains(".git/"), "{text}");
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    // 공유 없이 연 폴더는 목록을 못 읽는다 (ACL 거부는 백업 권한이 무시)
+    #[cfg(windows)]
+    fn block_listing(dir: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(0);
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        options.open(dir).unwrap()
+    }
+    #[cfg(unix)]
+    fn block_listing(dir: &Path) -> fs::File {
+        use std::os::unix::fs::PermissionsExt;
+        let held = fs::File::open(dir).unwrap();
+        held.set_permissions(fs::Permissions::from_mode(0o000))
+            .unwrap();
+        held
+    }
+    #[cfg(windows)]
+    fn unblock_listing(held: fs::File) {
+        drop(held);
+    }
+    #[cfg(unix)]
+    fn unblock_listing(held: fs::File) {
+        use std::os::unix::fs::PermissionsExt;
+        held.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    #[test]
+    fn unreadable_subfolder_does_not_hide_the_rest() {
+        let dir = make_temp_dir("rust-fs-mcp-dir-denied");
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(dir.join("open")).unwrap();
+        fs::write(dir.join("open/a.txt"), "a").unwrap();
+        let root = dir.display().to_string();
+        let held = block_listing(&locked);
+        // root 는 권한을 무시
+        let is_blocked = cfg!(windows) || fs::read_dir(&locked).is_err();
+        let listed = list_dir_item(&json!({ "path": root }), false);
+        let alone = list_dir_item(&json!({ "path": locked.display().to_string() }), false);
+        unblock_listing(held);
+        if is_blocked {
+            assert!(!listed.is_error, "{listed:?}");
+            let text = listed.content[0]["text"].as_str().unwrap();
+            let start = format!("{root}:\nlocked/\nopen/\nopen/a.txt\n[not listed: locked/ (");
+            assert!(text.starts_with(&start), "{text}");
+            let structured = listed.structured.as_ref().unwrap();
+            assert_eq!(structured["entryCount"], 3);
+            assert_eq!(structured["unreadable"], 1);
+            // 요청한 폴더 자체는 오류
+            assert!(alone.is_error, "{alone:?}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

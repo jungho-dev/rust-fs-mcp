@@ -2,29 +2,42 @@
 //! tools::fs::read
 //!
 //! file-read handler: text windows, legacy encodings, directories, images, binaries, and isUrl reads.
-//! An isUrl response without readable text (non-2xx, challenge, binary, empty) is an error.
+//! An isUrl PDF gives the text of its pages (tools::web::pdf); a response without readable text
+//! (non-2xx, challenge, other binary, empty) is an error.
 //!
 
 use super::convert::{image_to_webp, parse_pages, pdf_text};
 use super::shared::{OpenFailure, open_regular_file, read_items, usize_field, window_line_count};
-use crate::core::args_ref::read_text_slice;
-use crate::core::batch::{BatchItem, READ_PLAN, create_batch_response, run_batch_parallel};
+use crate::core::batch::{
+    BatchItem, BatchPlan, READ_PLAN, create_batch_response, run_batch_parallel,
+};
 use crate::core::config::describe_nearby;
-use crate::core::encoding::{decode_bytes, looks_utf16};
+use crate::core::encoding::{LineDecoder, NulText, decode_bytes, looks_utf16, sniff_nul_at};
 use crate::core::response::RawResult;
 use crate::core::web::{DumpMode, FetchOptions, FetchedPage, binary_body, http_fetch, render_html};
 use crate::tools::args::common::{bool_field, char_byte_index, readable_path};
+use crate::tools::web::{is_pdf, read_pdf_pages};
 use base64::{Engine as _, engine::general_purpose};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::Instant;
 
 // 이 크기를 넘는 png/jpg/gif/webp 원본은 magick 으로 2000px WebP 축소 (API 이미지 5 MB 한도)
 const NATIVE_IMAGE_MAX_BYTES: usize = 5_000_000;
 // 호출 1건의 이미지 원본 합계 상한: base64 약 12 MB 로 클라이언트 stdio 한 줄 한도(16 MiB) 아래를 유지
 const IMAGE_CALL_MAX_BYTES: usize = 9_000_000;
+// 이미지 형식을 가리는 앞부분
+const IMAGE_HEAD_BYTES: u64 = 12;
+// 이미지 축소는 magick 프로세스마다 여러 코어를 써서 넷까지만 함께
+const SHRINK_PLAN: BatchPlan = BatchPlan {
+    min_parallel: 2,
+    max_workers: 4,
+};
+// 창 읽기의 판독 단위
+const WINDOW_CHUNK_BYTES: usize = 64 * 1024;
 // isUrl 오류에 싣는 본문 앞부분 글자 수
 const URL_SNIPPET_CHARS: usize = 600;
 
@@ -78,46 +91,84 @@ fn fit_image_budget(results: &mut [BatchItem]) {
         return;
     }
 
-    // 2. 큰 순서로 축소, 이미 축소·변환된 이미지는 건너뜀
-    let mut order: Vec<usize> = (0..results.len()).collect();
+    // 2. 큰 순서의 축소 대상 (이미 축소·변환된 이미지 제외)
+    let mut order: Vec<usize> = (0..results.len())
+        .filter(|&index| {
+            let structured = results[index].result.structured.as_ref();
+            image_bytes(&results[index]) > 0
+                && structured.is_some_and(|structured| {
+                    structured.get("downscaledFrom").is_none()
+                        && structured.get("convertedFrom").is_none()
+                })
+        })
+        .collect();
     order.sort_by_key(|&index| std::cmp::Reverse(image_bytes(&results[index])));
-    for index in order {
-        let before = image_bytes(&results[index]);
-        if total <= IMAGE_CALL_MAX_BYTES || before == 0 {
-            break;
-        }
-        let result = &mut results[index].result;
-        let Some(structured) = result.structured.as_mut() else {
-            continue;
-        };
-        let shrunk_already =
-            structured.get("downscaledFrom").is_some() || structured.get("convertedFrom").is_some();
-        let (Some(path), Some(mime_type)) =
-            (structured["path"].as_str(), structured["mimeType"].as_str())
-        else {
-            continue;
-        };
-        if shrunk_already {
-            continue;
-        }
-        let webp = match image_to_webp(Path::new(path), mime_type.trim_start_matches("image/")) {
-            Ok(webp) if webp.len() < before => webp,
-            Ok(_) => continue,
-            Err(error) => {
+
+    // 3. 절반으로 준다고 보고 모자란 만큼 함께 변환, 상한에 들 때까지 큰 순서로 반영
+    let mut left = order.as_slice();
+    while total > IMAGE_CALL_MAX_BYTES && !left.is_empty() {
+        let mut expected = total;
+        let wave = left
+            .iter()
+            .take(SHRINK_PLAN.max_workers)
+            .take_while(|&&index| {
+                let is_short = expected > IMAGE_CALL_MAX_BYTES;
+                expected -= image_bytes(&results[index]) / 2;
+                is_short
+            })
+            .count();
+        let (wave, rest) = left.split_at(wave);
+        left = rest;
+        let items: Vec<Value> = wave
+            .iter()
+            .filter_map(|&index| results[index].result.structured.clone())
+            .collect();
+        for (&index, shrunk) in
+            wave.iter()
+                .zip(run_batch_parallel(&items, SHRINK_PLAN, shrink_item))
+        {
+            let before = image_bytes(&results[index]);
+            let after = image_bytes(&shrunk);
+            if shrunk.result.is_error {
                 // 축소 실패는 원본 유지: 전송 한도는 jsonrpc 서버의 응답 크기 가드가 지킨다
-                eprintln!("rust-fs-mcp: image budget shrink failed path={path}: {error}");
+                eprintln!(
+                    "rust-fs-mcp: image budget shrink failed: {:?}",
+                    shrunk.result.content
+                );
+            }
+            let is_smaller = (1..before).contains(&after);
+            if total <= IMAGE_CALL_MAX_BYTES || !is_smaller {
                 continue;
             }
-        };
-        total = total - before + webp.len();
-        result.content[0] = json!({
+            total = total - before + after;
+            let result = &mut results[index].result;
+            result.content = shrunk.result.content;
+            if let Some(structured) = result.structured.as_mut() {
+                structured["downscaledFrom"] = json!(before);
+                structured["bytes"] = json!(after);
+                structured["mimeType"] = json!("image/webp");
+            }
+        }
+    }
+}
+// 이미지 항목의 구조화 결과(path, mimeType)를 받아 줄인 이미지 블록을 만든다
+fn shrink_item(item: &Value) -> RawResult {
+    let (Some(path), Some(mime_type)) = (item["path"].as_str(), item["mimeType"].as_str()) else {
+        return RawResult::error("image path is missing");
+    };
+    let webp = match image_to_webp(Path::new(path), mime_type.trim_start_matches("image/")) {
+        Ok(webp) => webp,
+        Err(error) => return RawResult::error(format!("{path}: {error}")),
+    };
+    RawResult {
+        content: vec![json!({
             "type": "image",
             "data": general_purpose::STANDARD.encode(&webp),
             "mimeType": "image/webp"
-        });
-        structured["downscaledFrom"] = json!(before);
-        structured["bytes"] = json!(webp.len());
-        structured["mimeType"] = json!("image/webp");
+        })],
+        structured: Some(json!({ "bytes": webp.len() })),
+        is_error: false,
+        meta: Map::new(),
     }
 }
 // Per-item whole-file cap. 0 is the disabled sentinel (every call site below only caps when
@@ -159,9 +210,18 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
             return RawResult::error(format!("Failed to read {}: {error}", path.display()));
         }
     };
-    if let Some(mime_type) = image_mime(&path) {
+    let image = match sniff_image(&path, &mut file) {
+        Ok(image) => image,
+        Err(error) => {
+            return RawResult::error(format!("Failed to read {}: {error}", path.display()));
+        }
+    };
+    if let Some(ImageKind::Sent(mime_type)) = image {
         let mut bytes = Vec::new();
-        if let Err(error) = file.read_to_end(&mut bytes) {
+        let read = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut bytes));
+        if let Err(error) = read {
             return RawResult::error(format!("Failed to read {}: {error}", path.display()));
         }
         // 큰 원본 축소, magick 이 없거나 실패하면 원본 그대로
@@ -193,11 +253,14 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
     }
 
     // 변환 대상: 웹 밖 이미지 → WebP (magick), PDF → 쪽별 텍스트 (pdftotext)
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+    let extension = match image {
+        Some(ImageKind::Converted(coder)) => coder.to_string(),
+        _ => path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default(),
+    };
     let pages = item.get("pages").and_then(Value::as_str);
     if pages.is_some() && extension != "pdf" {
         return RawResult::error(format!(
@@ -247,7 +310,8 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
             .get("length")
             .and_then(Value::as_u64)
             .map(|value| value as usize);
-        let window = slice_chars(&text, offset, length);
+        let mut window = slice_chars(&text, offset, length);
+        window.push_str(&describe_past_end("file", &text, offset, length));
         let mut structured = json!({
             "path": path.display().to_string(),
             "pdf": true,
@@ -294,21 +358,29 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
                 Err(error) => return RawResult::error(error),
             }
         }
-        // non-ASCII 파일(위 fast path 포기 포함)과 offset>0 은 args_ref 의 증분 UTF-8
-        // 스트리밍으로 처리: 전체 파일을 메모리에 올리지 않고 char offset 을 정확히 반영한다.
-        // 윈도우에 NUL 이 섞이면(이진 파일) None 반환, 아래 전체 읽기 폴백의 기존 binary
+        // non-ASCII 파일(위 fast path 포기 포함)과 offset>0 은 증분 UTF-8 스트리밍으로 처리:
+        // 전체 파일을 메모리에 올리지 않고 char offset 을 정확히 반영한다.
+        // 이진이나 UTF-16 의 NUL 이 섞이면 None 반환, 아래 전체 읽기 폴백의 기존 binary
         // 판정을 그대로 탄다.
-        if let Some((content, line_count, byte_size)) =
-            read_text_window(&path, offset, length, metadata.len())
-        {
+        if let Some(window) = read_text_window(&mut file, offset, length) {
+            let mut structured = json!({
+                "path": path.display().to_string(),
+                "bytes": metadata.len(),
+                "lineCount": window_line_count(&window.content),
+                "offset": offset
+            });
+            if offset > 0 {
+                structured["startLine"] = json!(window.start_line);
+            }
+            if window.nul_count > 0 {
+                structured["nulBytesShownAsSpaces"] = json!(window.nul_count);
+            }
+            let past_end = window.whole_chars.map_or_else(String::new, |count| {
+                format!("[no text at offset {offset}: the file has {count} characters]")
+            });
             return RawResult::structured(
-                format!("{}:\n{}", path.display(), content),
-                json!({
-                    "path": path.display().to_string(),
-                    "bytes": byte_size,
-                    "lineCount": line_count,
-                    "offset": offset
-                }),
+                format!("{}:\n{}{past_end}", path.display(), window.content),
+                structured,
             );
         }
     }
@@ -356,15 +428,33 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
         return RawResult::error(format!("Failed to read {}: {error}", path.display()));
     }
 
-    // UTF-16 우선 판정 (BOM 또는 무BOM 스니프, NUL 포함)
-    if bytes.contains(&0) && !looks_utf16(&bytes) {
+    // UTF-16 우선 판정 (BOM 또는 무BOM 스니프, NUL 포함), 나머지는 NUL 구간이 있는 글과 이진
+    let first_nul = memchr::memchr(0, &bytes).filter(|_| !looks_utf16(&bytes));
+    let has_gaps = first_nul.is_some_and(|at| {
+        let verdict = sniff_nul_at(&mut Cursor::new(&bytes), at as u64);
+        matches!(verdict, Ok(Some(NulText::Gaps)))
+    });
+    if first_nul.is_some() && !has_gaps {
         return binary_result(&path, bytes);
     }
     let byte_len = bytes.len();
-    // UTF-8 무복사, 그 외 재디코딩
-    let decoded = decode_bytes(bytes);
-    let encoding_label = decoded.legacy_label();
-    let text = decoded.text;
+    let (text, encoding_label) = if has_gaps {
+        // 구간이 자른 글자만 깨지게 줄과 구간 단위 디코딩
+        let decoder = LineDecoder::for_bytes(&bytes);
+        let mut text = String::with_capacity(bytes.len());
+        let mut is_euc_kr = false;
+        for part in bytes.split_inclusive(|byte| matches!(byte, b'\n' | 0)) {
+            let (part, is_legacy) = decoder.decode(part);
+            text.push_str(&part);
+            is_euc_kr |= is_legacy;
+        }
+        (text, is_euc_kr.then_some("EUC-KR"))
+    } else {
+        // UTF-8 무복사, 그 외 재디코딩
+        let decoded = decode_bytes(bytes);
+        let label = decoded.legacy_label();
+        (decoded.text, label)
+    };
 
     // Replaces the line-slice cost of text.lines().count() with a SIMD newline scan (memchr).
     let lf_count = memchr::memchr_iter(b'\n', text.as_bytes()).count();
@@ -390,11 +480,20 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
     let truncated = maybe_over_cap && total_chars.saturating_sub(offset) > max_chars;
     let effective_length = if truncated { Some(max_chars) } else { length };
     // whole-read(offset 0·길이 미지정·미절단)는 slice_chars 의 전체 재복사를 피하고 text 를 그대로 본문에 씀
-    let sliced: Cow<'_, str> = if offset == 0 && effective_length.is_none() {
+    let mut sliced: Cow<'_, str> = if offset == 0 && effective_length.is_none() {
         Cow::Borrowed(&text)
     } else {
         Cow::Owned(slice_chars(&text, offset, effective_length))
     };
+    // 글자 수를 지키는 표시: NUL 하나를 공백 하나로
+    let nul_count = if has_gaps {
+        memchr::memchr_iter(0, sliced.as_bytes()).count()
+    } else {
+        0
+    };
+    if nul_count > 0 {
+        sliced = Cow::Owned(sliced.replace('\0', " "));
+    }
 
     let mut structured = json!({
         "path": path.display().to_string(),
@@ -402,11 +501,17 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
         "lineCount": line_count
     });
     if offset > 0 {
+        let skipped = &text.as_bytes()[..char_byte_index(&text, offset)];
         structured["offset"] = json!(offset);
+        structured["startLine"] = json!(memchr::memchr_iter(b'\n', skipped).count() + 1);
     }
     if let Some(label) = encoding_label {
         structured["encoding"] = json!(label);
     }
+    if nul_count > 0 {
+        structured["nulBytesShownAsSpaces"] = json!(nul_count);
+    }
+    let past_end = describe_past_end("file", &text, offset, length);
     let body = if truncated {
         structured["truncated"] = json!(true);
         structured["returnedChars"] = json!(max_chars);
@@ -417,34 +522,59 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
             sliced
         )
     } else {
-        format!("{}:\n{}", path.display(), sliced)
+        format!("{}:\n{}{past_end}", path.display(), sliced)
     };
 
     RawResult::structured(body, structured)
 }
 // isUrl routes through core::web: TLS-capable (HTTPS works), SSRF-guarded, and body-capped.
-// Only a 2xx text body is a result; anything else is an error that names the next step.
+// Only a 2xx text or PDF body is a result; anything else is an error that names the next step.
 fn read_url_item(item: &Value) -> RawResult {
     let Some(url) = item.get("path").and_then(Value::as_str) else {
         return RawResult::error("path must be a URL string");
     };
 
-    let page = match http_fetch(url, &FetchOptions::default(), false) {
+    let started = Instant::now();
+    let opts = FetchOptions::default();
+    let page = match http_fetch(url, &opts, false) {
         Ok(page) => page,
         Err(error) => return RawResult::error(error),
     };
-    if let Some(problem) = url_page_problem(&page) {
-        return RawResult::error(problem);
-    }
-    let content = page.body_text();
+    let is_served = page.challenge.is_none() && (200..300).contains(&page.status);
+    let is_pdf_page = is_served && is_pdf(&page.body);
+    let pages = item
+        .get("pages")
+        .and_then(Value::as_str)
+        .filter(|_| is_pdf_page);
+    let range = match pages.map(parse_pages).transpose() {
+        Ok(range) => range,
+        Err(error) => return RawResult::error(error),
+    };
+    let readable = match url_page_problem(&page) {
+        Some(problem) if is_pdf_page => {
+            let elapsed = started.elapsed().as_millis() as u64;
+            let limits = FetchOptions {
+                timeout_ms: opts.timeout_ms.saturating_sub(elapsed),
+                ..opts
+            };
+            read_pdf_pages(&page.body, range, &limits)
+                .map_err(|reason| format!("{problem} (text not read here: {reason})"))
+        }
+        Some(problem) => Err(problem),
+        None => Ok(page.body_text()),
+    };
+    let content = match readable {
+        Ok(content) => content,
+        Err(problem) => return RawResult::error(problem),
+    };
     let offset = usize_field(item, "offset", 0);
-    let sliced = slice_chars(
-        &content,
-        offset,
-        item.get("length")
-            .and_then(Value::as_u64)
-            .map(|value| value as usize),
-    );
+    let length = item
+        .get("length")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize);
+    let mut sliced = slice_chars(&content, offset, length);
+    let noun = if is_pdf_page { "file" } else { "page" };
+    sliced.push_str(&describe_past_end(noun, &content, offset, length));
 
     let mut structured = json!({
         "url": url,
@@ -453,6 +583,13 @@ fn read_url_item(item: &Value) -> RawResult {
         "contentType": page.content_type,
         "bytes": page.body.len()
     });
+    if is_pdf_page {
+        structured["pdf"] = json!(true);
+        structured["chars"] = json!(content.chars().count());
+    }
+    if let Some(pages) = pages {
+        structured["pages"] = json!(pages);
+    }
     if offset > 0 {
         structured["offset"] = json!(offset);
     }
@@ -536,21 +673,53 @@ fn read_directory(path: &Path) -> RawResult {
     )
 }
 // 2. Image and binary payloads ------------------------------------------------
-fn image_mime(path: &Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
-        Some("gif") => Some("image/gif"),
-        Some("webp") => Some("image/webp"),
-        // svg/bmp are intentionally NOT image content: MCP image blocks reach models that
-        // accept png/jpeg/gif/webp only, and an svg source must stay readable as text.
-        _ => None,
+enum ImageKind {
+    // 그대로 보내는 형식의 MIME
+    Sent(&'static str),
+    // magick 으로 바꿔 보내는 형식
+    Converted(&'static str),
+}
+// 이름이 웹 이미지인 파일의 실제 형식. API 는 바이트와 다른 MIME 을 거부하고, 이름만 이미지인 글은 글로 읽는다.
+fn sniff_image(path: &Path, file: &mut fs::File) -> io::Result<Option<ImageKind>> {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    // svg/bmp are intentionally NOT image content: MCP image blocks reach models that
+    // accept png/jpeg/gif/webp only, and an svg source must stay readable as text.
+    let is_named = extension.is_some_and(|extension| {
+        ["png", "jpg", "jpeg", "gif", "webp"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    });
+    if !is_named {
+        return Ok(None);
     }
+    let mut head = Vec::new();
+    file.take(IMAGE_HEAD_BYTES).read_to_end(&mut head)?;
+    Ok(match head.as_slice() {
+        [0x89, b'P', b'N', b'G', ..] => Some(ImageKind::Sent("image/png")),
+        [0xFF, 0xD8, 0xFF, ..] => Some(ImageKind::Sent("image/jpeg")),
+        [b'G', b'I', b'F', b'8', ..] => Some(ImageKind::Sent("image/gif")),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P'] => {
+            Some(ImageKind::Sent("image/webp"))
+        }
+        [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', _] => {
+            Some(ImageKind::Converted("avif"))
+        }
+        [
+            _,
+            _,
+            _,
+            _,
+            b'f',
+            b't',
+            b'y',
+            b'p',
+            b'h',
+            b'e',
+            b'i' | b'v',
+            _,
+        ] => Some(ImageKind::Converted("heic")),
+        _ => None,
+    })
 }
 fn binary_result(path: &Path, bytes: Vec<u8>) -> RawResult {
     // Binary reads honor the same read cap as text: encode at most read_max_chars base64 chars
@@ -584,6 +753,14 @@ fn binary_result(path: &Path, bytes: Vec<u8>) -> RawResult {
     )
 }
 // 3. Window readers -----------------------------------------------------------
+// 끝을 지난 offset 의 빈 본문 설명 (bytes 를 글자 수로 읽은 요청이 흔함)
+fn describe_past_end(noun: &str, text: &str, offset: usize, length: Option<usize>) -> String {
+    if offset == 0 || length == Some(0) || char_byte_index(text, offset) < text.len() {
+        return String::new();
+    }
+    let count = text.chars().count();
+    format!("[no text at offset {offset}: the {noun} has {count} characters]")
+}
 fn slice_chars(text: &str, offset: usize, length: Option<usize>) -> String {
     let start = char_byte_index(text, offset);
     let end = length
@@ -591,22 +768,109 @@ fn slice_chars(text: &str, offset: usize, length: Option<usize>) -> String {
         .unwrap_or(text.len());
     text[start..end].to_string()
 }
-// offset(char 단위)/length 윈도우를 args_ref 의 증분 UTF-8 스트리밍으로 읽는다. seek 를
-// 쓰지 않아 char offset 을 항상 정확히 반영하며, 청크 단위 디코딩이라 전체 파일을
-// 메모리에 올리지 않는다. 윈도우에 NUL 이 섞이거나(이진 파일) invalid UTF-8 이면 None을
-// 반환해 호출부가 기존 전체 읽기 폴백(binary 판정 포함)으로 넘어가게 한다.
+struct TextWindow {
+    content: String,
+    // offset 의 글자가 있는 줄 (1부터)
+    start_line: usize,
+    // 공백으로 바꾼 NUL 수
+    nul_count: usize,
+    // offset 이 끝을 지났을 때의 파일 글자 수
+    whole_chars: Option<usize>,
+}
+// offset(char 단위)/length 윈도우를 증분 UTF-8 스트리밍으로 읽고 앞쪽 줄을 센다. seek 로
+// 건너뛰지 않아 char offset 을 항상 정확히 반영하며, 청크 단위 디코딩이라 전체 파일을
+// 메모리에 올리지 않는다. NUL 이 섞인 윈도우가 이진이나 UTF-16 이거나 invalid UTF-8 이면
+// None을 반환해 호출부가 전체 읽기 폴백(binary 판정)으로 넘어가게 한다.
 fn read_text_window(
-    path: &Path,
+    file: &mut fs::File,
     offset: usize,
     length: Option<usize>,
-    file_size: u64,
-) -> Option<(String, usize, u64)> {
-    let content = read_text_slice(path, offset, length).ok()?;
-    if content.contains('\0') {
+) -> Option<TextWindow> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut window = TextWindow {
+        content: String::new(),
+        start_line: 1,
+        nul_count: 0,
+        whole_chars: None,
+    };
+    let mut skip = offset;
+    let mut take = length.unwrap_or(usize::MAX);
+    let mut chunk = vec![0u8; WINDOW_CHUNK_BYTES];
+    // 청크 끝에서 잘려 다음 청크 앞에 남긴 바이트 수
+    let mut held = 0usize;
+    // 청크 앞까지의 바이트 수와 파일의 첫 NUL 위치
+    let mut passed = 0u64;
+    let mut first_nul = None;
+    while take > 0 {
+        // 1. 온전한 글자까지의 판독
+        let read = file.read(&mut chunk[held..]).ok()?;
+        if read == 0 {
+            break;
+        }
+        let filled = held + read;
+        let text = match std::str::from_utf8(&chunk[..filled]) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&chunk[..error.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
+
+        // 2. 건너뛸 글자의 줄 수, 창에 담을 글자
+        let (start, skipped) = split_at_char(text, skip);
+        skip -= skipped;
+        window.start_line += memchr::memchr_iter(b'\n', &text.as_bytes()[..start]).count();
+        let (end, taken) = split_at_char(&text[start..], take);
+        take -= taken;
+        window.content.push_str(&text[start..start + end]);
+        let valid = text.len();
+        if first_nul.is_none() {
+            first_nul = memchr::memchr(0, text.as_bytes()).map(|index| passed + index as u64);
+        }
+        passed += valid as u64;
+        chunk.copy_within(valid..filled, 0);
+        held = filled - valid;
+    }
+    // 파일 끝에서 잘린 글자
+    if take > 0 && held > 0 {
         return None;
     }
-    let line_count = window_line_count(&content);
-    Some((content, line_count, file_size))
+
+    // 3. 끝을 지난 offset 의 파일 글자 수
+    if window.content.is_empty() && offset > 0 && length != Some(0) {
+        window.whole_chars = Some(offset - skip);
+    }
+
+    // 4. 글 속의 NUL 구간 (글자 수를 지키도록 하나씩 공백)
+    window.nul_count = memchr::memchr_iter(0, window.content.as_bytes()).count();
+    let is_judged = window.nul_count > 0 || window.whole_chars.is_some();
+    if let Some(nul_at) = first_nul.filter(|_| is_judged) {
+        let verdict = sniff_nul_at(file, nul_at).ok()?;
+        if !matches!(verdict, Some(NulText::Gaps)) {
+            return None;
+        }
+        window.content = window.content.replace('\0', " ");
+    }
+    Some(window)
+}
+// 앞에서 count 글자까지의 바이트 위치와 실제 글자 수
+fn split_at_char(text: &str, count: usize) -> (usize, usize) {
+    if text.is_ascii() || count >= text.len() {
+        let end = count.min(text.len());
+        let chars = if text.is_ascii() {
+            end
+        } else {
+            text.chars().count()
+        };
+        return (end, chars);
+    }
+    let end = char_byte_index(text, count);
+    let chars = if end < text.len() {
+        count
+    } else {
+        text.chars().count()
+    };
+    (end, chars)
 }
 fn read_ascii_slice(
     file: &mut fs::File,
@@ -666,6 +930,8 @@ fn read_ascii_slice(
 mod tests {
     use super::*;
     use crate::tools::fs::make_temp_dir;
+    use crate::tools::web::two_page_pdf;
+    use encoding_rs::EUC_KR;
 
     #[test]
     fn char_offset_after_leading_non_ascii_returns_correct_window() {
@@ -801,6 +1067,11 @@ mod tests {
             "<html><body><p>No such page</p>{}</body></html>",
             "x".repeat(900)
         );
+        let blank_pdf = two_page_pdf("", "");
+        let pdf_size = format!(
+            "is a PDF document ({} bytes, application/pdf)",
+            blank_pdf.len()
+        );
         let cases: [(&str, &str, &str, &[&str]); 7] = [
             (
                 "404 Not Found",
@@ -833,11 +1104,11 @@ mod tests {
             (
                 "200 OK",
                 "application/pdf",
-                "%PDF-1.7\n1 0 obj",
+                &blank_pdf,
                 &[
                     "HTTP 200",
-                    "is a PDF document (16 bytes, application/pdf)",
-                    "download-to-file",
+                    &pdf_size,
+                    "save it with download-to-file, then open it with file-read (text not read here: ",
                 ],
             ),
             (
@@ -870,6 +1141,58 @@ mod tests {
         }
     }
     #[test]
+    fn url_pdf_gives_the_text_of_its_pages() {
+        let read = |status: &str, extra: Value| {
+            let body = two_page_pdf("Alpha", "Beta");
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (url, server) = crate::core::web::serve_loopback_http(0, move |_| response);
+            let mut item = json!({ "path": url, "isUrl": true });
+            item.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let result = read_item(&item, false);
+            server.join().unwrap();
+            let text = result.content[0]["text"].as_str().unwrap().to_string();
+            let shown = text.replace(&url, "URL");
+            (shown, result.structured.unwrap_or_default())
+        };
+
+        let (text, _) = read("404 Not Found", json!({}));
+        assert!(text.contains("HTTP 404"), "{text}");
+        assert!(!text.contains("Alpha"), "{text}");
+        let (text, _) = read("200 OK", json!({ "pages": "2-1" }));
+        assert!(text.contains("pages must be"), "{text}");
+
+        let (text, structured) = read("200 OK", json!({}));
+        // pdftotext 미설치 시 생략
+        if text.contains("pdftotext not found") {
+            eprintln!("skip url_pdf_gives_the_text_of_its_pages: {text}");
+            return;
+        }
+        let whole = "--- page 1 ---\nAlpha\n--- page 2 ---\nBeta";
+        assert_eq!(text, format!("URL:\n{whole}"));
+        assert_eq!(structured["pdf"], true);
+        assert_eq!(structured["chars"], whole.len());
+        assert_eq!(structured["status"], 200);
+
+        let (text, structured) = read("200 OK", json!({ "pages": "2" }));
+        assert_eq!(text, "URL:\n--- page 2 ---\nBeta");
+        assert_eq!(structured["pages"], "2");
+        let (text, _) = read("200 OK", json!({ "offset": 15, "length": 5 }));
+        assert_eq!(text, "URL:\nAlpha");
+        let (text, _) = read("200 OK", json!({ "offset": 900 }));
+        assert!(text.contains("the file has "), "{text}");
+        // 없는 쪽 (pdftotext 버전별 빈 출력이나 오류 종료)
+        let (text, _) = read("200 OK", json!({ "pages": "9" }));
+        let is_named = ["no text on pages 9-9", "pdftotext failed"]
+            .iter()
+            .any(|reason| text.contains(&format!("(text not read here: {reason}")));
+        assert!(is_named, "{text}");
+    }
+    #[test]
     fn url_challenge_page_with_200_is_an_error() {
         let (url, server) = crate::core::web::serve_loopback_http(0, |_| {
             let body = "<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={}</script></body></html>";
@@ -886,5 +1209,259 @@ mod tests {
             text.contains("Blocked by: ") && text.contains("web-fetch"),
             "{text}"
         );
+    }
+    #[test]
+    fn offset_past_the_end_says_how_long_the_file_is() {
+        let dir = make_temp_dir("rust-fs-mcp-read-past-end");
+        let path = dir.join("probe.txt");
+        let shown = |item: Value| {
+            let read = read_item(&item, false);
+            read.content[0]["text"].as_str().unwrap().to_string()
+        };
+        let display = path.display().to_string();
+        let euc = encoding_rs::EUC_KR.encode("한글\n").0.into_owned();
+        // 바이트 수는 9, 글자 수는 3
+        for (bytes, count) in [("한글\n".as_bytes().to_vec(), 3), (euc, 3)] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                shown(json!({ "path": display, "offset": 7, "length": 5 })),
+                format!("{display}:\n[no text at offset 7: the file has {count} characters]")
+            );
+            assert_eq!(
+                shown(json!({ "path": display, "offset": 2 })),
+                format!("{display}:\n\n")
+            );
+            assert_eq!(
+                shown(json!({ "path": display, "offset": 7, "length": 0 })),
+                format!("{display}:\n")
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn offset_past_the_end_is_answered_while_streaming() {
+        let dir = make_temp_dir("rust-fs-mcp-read-past-end-stream");
+        let path = dir.join("probe.txt");
+        let text = "가나다 abc\n".repeat(20_000);
+        std::fs::write(&path, &text).unwrap();
+        // None 이면 호출부가 파일 전체를 읽는다
+        let mut file = fs::File::open(&path).unwrap();
+        assert!(read_text_window(&mut file, 900_000, None).is_some());
+        let display = path.display().to_string();
+        for offset in [160_000, 900_000] {
+            let read = read_item(&json!({ "path": display, "offset": offset }), false);
+            assert_eq!(
+                read.content[0]["text"],
+                format!("{display}:\n[no text at offset {offset}: the file has 160000 characters]")
+            );
+            assert_eq!(read.structured.as_ref().unwrap()["startLine"], 20_001);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn nul_gaps_in_text_read_as_spaces() {
+        let dir = make_temp_dir("rust-fs-mcp-read-nul-gap");
+        let path = dir.join("probe.log");
+        let display = path.display().to_string();
+        let gap = "\0".repeat(900);
+        let (rows, last) = ("한글 줄\n".repeat(20_000), "끝 줄\n마지막\n");
+        let source = format!("{rows}{gap}{last}");
+        let shown = source.replace('\0', " ");
+        // EUC-KR 은 글자 중간에서 끊긴 구간
+        let [rows_euc, last_euc] = [rows.as_str(), last].map(|text| EUC_KR.encode(text).0);
+        let cut = [&rows_euc, &b"\xC7"[..], gap.as_bytes(), &last_euc].concat();
+        let shown_cut = format!("{rows}\u{FFFD}{}{last}", " ".repeat(900));
+        for (bytes, shown, label) in [
+            (source.into_bytes(), shown, None),
+            (cut, shown_cut, Some("EUC-KR")),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let total = shown.chars().count();
+            // 구간 앞, 구간 속, 구간 뒤, 끝을 지난 위치
+            for (offset, length) in [
+                (0, None),
+                (3, Some(9)),
+                (99_990, Some(400)),
+                (100_100, Some(20)),
+                (100_904, None),
+                (total, None),
+            ] {
+                let mut item = json!({ "path": display, "offset": offset });
+                if let Some(length) = length {
+                    item["length"] = json!(length);
+                }
+                let read = read_item(&item, false);
+                let window: String = shown
+                    .chars()
+                    .skip(offset)
+                    .take(length.unwrap_or(usize::MAX))
+                    .collect();
+                let nuls = (100_000..100_900)
+                    .map(|at| at + usize::from(label.is_some()))
+                    .filter(|at| (offset..offset + window.chars().count()).contains(at))
+                    .count();
+                let expected = if offset == total {
+                    format!("[no text at offset {offset}: the file has {total} characters]")
+                } else {
+                    window
+                };
+                let text = read.content[0]["text"].as_str().unwrap();
+                assert!(
+                    text == format!("{display}:\n{expected}"),
+                    "{offset} {label:?}"
+                );
+                let fields = read.structured.as_ref().unwrap();
+                let counted = fields.get("nulBytesShownAsSpaces").and_then(Value::as_u64);
+                assert_eq!(counted, (nuls > 0).then_some(nuls as u64), "{offset}");
+                assert_eq!(fields.get("encoding").and_then(Value::as_str), label);
+                if offset > 0 {
+                    let line = shown.chars().take(offset).filter(|ch| *ch == '\n').count() + 1;
+                    assert_eq!(fields["startLine"], line);
+                }
+            }
+        }
+
+        // 구간이 아닌 NUL 은 이진 그대로
+        std::fs::write(&path, b"\0a\0\x01\0\x02b\0".repeat(50)).unwrap();
+        for item in [
+            json!({ "path": display }),
+            json!({ "path": display, "offset": 1 }),
+            json!({ "path": display, "offset": 9_000 }),
+        ] {
+            let read = read_item(&item, false);
+            let text = read.content[0]["text"].as_str().unwrap();
+            assert!(text.starts_with("Binary file: "), "{text}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn windows_name_the_line_they_start_on() {
+        let dir = make_temp_dir("rust-fs-mcp-read-start-line");
+        let path = dir.join("probe.txt");
+        let display = path.display().to_string();
+        // 판독 단위(64 KiB) 경계에 걸치는 3바이트 글자
+        for text in [
+            "가나다\n".repeat(20_000),
+            "abc\n".repeat(20_000),
+            format!("a{}", "한\n".repeat(40_000)),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            for offset in [1usize, 3, 4, 65_535, 70_001] {
+                let expected: String = text.chars().skip(offset).take(9).collect();
+                let line = text.chars().take(offset).filter(|ch| *ch == '\n').count() + 1;
+                let read = read_item(
+                    &json!({ "path": display, "offset": offset, "length": 9 }),
+                    false,
+                );
+                let shown = read.content[0]["text"].as_str().unwrap();
+                assert_eq!(shown, format!("{display}:\n{expected}"), "{offset}");
+                assert_eq!(read.structured.as_ref().unwrap()["startLine"], line);
+            }
+            let rest = read_item(&json!({ "path": display, "offset": 5 }), false);
+            let expected: String = text.chars().skip(5).collect();
+            assert!(
+                rest.content[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&expected)
+            );
+        }
+        let euc = encoding_rs::EUC_KR.encode("한글\n둘\n").0.into_owned();
+        std::fs::write(&path, euc).unwrap();
+        let read = read_item(&json!({ "path": display, "offset": 3 }), false);
+        assert_eq!(read.structured.as_ref().unwrap()["startLine"], 2);
+        let whole = read_item(&json!({ "path": display }), false);
+        assert!(
+            whole
+                .structured
+                .as_ref()
+                .unwrap()
+                .get("startLine")
+                .is_none()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn large_images_shrink_together_until_they_fit() {
+        let dir = make_temp_dir("rust-fs-mcp-image-budget");
+        let paths: Vec<String> = [1100, 1150, 1200]
+            .map(|size| (size, dir.join(format!("{size}.png")).display().to_string()))
+            .into_iter()
+            .filter(|(size, path)| {
+                std::process::Command::new("magick")
+                    .args(["-size", &format!("{size}x{size}"), "xc:orange"])
+                    .args(["-seed", "7", "+noise", "Random", "-depth", "8", path])
+                    .status()
+                    .is_ok_and(|status| status.success())
+            })
+            .map(|(_, path)| path)
+            .collect();
+        // magick 미설치 시 생략
+        if paths.len() < 3 {
+            eprintln!("skip large_images_shrink_together_until_they_fit: magick not available");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let mut results = run_batch_parallel(
+            &paths
+                .iter()
+                .map(|path| json!({ "path": path }))
+                .collect::<Vec<_>>(),
+            READ_PLAN,
+            |item| read_item(item, false),
+        );
+        let field =
+            |item: &BatchItem, key: &str| item.result.structured.as_ref().unwrap()[key].clone();
+        let sum = |results: &[BatchItem]| -> u64 {
+            results
+                .iter()
+                .map(|item| field(item, "bytes").as_u64().unwrap())
+                .sum()
+        };
+        assert!(sum(&results) > IMAGE_CALL_MAX_BYTES as u64);
+        fit_image_budget(&mut results);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(sum(&results) <= IMAGE_CALL_MAX_BYTES as u64);
+        for (item, path) in results.iter().zip(&paths) {
+            assert_eq!(field(item, "path"), json!(path));
+            let block = &item.result.content[0];
+            assert_eq!(block["mimeType"], field(item, "mimeType"));
+            let sent = general_purpose::STANDARD
+                .decode(block["data"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(json!(sent.len()), field(item, "bytes"));
+        }
+        // 가장 큰 이미지부터
+        assert_eq!(field(&results[2], "mimeType"), "image/webp");
+    }
+    #[test]
+    fn image_blocks_follow_the_bytes_not_the_name() {
+        let dir = make_temp_dir("rust-fs-mcp-image-bytes");
+        let path = dir.join("shot.png");
+        let read = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            read_item(&json!({ "path": path.display().to_string() }), false)
+        };
+        for (bytes, mime_type) in [
+            (&b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR"[..], "image/png"),
+            (b"\xFF\xD8\xFF\xE0\0\x10JFIF", "image/jpeg"),
+            (b"GIF89a\x01\0\x01\0", "image/gif"),
+            (b"RIFF\x04\0\0\0WEBPVP8 ", "image/webp"),
+        ] {
+            let image = read(bytes);
+            assert_eq!(image.content[0]["type"], "image");
+            assert_eq!(image.content[0]["mimeType"], mime_type);
+        }
+        // 그림이 아닌 내용은 글이나 바이너리로
+        for (bytes, shown) in [
+            (&b""[..], ":\n"),
+            (b"<html>404</html>", ":\n<html>404</html>"),
+            (b"\0\x01\x02", "Binary file: "),
+        ] {
+            let other = read(bytes);
+            let text = other.content[0]["text"].as_str().unwrap();
+            assert!(text.contains(shown), "{other:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

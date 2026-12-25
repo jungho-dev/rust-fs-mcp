@@ -2,19 +2,20 @@
 //! tools::web::fetch
 //!
 //! web-fetch handler: native HTTPS fetch, bot-challenge fallback sources, dump rendering,
-//! char-window paging over recently rendered pages, and errors for every response that carries
-//! no readable content (non-2xx, challenge, login wall, binary, empty). A nearly empty page that
-//! could not be completed carries a note.
+//! PDF text through pdftotext, char-window paging over recently rendered pages, and errors for
+//! every response that carries no readable content (non-2xx, challenge, login wall, binary, empty).
+//! A nearly empty page that could not be completed carries a note.
 //!
 
+use super::pdf::{is_pdf, read_pdf};
 use super::{fetch_options, opt_bool, opt_str, opt_u64};
 use crate::core::batch::{FETCH_PLAN, create_batch_response, run_batch_parallel};
 use crate::core::cancel::{current_cancel_flag, enter_cancel_scope};
 use crate::core::response::RawResult;
 use crate::core::web::{
     AlternatePage, DEFAULT_TIMEOUT_MS, DumpMode, FetchOptions, FetchWatch, FetchedPage, LOGIN_WALL,
-    binary_body, empty_render_reason, fetch_alternate, finish_page, http_fetch, is_script_shell,
-    parse_dump, render_html, sanitize_detail, thin_page_note,
+    binary_body, empty_render_reason, enter_redial_scope, fetch_alternate, finish_page, http_fetch,
+    is_redial_scope, is_script_shell, parse_dump, render_html, sanitize_detail, thin_page_note,
 };
 use crate::tools::args::common::char_byte_index;
 use serde_json::{Value, json};
@@ -113,7 +114,6 @@ fn fetch_one(
     let mut opts = base_opts.clone();
     if let Some(value) = opt_u64(item, "timeoutMs") {
         opts.timeout_ms = value;
-        opts.redial = value > DEFAULT_TIMEOUT_MS;
     }
     if let Some(value) = opt_u64(item, "maxBytes") {
         opts.max_bytes = value;
@@ -121,6 +121,7 @@ fn fetch_one(
     if let Some(value) = opt_str(item, "userAgent") {
         opts.user_agent = value.to_string();
     }
+    let _redial = enter_redial_scope(opts.timeout_ms > DEFAULT_TIMEOUT_MS);
 
     let offset = opt_u64(item, "offset").unwrap_or(window.offset) as usize;
     let max_chars = opt_u64(item, "maxChars")
@@ -226,7 +227,7 @@ fn load_page(
         // 쿠키 점검의 순환 이동은 다른 신원이나 브라우저로 끝날 수 있음
         Err(error) if key.fallback && error.contains("Too many HTTP redirects") => {
             return load_alternate(&key.url, &time_left(), allow_private)
-                .and_then(|alternate| render_alternate(alternate, key.mode, None))
+                .and_then(|alternate| render_alternate(alternate, key.mode, None, &time_left()))
                 .map_err(|failures| {
                     format!("{error}\nFallback tried:\n- {}", failures.join("\n- "))
                 });
@@ -240,8 +241,10 @@ fn load_page(
     if key.fallback && is_refused {
         // 읽을 수 없는 대체본은 실패 사유가 되고, 원 응답 오류가 결과로 남는다.
         return load_alternate(&key.url, &time_left(), allow_private)
-            .and_then(|alternate| render_alternate(alternate, key.mode, Some(&origin)))
-            .or_else(|failures| render_page(&origin, key.mode, None, &failures));
+            .and_then(|alternate| {
+                render_alternate(alternate, key.mode, Some(&origin), &time_left())
+            })
+            .or_else(|failures| render_page(&origin, key.mode, None, &failures, &time_left()));
     }
 
     // 글이 없는 스크립트 껍데기는 완성본으로, 완성하지 못하면 원 응답에 안내를 붙임
@@ -254,12 +257,12 @@ fn load_page(
         let finished = finished
             .ok()
             .flatten()
-            .map(|page| render_alternate(page, key.mode, Some(&origin)));
+            .map(|page| render_alternate(page, key.mode, Some(&origin), &time_left()));
         if let Some(Ok(page)) = finished {
             return Ok(page);
         }
     }
-    let mut page = render_page(&origin, key.mode, None, &[])?;
+    let mut page = render_page(&origin, key.mode, None, &[], &time_left())?;
     page.note = is_shell.then(|| thin_page_note(&origin, false)).flatten();
     Ok(page)
 }
@@ -267,6 +270,7 @@ fn render_alternate(
     alternate: AlternatePage,
     mode: DumpMode,
     origin: Option<&FetchedPage>,
+    opts: &FetchOptions,
 ) -> Result<RenderedPage, Vec<String>> {
     let source = AlternateSource {
         via: alternate.via,
@@ -275,7 +279,7 @@ fn render_alternate(
         origin_blocked_by: origin.and_then(|page| page.challenge),
     };
     let mut page =
-        render_page(&alternate.page, mode, Some(source), &[]).map_err(|error| vec![error])?;
+        render_page(&alternate.page, mode, Some(source), &[], opts).map_err(|error| vec![error])?;
     if mode != DumpMode::Html {
         page.note = thin_page_note(&alternate.page, true);
     }
@@ -293,17 +297,18 @@ fn load_alternate(
     .unwrap_or_else(|error| Err(vec![error]))
 }
 // 별도 스레드라 그 안의 어떤 블로킹(DNS 포함)도 제한 시간·취소를 넘겨 호출자를 붙잡지 못한다.
-fn run_watched<T: Send + 'static>(
+pub(super) fn run_watched<T: Send + 'static>(
     opts: &FetchOptions,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     let watch = FetchWatch::start(opts.timeout_ms);
     let (sender, inbox) = mpsc::sync_channel(1);
-    let cancel = current_cancel_flag();
+    let (cancel, is_redial) = (current_cancel_flag(), is_redial_scope());
     thread::Builder::new()
         .name("web-fallback".to_string())
         .spawn(move || {
             let _scope = enter_cancel_scope(cancel);
+            let _redial = enter_redial_scope(is_redial);
             let _ = sender.send(work());
         })
         .map_err(|error| format!("Failed to start the fallback thread: {error}"))?;
@@ -312,11 +317,13 @@ fn run_watched<T: Send + 'static>(
 
 // 읽을 수 있는 2xx 본문만 결과가 되고, 나머지는 원인·다음 행동을 담은 오류가 된다.
 // Non-HTML bodies (JSON, plain text) cannot be extracted, so they pass through as raw text.
+// A PDF gives the text of its pages in every dump mode.
 fn render_page(
     page: &FetchedPage,
     mode: DumpMode,
     alternate: Option<AlternateSource>,
     fallback_failures: &[String],
+    opts: &FetchOptions,
 ) -> Result<RenderedPage, String> {
     let binary = binary_body(&page.content_type, &page.body);
     let body = match binary {
@@ -336,15 +343,22 @@ fn render_page(
         page.status,
         sanitize_detail(&page.final_url)
     );
-    if let Some(kind) = binary {
-        return Err(format!(
+    let save_hint = |kind: &str| {
+        format!(
             "{origin} is {kind} ({} bytes, {}), not text; save it with download-to-file, then open it with file-read",
             page.body.len(),
             page.content_type
-        ));
-    }
-    let text = rendered?;
-    if let Some(reason) = empty_render_reason(mode, &body, &text, base) {
+        )
+    };
+    let text = match binary {
+        Some(kind) if is_pdf(&page.body) => read_pdf(&page.body, opts)
+            .map_err(|reason| format!("{} (text not read here: {reason})", save_hint(kind)))?,
+        Some(kind) => return Err(save_hint(kind)),
+        None => rendered?,
+    };
+    if binary.is_none()
+        && let Some(reason) = empty_render_reason(mode, &body, &text, base)
+    {
         return Err(format!("{origin} has nothing to read: {reason}"));
     }
     Ok(RenderedPage {
@@ -427,9 +441,18 @@ fn store_page(key: PageKey, page: RenderedPage) -> Arc<RenderedPage> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pdf::two_page_pdf;
     use super::*;
     use crate::core::web::serve_loopback_http;
 
+    #[test]
+    fn fallback_thread_keeps_the_redial_scope() {
+        let opts = FetchOptions::default();
+        for is_redial in [true, false] {
+            let _redial = enter_redial_scope(is_redial);
+            assert_eq!(run_watched(&opts, is_redial_scope), Ok(is_redial));
+        }
+    }
     #[test]
     fn web_fetch_blocks_private() {
         // loopback(localhost)은 이제 허용되지만, 메타데이터 등 사설 주소는 SSRF guard가 계속 차단한다.
@@ -523,6 +546,48 @@ mod tests {
             text.contains("[more: next offset=20 of 5000 chars]"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn web_fetch_reads_a_pdf_and_pages_its_text() {
+        let fetch = |body: String, extra: Value| {
+            let (url, server) = serve_loopback_http(0, move |_| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            });
+            let mut args = json!({ "url": url });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let result = handle_web_fetch(&args);
+            server.join().unwrap();
+            let text = result.content[0]["text"].as_str().unwrap().to_string();
+            (result.is_error, text)
+        };
+
+        // 읽을 수 없는 PDF는 저장 안내
+        let (failed, text) = fetch("%PDF-1.7 raw".to_string(), json!({}));
+        assert!(failed, "{text}");
+        assert!(text.contains("save it with download-to-file"), "{text}");
+        let (failed, text) = fetch(two_page_pdf("", ""), json!({}));
+        assert!(failed, "{text}");
+        assert!(text.contains("save it with download-to-file"), "{text}");
+
+        // pdftotext 미설치 시 생략
+        if text.contains("pdftotext not found") {
+            eprintln!("skip web_fetch_reads_a_pdf_and_pages_its_text: {text}");
+            return;
+        }
+        let (failed, text) = fetch(two_page_pdf("Alpha", "Beta"), json!({}));
+        assert!(!failed, "{text}");
+        assert!(text.contains("--- page 1 ---\nAlpha"), "{text}");
+        assert!(text.contains("--- page 2 ---\nBeta"), "{text}");
+        let window = json!({ "offset": 4, "maxChars": 6 });
+        let (failed, text) = fetch(two_page_pdf("Alpha", "Beta"), window);
+        assert!(!failed, "{text}");
+        assert!(text.contains("page 1\n[more: next offset=10 of "), "{text}");
     }
 
     #[test]

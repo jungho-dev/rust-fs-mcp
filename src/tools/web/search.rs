@@ -6,16 +6,19 @@
 //! one call can replace a search plus several web-fetch rounds.
 //!
 
+use super::pdf::{is_pdf, read_pdf};
 use super::{opt_str, opt_u64};
 use crate::core::batch::{FETCH_PLAN, create_batch_response, run_batch_parallel};
 use crate::core::cancel::{current_cancel_flag, enter_cancel_scope};
 use crate::core::response::RawResult;
 use crate::core::web::{
-    DumpMode, FetchOptions, SearchHit, SearchOutcome, binary_body, empty_render_reason, http_fetch,
-    parse_engine, render_html, thin_page_note, web_search,
+    DumpMode, FetchOptions, SearchHit, SearchOutcome, binary_body, empty_render_reason,
+    enter_redial_scope, http_fetch, is_redial_scope, parse_engine, render_html, thin_page_note,
+    web_search,
 };
 use serde_json::{Value, json};
 use std::thread;
+use std::time::Instant;
 
 const DEFAULT_MAX_RESULTS: u64 = 10;
 const DEFAULT_SEARCH_TIMEOUT_MS: u64 = 15_000;
@@ -102,9 +105,9 @@ fn search_one(item: &Value, defaults: &SearchDefaults) -> RawResult {
     let timeout_ms = opt_u64(item, "timeoutMs").unwrap_or(defaults.timeout_ms);
     let opts = FetchOptions {
         timeout_ms,
-        redial: timeout_ms > DEFAULT_SEARCH_TIMEOUT_MS,
         ..FetchOptions::default()
     };
+    let _redial = enter_redial_scope(timeout_ms > DEFAULT_SEARCH_TIMEOUT_MS);
 
     // 2) 검색
     let outcome = match web_search(query, max_results, lang, engine, &opts) {
@@ -176,8 +179,10 @@ fn fetch_pages(hits: &[SearchHit], fetch_chars: usize) -> Vec<String> {
             .iter()
             .map(|hit| {
                 let (opts, cancel) = (&opts, current_cancel_flag());
+                let is_redial = is_redial_scope();
                 scope.spawn(move || {
                     let _scope = enter_cancel_scope(cancel);
+                    let _redial = enter_redial_scope(is_redial);
                     let text = match page_text(&hit.url, opts) {
                         Ok(text) => text,
                         Err(reason) => return format!("(fetch failed: {reason})"),
@@ -204,6 +209,7 @@ fn fetch_pages(hits: &[SearchHit], fetch_chars: usize) -> Vec<String> {
 
 // web-fetch와 같은 기준: 읽을 수 있는 2xx 본문만 텍스트
 fn page_text(url: &str, opts: &FetchOptions) -> Result<String, String> {
+    let started = Instant::now();
     let page = http_fetch(url, opts, false)?;
     let status = page.status;
     if let Some(label) = page.challenge {
@@ -211,6 +217,16 @@ fn page_text(url: &str, opts: &FetchOptions) -> Result<String, String> {
     }
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
+    }
+    if is_pdf(&page.body) {
+        let elapsed = started.elapsed().as_millis() as u64;
+        let limits = FetchOptions {
+            timeout_ms: opts.timeout_ms.saturating_sub(elapsed),
+            ..opts.clone()
+        };
+        if let Ok(text) = read_pdf(&page.body, &limits) {
+            return Ok(text);
+        }
     }
     if let Some(kind) = binary_body(&page.content_type, &page.body) {
         return Err(format!("{kind}; use download-to-file"));
@@ -236,12 +252,12 @@ fn page_text(url: &str, opts: &FetchOptions) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::web::MAX_SEARCH_RESULTS;
+    use crate::core::web::{MAX_SEARCH_RESULTS, remember_drop};
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     // 요청마다 다음 응답을 주는 로컬 서버
     fn serve(replies: Vec<(&'static str, &'static str, &'static str)>) -> String {
@@ -382,6 +398,17 @@ mod tests {
         assert_eq!(pages[2], "pong");
     }
 
+    #[test]
+    fn page_threads_keep_the_redial_scope() {
+        // 답이 오지 않는 측정용 대역 (RFC 2544)
+        let silent = SocketAddr::from(([198, 18, 0, 4], 80));
+        remember_drop(silent);
+        for (is_redial, expected) in [(false, "not tried again"), (true, " after 2.5 s; ")] {
+            let _redial = enter_redial_scope(is_redial);
+            let pages = fetch_pages(&[hit(format!("http://{silent}/"))], 100);
+            assert!(pages[0].contains(expected), "{pages:?}");
+        }
+    }
     #[test]
     fn cancel_reaches_the_page_threads() {
         // 접속만 받고 답하지 않는 서버

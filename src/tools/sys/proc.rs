@@ -5,11 +5,12 @@
 //! WTS names every process, session, and working set without opening them, elevated or not.
 //! Its working set is 32-bit, so each returned row is read again at full width where the OS permits.
 //! The first text line says how many of the matching processes are listed, and why some are not.
+//! A plain name that matches nothing is answered with the running names that contain it.
 //!
 
 use crate::core::response::{RawResult, max_output_bytes};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 // 프로세스 한 행
 struct TaskRow {
@@ -30,7 +31,8 @@ pub fn handle_proc_list(args: &Value) -> RawResult {
     // 2. 인자 검증
     let pattern = match args.get("name") {
         None | Some(Value::Null) => None,
-        Some(Value::String(name)) => Some(name.to_lowercase()),
+        // 빈 이름 = 미지정
+        Some(Value::String(name)) => Some(name.to_lowercase()).filter(|name| !name.is_empty()),
         Some(_) => return RawResult::error("name must be a string"),
     };
     let pids: Option<HashSet<u64>> = match args.get("pids") {
@@ -56,6 +58,11 @@ pub fn handle_proc_list(args: &Value) -> RawResult {
     // 4. 이름·PID 필터 (AND)
     let bare_pattern = pattern.as_deref().is_some_and(|text| !text.contains('.'));
     let mut matched: Vec<TaskRow> = Vec::new();
+    // 글롭 없는 이름을 일부로 가진 이름들
+    let is_plain = pattern
+        .as_deref()
+        .is_some_and(|text| !text.contains(['*', '?']));
+    let mut near: BTreeSet<String> = BTreeSet::new();
     for row in rows {
         if pids
             .as_ref()
@@ -69,6 +76,9 @@ pub fn handle_proc_list(args: &Value) -> RawResult {
             && !matches_glob(pattern, &lowered)
             && !stem.is_some_and(|stem| matches_glob(pattern, stem))
         {
+            if is_plain && lowered.contains(pattern.as_str()) {
+                near.insert(row.name);
+            }
             continue;
         }
         matched.push(row);
@@ -84,8 +94,20 @@ pub fn handle_proc_list(args: &Value) -> RawResult {
         }
     }
     // 응답 예산 80% (이스케이프 여유)
-    let (text, shown) = render_table(&matched, count, max_output_bytes() * 4 / 5);
+    let (mut text, shown) = render_table(&matched, count, max_output_bytes() * 4 / 5);
     matched.truncate(shown);
+    if let Some(name) = pattern.filter(|_| count == 0 && !near.is_empty()) {
+        let names: Vec<&str> = near.iter().take(5).map(String::as_str).collect();
+        let more = if near.len() > names.len() {
+            ", ..."
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "; name matches the whole image name, and these contain it: {}{more} (send *{name}* for a part)",
+            names.join(", ")
+        ));
+    }
     let processes: Vec<Value> = matched
         .iter()
         .map(|row| {
@@ -497,6 +519,17 @@ mod tests {
         let none_text = none.content[0]["text"].as_str().unwrap().to_string();
         assert_eq!(none.structured.unwrap()["count"], 0);
         assert!(none_text.ends_with("0 processes"), "{none_text}");
+        // 빈 이름과 이름 일부
+        let blank = handle_proc_list(&json!({ "name": "", "pids": [std::process::id()] }));
+        assert_eq!(blank.structured.unwrap()["count"], 1);
+        let part = &exe_name[..exe_name.len() - 6];
+        let partial = handle_proc_list(&json!({ "name": part, "pids": [std::process::id()] }));
+        let hint = format!(
+            "\n0 processes; name matches the whole image name, and these contain it: {exe_name} (send *{part}* for a part)"
+        );
+        let partial_text = partial.content[0]["text"].as_str().unwrap();
+        assert!(partial_text.ends_with(&hint), "{partial_text}");
+        assert_eq!(partial.structured.unwrap()["count"], 0);
     }
     // tasklist 실행 파일 없이도 응답 (부하 중 시간 초과와 시작 실패의 원인 제거)
     #[cfg(windows)]

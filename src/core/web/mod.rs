@@ -24,6 +24,9 @@ mod search;
 mod wreq_transport;
 
 pub use challenge::*;
+#[cfg(test)]
+pub(crate) use dial::remember_drop;
+pub(crate) use dial::{enter_redial_scope, is_redial_scope};
 pub use fallback::*;
 pub use http::*;
 pub use search::*;

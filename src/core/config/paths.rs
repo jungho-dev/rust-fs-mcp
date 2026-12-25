@@ -67,10 +67,16 @@ pub fn canonical_key(path: &str) -> String {
     }
 }
 fn comparable_path(path: &Path) -> String {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let normalized = normalize_lexical(&path);
+    // 없는 경로는 있는 상위 폴더까지 링크 해석
+    let real = path.ancestors().find_map(|folder| {
+        let rest = path.strip_prefix(folder).ok()?;
+        Some(fs::canonicalize(folder).ok()?.join(rest))
+    });
+    let normalized = normalize_lexical(real.as_deref().unwrap_or(path));
     let mut value = normalized.to_string_lossy().replace('\\', "/");
-    if let Some(stripped) = value.strip_prefix("//?/") {
+    if let Some(share) = value.strip_prefix("//?/UNC/") {
+        value = format!("//{share}");
+    } else if let Some(stripped) = value.strip_prefix("//?/") {
         value = stripped.to_string();
     }
     if cfg!(windows) {
@@ -173,6 +179,25 @@ pub fn plant_missing_paths(root: &Path) -> [(PathBuf, String); 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_path_behind_a_link_has_one_key() {
+        let root = env::temp_dir().join(format!("rfm-canonical-key-{}", std::process::id()));
+        let (real, link) = (root.join("real"), root.join("link"));
+        fs::create_dir_all(&real).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let key = |folder: &Path| canonical_key(folder.join("new/file.txt").to_str().unwrap());
+        assert_eq!(key(&link), key(&real));
+        assert!(key(&real).ends_with("/real/new/file.txt"));
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
     use std::process;
 
     #[test]

@@ -7,6 +7,7 @@
 use super::server::{InFlight, drain_running_calls, run};
 use crate::core::call::budget::stopwatch::{Lap, Stopwatch};
 use crate::core::cancel::register_request;
+use crate::core::client::record_client;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -20,6 +21,8 @@ const REPLY_LIMIT: Duration = Duration::from_secs(60);
 const EXIT_CEILING: Duration = Duration::from_secs(20);
 // 유예 시간을 넘겨 실행 중 호출을 취소한 종료의 표시
 const CANCEL_NOTICE: &str = "stdin closed, cancelling running calls";
+// Claude Code 가 Windows 에서 stdin 을 닫은 뒤 강제 종료하는 시점
+const CLAUDE_KILL_DELAY: Duration = Duration::from_millis(300);
 // 자식 시험에 넘기는 쓰기 도구 이름과 결과 파일
 const DRAIN_TOOL_ENV: &str = "RFM_DRAIN_TOOL";
 const DRAIN_FILE_ENV: &str = "RFM_DRAIN_FILE";
@@ -75,6 +78,10 @@ impl ServerChild {
                 return message;
             }
         }
+    }
+    fn greet(&mut self, client: &str) {
+        self.send(&json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "clientInfo": { "name": client } } }));
+        assert_eq!(self.receive()["id"], 0);
     }
     fn ping(&mut self) {
         self.send(&json!({ "jsonrpc": "2.0", "id": "ping", "method": "ping" }));
@@ -140,12 +147,61 @@ fn running_call_does_not_keep_the_server_alive() {
     lap.check(lap.took, Duration::from_millis(3_000), EXIT_CEILING);
 }
 #[test]
-fn short_call_still_answers_after_eof() {
+fn claude_code_server_cuts_its_wait_only_before_a_forced_kill() {
     let mut server = ServerChild::spawn();
-    let arguments = json!({ "path": ":memory:", "sql": "SELECT 41 + 1 AS answer" });
+    server.greet("claude-code");
+    let arguments = json!({ "path": ":memory:", "sql": ENDLESS_SQL, "timeout_ms": 600_000 });
     server.send(&tool_call(1, "sqlite-query", arguments));
-    drop(server.input.take());
-    assert!(server.receive()["result"].to_string().contains("42"));
+    server.ping();
+    let (lap, errors) = server.exit_after_eof();
+    assert!(errors.contains(CANCEL_NOTICE), "{errors}");
+    if cfg!(windows) {
+        lap.check(lap.took, CLAUDE_KILL_DELAY, EXIT_CEILING);
+    } else {
+        // 강제 종료 시점이 알려지지 않은 시스템은 보통 유예
+        assert!(lap.took >= Duration::from_secs(1), "{:?}", lap.took);
+    }
+}
+#[test]
+fn short_call_still_answers_after_eof() {
+    for client in ["unknown-x", "claude-code"] {
+        // 느린 장비에서 유예를 넘긴 호출은 다시 시도
+        let is_answered = (0..20).any(|_| {
+            let mut server = ServerChild::spawn();
+            server.greet(client);
+            let arguments = json!({ "path": ":memory:", "sql": "SELECT 41 + 1 AS answer" });
+            server.send(&tool_call(1, "sqlite-query", arguments));
+            let (_, errors) = server.exit_after_eof();
+            let is_answered = server
+                .lines
+                .iter()
+                .any(|line| line.contains("\"id\":1,") && line.contains("42"));
+            assert!(is_answered || errors.contains(CANCEL_NOTICE), "{client}");
+            is_answered
+        });
+        assert!(is_answered, "{client}");
+    }
+}
+#[test]
+fn killed_file_write_is_whole_or_absent() {
+    let folder = std::env::temp_dir().join(format!("rfm-kill-write-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let target = folder.join("large.txt");
+    let next = "n".repeat(24 * 1024 * 1024);
+    for kill_after in [Duration::ZERO, CLAUDE_KILL_DELAY / 2, CLAUDE_KILL_DELAY] {
+        std::fs::write(&target, "old").unwrap();
+        let mut server = ServerChild::spawn();
+        server.greet("claude-code");
+        let arguments = json!({ "path": target.to_str().unwrap(), "content": next });
+        server.send(&tool_call(1, "file-write", arguments));
+        drop(server.input.take());
+        thread::sleep(kill_after);
+        drop(server);
+        let found = std::fs::read_to_string(&target).unwrap();
+        let is_whole = found == "old" || found == next;
+        assert!(is_whole, "{} bytes after {kill_after:?}", found.len());
+    }
+    std::fs::remove_dir_all(folder).unwrap();
 }
 #[test]
 fn batch_call_answers_in_one_line() {
@@ -173,6 +229,8 @@ fn batch_call_answers_in_one_line() {
 #[ignore = "child process of drain_waits_only_for_file_writers"]
 fn drain_child() {
     let tool = std::env::var(DRAIN_TOOL_ENV).unwrap();
+    // 유예가 가장 짧은 호스트
+    record_client("claude-code");
     // 유예와 취소 대기(1.7초)보다 긴 작업, 기다리지 않는 도구는 느린 장비에서도 남는 길이
     let work = Duration::from_secs(if tool == "file-write" { 3 } else { 60 });
     let registration = register_request(&json!(1), &tool);

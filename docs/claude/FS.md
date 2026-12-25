@@ -90,10 +90,10 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 1. **Read**
     - File read, single or many: `file-read` with `paths[]` or `items[]`.
     - Line-range read: `file-read-line-range` with `start_line` and `line_count`; the last N lines: `tail_lines`, which returns real line numbers plus `totalLines` and cannot be combined with a `start_line` above 1.
-    - Image or PDF: `file-read`; png, jpg, gif, and webp return as image blocks, avif, heic, heif, bmp, tif, tiff, ico, and jxl are converted to webp through `magick` (fit within 2000x2000), a png, jpg, gif, or webp over 5 MB is shrunk the same way, and a PDF returns its `pdftotext` text, with `items[].pages` (`"N"` or `"N-M"`) picking pages.
+    - Image or PDF: `file-read`; png, jpg, gif, and webp return as image blocks, avif, heic, heif, bmp, tif, tiff, ico, and jxl are converted to webp through `magick` (fit within 2000x2000), a png, jpg, gif, or webp over 5 MB is shrunk the same way, and a PDF returns its `pdftotext` text, with `items[].pages` (`"N"` or `"N-M"`) picking pages. For a png, jpg, gif, or webp name the file's bytes decide the type, and a file that only has such a name is read as text or binary. A PDF address works the same way with `isUrl: true` in the `items[]` entry.
     - Line count, CRLF and LF counts, final newline, encoding, or SHA-256 of a file: `path-stat` with `lines: true` or `hash: "sha256"`, which also marks a binary file with `binary: true`; across a tree (`find | xargs wc -l`), `path-find` with `lines: true` or `sortBy: "lines"`.
     - Metadata or existence probe: `path-stat`, or `file-read` with `allowMissing: true`.
-    - Encoding: reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 files automatically, and edits write back in the original encoding.
+    - Encoding: reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 files automatically, and edits write back in the original encoding; an edit with a character that encoding cannot hold is refused, and the error names the character.
 2. **Edit and write**
     - File creation, full rewrite, or generated or batched write: `file-write`, with no prior read; `mode: "append"` keeps the file's encoding and line endings, while a rewrite writes UTF-8 and says when that changed either one.
     - Targeted or batched exact replacement: `file-edit`, with no prior read; `replace_all: true` replaces every match, and a not-found error names the nearest text and, when one place is clearly meant, ends with a ready retry to follow instead of a reread.
@@ -104,8 +104,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Preview before writing: `dryRun: true` on `file-edit`, `file-edit-lines`, or `file-replace` returns the unified diff and writes nothing.
 3. **Paths and directories**
     - Copy, move, or remove: `path-copy`, `path-move`, `path-remove`; copying or removing a directory needs `recursive: true`, while `path-move` needs no `recursive` and replaces an existing destination only with `force: true`.
-    - Directory list or create: `dir-list`, `dir-create`; `dir-list` shows a link as `name@` and does not enter it.
-    - Name or metadata discovery (name regex or glob, extension, size, modification time, type): `path-find`; a `glob` name matches at any depth, and a `glob` with `/` matches the root-relative path.
+    - Directory list or create: `dir-list`, `dir-create`; `dir-list` shows a link as `name@` and does not enter it, and names a subfolder it cannot read in a closing `[not listed: ...]` line, with the rest still listed.
+    - Name or metadata discovery (name regex or glob, extension, size, modification time, type): `path-find`; a `glob` name matches at any depth, and a `glob` with `/`, or a regex `pattern` that cannot match without `/`, matches the root-relative path.
 4. **Search**
     - Text or regex search, single or batched, including code identifiers: `fs-search`.
     - `fs-search` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and `\r` or `\r$` finds CRLF lines, but with `multiline: true` write `\r\n` instead of `\r$`; a pattern that needs `\n` is an error without it.
@@ -122,7 +122,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 6. **Web**
     - Search-engine query, single or batch (`queries[]`): `web-search`; `auto` asks Google, DuckDuckGo, Yandex, and Seznam in turn until one has hits; `fetchTop: N` (max 5) adds readable text of the top N hits, replacing a follow-up `web-fetch` round.
     - `web-search` options: `maxResults` (default 10, max 20), `engine` (`auto`, `google`, `duckduckgo`, `yandex`, `seznam`), `lang`, `fetchChars` (default 3000 per page), `timeoutMs` (default 15000); Google operators such as `site:` work inside `query`.
-    - URL fetch, single or batch: `web-fetch`; a PDF or other binary is an error there, so use `download-to-file`, then `file-read`.
+    - URL fetch, single or batch: `web-fetch`; a PDF returns its page text through `pdftotext`, while another binary, or a PDF without readable text, is an error there, so use `download-to-file`, then `file-read`.
     - Held HTML to text, markdown, links, or readability: `web-extract`.
     - URL download to a file: `download-to-file`.
 7. **Database**
@@ -132,7 +132,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Local SQLite file or `:memory:`, any SQL (read, write, delete, DDL, `PRAGMA`, multi-statement scripts): `sqlite-query` with `path` and `sql` or `sql_path`; it is always listed, and writes apply at once with no statement gate.
     - `readOnly: true` for read-only work and for a database another process writes, `transaction: true` for all-or-nothing writes, `create: true` for a new file, `params` or `namedParams` instead of quoting; each call opens its own connection, so `BEGIN` and `COMMIT` sit in one call; read the schema through `sqlite_schema` and `PRAGMA` (no extensions or dot-commands).
     - Redis commands on a config.toml target: `redis-command` with `commands` as 1 to 100 argv arrays and `target` when several are set; it appears only when config.toml has a `[redis]` or `[redis.<name>]` section with `host`, and no call reaches another host or port.
-    - Writes and deletes apply at once, so read first; use `SCAN` with `scanAll: true` instead of `KEYS` and `db` instead of `SELECT`; Lua scripting, `SUBSCRIBE`/`MONITOR`, `AUTH`/`HELLO`, and server-changing commands are rejected.
+    - Writes and deletes apply at once, so read first; use `SCAN` with `scanAll: true` instead of `KEYS` and `db` instead of `SELECT`; Lua scripting, `SUBSCRIBE`/`MONITOR`, `AUTH`/`HELLO`, and server-changing commands are rejected. A `scanAll` line with a `note` lost entries that no later cursor returns: do what the `note` says before you call the scan complete.
 8. **Processes**
     - Windows process list, with an optional case-insensitive `name` glob and exact `pids`: `proc-list`; it is listed on Windows only, and no match returns `0 processes`, not an error; the first text line is `N of M processes`, so when N is smaller, narrow the call or raise `maxResults` as that line says.
 9. **Large payloads**
@@ -157,7 +157,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Do not reread a file already in context, or only to confirm an edit.
     - Oversized results are truncated per item, never rejected.
     - Only a response line over 15 MiB, such as many large images in one call, comes back as an error; split that call.
-    - A truncated item ends with `next: offset=N` or `next: start_line=N`; continue from there instead of rereading.
+    - A truncated item ends with `next: offset=N`, `next: offset=N or start_line=M`, or `next: start_line=N`; continue from there instead of rereading, and use `start_line` with `file-read-line-range`. `offset` counts characters, not bytes; an `offset` past the end is answered with the character count.
     - A crowded batch lists its `failed items:` and marks the successes it leaves out as `not shown`: read only those again, and never repeat a write that succeeded.
     - Use `allowMissing: true` when probing possibly missing paths.
 3. **Write targets**
@@ -187,13 +187,13 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - GNU `tar` cannot read `.zip` (use `unzip -q <zip> -d <dir>`) and reads `C:/x.tar` as a remote host (use `/c/...` or `--force-local`).
 5. **Text and encoding**
     - `cut -c`, `head -c`, and `tail -c` split multibyte characters such as Korean into U+FFFD; read ranges with `file-read-line-range`, or use `awk '{print substr($0,1,N)}'` when shell text handling is unavoidable.
+    - `rg -r` means `--replace`, not recursive: `rg` searches folders by itself, and `-uu` adds ignored and hidden files.
     - `$'\r'` inside `$(...)` in double quotes fails to parse; assign `cr=$'\r'` first and count CRLF lines with `rg -c $'\r$'`.
     - Absolute-path native calls can garble CP949 Korean text; prefix them with `chcp.com 65001 >/dev/null;`.
 6. **Processes**
     - Windows 11 has no `wmic.exe`: use `proc-list` or `tasklist`; call PATH tools by name, never a guessed install path.
     - Native Windows interpreters treat `/dev/null` stdin as a tty and wait; pass code via heredoc or `-c`, never bare `-`.
-    - `< <(tail -f /dev/null)`, `tail -f /dev/null &`, and `sleep infinity &` leak processes; wait with a `timeout N tail -f /dev/null` loop.
-    - With `ssl-revoke-best-effort` in `~/.curlrc`, a leading `-q` to `curl` skips it and fails with `CRYPT_E_REVOCATION_OFFLINE`; do not pass `-q` first to `curl`.
+    - `< <(tail -f /dev/null)`, `tail -f /dev/null &`, and `sleep infinity &` leave processes behind; wait for a condition with one bounded call, `timeout 55 bash -c 'until <done-or-failed>; do sleep 1; done'`.
 7. **Quoted backslashes**
     - Backslash-sensitive text (`.reg`, escaped JSON) passed in single quotes can arrive altered: write it to a file with `file-write`.
 
@@ -218,7 +218,6 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 2. **Tool search**
     - Claude Code defers MCP tool definitions by default and loads them on demand through `ToolSearch`.
     - The server marks `file-read`, `file-read-line-range`, `fs-search`, `path-find`, `file-edit`, `file-edit-lines`, `file-write`, `dir-list`, `dir-create`, `path-stat`, `path-copy`, `path-remove`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, and `proc-list` (Windows only) with `_meta` `anthropic/alwaysLoad: true`, so those 21 tools (20 off Windows) load upfront; `defer` under `[tools]` in the server's config.toml takes names out of that set, and a deferred tool stays callable.
-    - `file-write`, `dir-create`, `path-copy`, `path-remove`, `file-diff`, and `proc-list` are in that set because a deferred tool needs a `ToolSearch` call first, and agents ran the built-in `Write` and Bash `mkdir`, `cp`, and `rm` instead.
 3. **Permissions**
     - An allow rule `mcp__rust-fs-mcp__*` (or `mcp__rust-fs-mcp`) in `permissions.allow` approves every tool from this server.
     - One tool takes its full name, such as `mcp__rust-fs-mcp__file-read`.
@@ -235,15 +234,19 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 1. **Git**
     - Multi-revision `git-show` is efficient with `objects[]` and `stat: true`.
     - Use `git-diff` with `nameOnly` for changed-file lists.
+    - Each git command is stopped after 120 seconds, commit hooks included; run a commit whose hooks take longer through the shell.
 2. **Web**
     - `web-fetch` opens a client-rendered (SPA) page only when the server's config.toml has `browser = true` under `[web]` (default false), a Chromium-based browser is installed, and no `[web] proxy` is set; no tool clicks, types, logs in, or passes a CAPTCHA.
     - A `[note: ...]` line in a `web-fetch` result marks a nearly empty page that could not be completed; follow the next step it names instead of treating the text as the page.
-    - Web tools use the default `wreq` transport with Chrome TLS/HTTP2 emulation (`chrome149` default or `chrome148`; other `chrome<digits>` names run as `chrome149`), coherent User-Agent and `Sec-Ch-Ua*` client hints (a custom UA with Chrome major 148/149 uses the matching profile's headers and hints, other custom UAs drop `sec-ch-ua`, `sec-ch-ua-mobile`, and `sec-ch-ua-platform`, and CR/LF/NUL UAs are rejected), an in-memory cookie jar, gzip/br/deflate/zstd decompression, a decompressed-bytes body cap enforced on streamed chunks, one `timeoutMs` budget across redirect hops and any identity retry, an optional `[web] proxy` (`localhost`, `127.0.0.1`, and `::1` bypass it; with a proxy, DNS pinning applies only to direct connections while non-public targets are still rejected locally, and a malformed proxy URL fails with a sanitized error), and a one-shot identity retry when `identity_retry` is true (default) on a bare 403 without a bot challenge for buffered GET with profile headers (challenge 403, custom UA, form POST, and streaming `download-to-file` skip it, and a retry error returns the original response); `transport = "ureq"` in `[web]` or a `--no-default-features` build keeps the legacy `ureq` path.
+    - Web tools use the `wreq` transport by default: it imitates Chrome 149 (`profile` under `[web]` picks 149 or 148), keeps cookies in memory, and spends one `timeoutMs` budget on all redirects and retries. `transport = "ureq"` under `[web]`, or a `--no-default-features` build, uses a plain client instead.
+    - A `userAgent` of Chrome 148 or 149, or of Safari 26 on a Mac, gets the headers and TLS behavior of that browser; any other one is sent without the `Sec-Ch-Ua*` client hints.
+    - A bare HTTP 403 without a bot challenge is asked once more as the other Chrome version (`identity_retry` under `[web]`); a custom `userAgent` and `download-to-file` skip that retry.
+    - `maxBytes` counts decompressed bytes. With `[web] proxy`, requests go through the proxy except to `localhost`, `127.0.0.1`, and `::1`, and addresses that are not public stay refused.
     - `web-search` reads every engine through an unofficial route that can change; the result names the engine that answered and why earlier ones did not, and `auto` skips an engine that refused for 5 minutes.
     - A host that drops connections fails within seconds with `connect timed out (host unreachable from this network)`, and at once for 5 minutes after a second check in the background also timed out: use another source. Only a `timeoutMs` above the tool's default dials such a host again.
     - `web-fetch` names a bot challenge or a redirect to a login page in its error; with `fallback` (default true) it retries these, HTTP 403, 429, or 503, or a redirect loop with a second client identity, then with `[web] browser = true` in an installed Chromium-based browser (headless, empty profile), then through a Wayback Machine snapshot that can be outdated, and the result names the source.
     - Reddit and other sites that answer with a JavaScript check need `browser = true` under `[web]` in the server's config.toml; when an error says that the browser is off, tell the user about that setting.
-    - A page that refused every step is remembered for 5 minutes: the Wayback Machine is asked first, and it fails at once when no copy was found. After two refused pages without a readable answer, this holds for the whole host. A `timeoutMs` raised to the value the error names tries every step again.
+    - Refusals are remembered for 5 minutes. The page's own address is still asked first, but when it refuses again, the Wayback Machine goes before the other steps, and when it had no copy either, the call fails without them. After two refused pages without a readable answer, the Wayback Machine goes first for the whole host. A `timeoutMs` raised to the value the error names tries every step again.
     - `download-to-file`, `fetchTop`, and `file-read` with `isUrl` report a redirect to a login page as an error and run no fallback.
     - Set `fallback: false` when no other service may see the URL; a refused URL with credentials or a token-like query key is not sent to the Wayback Machine, but a secret inside the URL path is not recognized.
 3. **Structural rewrite**
@@ -261,7 +264,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `changedWithin` and `changedBefore` dates without an offset are local time like `fd`; `TZ` is honored, and an IANA name in `TZ` needs ICU on Windows 10 1703+.
     - `details` still prints modification times in UTC RFC 3339.
 6. **Image and PDF conversion**
-    - `file-read` converts non-web images through `magick` and reads PDF text through `pdftotext`; the server finds each in `RUST_FS_MCP_MAGICK` or `RUST_FS_MCP_PDFTOTEXT` (an absolute path), then in absolute `PATH` entries.
+    - `file-read` converts non-web images through `magick`, and `file-read`, `web-fetch`, and `fetchTop` read PDF text through `pdftotext`; the server finds each in `RUST_FS_MCP_MAGICK` or `RUST_FS_MCP_PDFTOTEXT` (an absolute path), then in absolute `PATH` entries.
     - Without `magick`, a png, jpg, gif, or webp over 5 MB goes out unchanged and a non-web format returns an error; without `pdftotext`, a PDF read returns an error; every other tool keeps working, and each program runs without a shell, with the file path as one argv item.
 7. **Database**
     - `sqlite-query` opens its own connection per call, so `BEGIN` and `COMMIT` sit in one call; `maxRows` defaults to 1000 (cap 10000) and `timeout_ms` to 30000 (cap 600000), and there is no statement gate.

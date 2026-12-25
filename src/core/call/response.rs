@@ -65,7 +65,7 @@ pub fn compact_enabled() -> bool {
 pub fn normalize_tool_result(tool_name: &str, result: RawResult, duration: Duration) -> Value {
     let host = current_client_host();
     let mode = effective_compress(host);
-    let budget = host_output_bytes(host);
+    let budget = whole_reply_budget(host, mode, host_output_bytes(host), &[&result], 0);
     normalize_within(tool_name, result, duration, budget, mode)
 }
 pub(crate) fn normalize_within(
@@ -205,6 +205,9 @@ const TEXT_BLOCK_BYTES: usize = 32;
 const NOTICE_RESERVE_BYTES: usize = 400;
 // 도구 힌트 제외 안내문 최대 길이
 const NOTICE_BASE_BYTES: usize = 200;
+// 커서 안내문 최대 길이
+const OFFSET_NOTICE_BYTES: usize = 132;
+const LINE_NOTICE_BYTES: usize = 168;
 // 줄 경계 스냅 범위
 const LINE_SNAP_BYTES: usize = 2_048;
 // Serialized-size allowance for the fixed envelope keys wrapping content/structuredContent.
@@ -217,6 +220,8 @@ const META_LABEL_BYTES: usize = 8;
 const ERROR_TEXT_COPIES: usize = 4;
 const MIN_OUTPUT_BYTES: usize = 4_096;
 const MAX_OUTPUT_BYTES: usize = 1_000_000;
+// 온전한 응답에만 허용하는 바이트 비율
+const WHOLE_REPLY_PERCENT: usize = 125;
 // 레거시 바이트 env, 토큰 상한 env
 static OUTPUT_ENV: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
 
@@ -257,6 +262,46 @@ fn resolve_output_budget(
         .map_or(MAX_STANDARD_BYTES, |bytes| {
             bytes.clamp(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
         })
+}
+// 글자 수로 재는 Claude Code에서 상한을 조금 넘는 다바이트 응답의 예산
+pub(crate) fn whole_reply_budget(
+    host: ClientHost,
+    mode: CompressMode,
+    budget: usize,
+    results: &[&RawResult],
+    label_bytes: usize,
+) -> usize {
+    if host != ClientHost::ClaudeCode || mode != CompressMode::Lossless {
+        return budget;
+    }
+    let roomy = budget * WHOLE_REPLY_PERCENT / 100;
+    let text_bytes: usize = results
+        .iter()
+        .map(|result| content_bytes(result, 1, mode, roomy))
+        .sum();
+    if text_bytes > roomy {
+        return budget;
+    }
+    // 글자 수를 넘는 바이트 (UTF-16 기준)
+    let surplus: usize = results
+        .iter()
+        .flat_map(|result| &result.content)
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .map(|text| text.len() - text.encode_utf16().count())
+        .sum();
+    if surplus == 0 {
+        return budget;
+    }
+    let row_bytes: usize = results
+        .iter()
+        .map(|result| structured_bytes(result, budget, mode))
+        .sum();
+    let bytes = text_bytes + row_bytes + label_bytes;
+    if bytes <= roomy && bytes - surplus <= budget {
+        roomy
+    } else {
+        budget
+    }
 }
 // 5c. Truncation scope --------------------------------------------------------
 // 항목 단위만 이어 읽기 커서 산출
@@ -401,7 +446,7 @@ pub(crate) fn enforce_payload_budget(
         .map(estimate_json_bytes)
         .unwrap_or(4);
     let overhead = match scope {
-        TruncateScope::Envelope(_) if mode == CompressMode::Lossless => 0,
+        _ if mode == CompressMode::Lossless => 0,
         TruncateScope::Envelope(_) => ENVELOPE_OVERHEAD_BYTES,
         TruncateScope::Item(_) => ITEM_OVERHEAD_BYTES,
     };
@@ -439,12 +484,14 @@ pub(crate) fn enforce_payload_budget(
         .and_then(|head| head.lines().next())
         .unwrap_or("");
     let least_text = text_bytes.min((NOTICE_RESERVE_BYTES + wire_len(header, mode)) * copies);
-    let read_offset = result
-        .structured
-        .as_ref()
-        .and_then(|value| value.get("offset"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let read_field = |key: &str| result.structured.as_ref()?.get(key)?.as_u64();
+    let read_offset = read_field("offset").unwrap_or(0);
+    // 줄이 있는 본문의 첫 줄 번호
+    let first_line = match read_offset {
+        0 => read_field("lineCount").map(|_| 1),
+        _ => read_field("startLine"),
+    };
+    let read_start = (read_offset, first_line);
     // 절단 뒤에도 남는 머리글만 중복 판정
     if mode == CompressMode::Lossless && text_bytes + kept_structured + overhead > budget {
         kept_structured = structured_bytes(result, header.len(), mode);
@@ -455,10 +502,17 @@ pub(crate) fn enforce_payload_budget(
     }
 
     let text_room = budget.saturating_sub(overhead + kept_structured) / copies;
-    if truncate_texts(&mut result.content, text_room, mode, scope, read_offset) || truncated {
+    if truncate_texts(&mut result.content, text_room, mode, scope, read_start) || truncated {
         result
             .meta
             .insert("outputTruncated".to_string(), Value::Bool(true));
+        // lossless에서 늘어나는 바이트는 안내문 여유분이 흡수
+        let fields = result.structured.as_mut().and_then(Value::as_object_mut);
+        if let Some(flag) = fields.and_then(|fields| fields.get_mut("truncated"))
+            && *flag == Value::Bool(false)
+        {
+            *flag = Value::Bool(true);
+        }
     }
 }
 // 바이트 수만 세는 io::Write sink
@@ -515,10 +569,19 @@ fn truncate_texts(
     room: usize,
     mode: CompressMode,
     scope: TruncateScope<'_>,
-    read_offset: u64,
+    read_start: (u64, Option<u64>),
 ) -> bool {
     let (TruncateScope::Envelope(tool) | TruncateScope::Item(tool)) = scope;
     let hint = truncation_hint(tool);
+    let block_bytes = match mode {
+        CompressMode::Off => TEXT_BLOCK_BYTES,
+        CompressMode::Lossless => 1,
+    };
+    let notice_bytes = match scope {
+        TruncateScope::Item("file-read" | "web-fetch") => OFFSET_NOTICE_BYTES,
+        TruncateScope::Item("file-read-line-range") => LINE_NOTICE_BYTES,
+        _ => NOTICE_BASE_BYTES + hint.len(),
+    };
     let mut sizes: Vec<usize> = content
         .iter()
         .map(
@@ -546,7 +609,7 @@ fn truncate_texts(
         };
         let target = room
             .saturating_sub(total - sizes[index])
-            .saturating_sub(TEXT_BLOCK_BYTES + NOTICE_BASE_BYTES + hint.len());
+            .saturating_sub(block_bytes + notice_bytes);
         let mut keep = wire_prefix_end(text, target, mode);
         // 짧은 몫의 머리글만 남는 절단 방지
         if let Some(newline) = text[..keep].rfind('\n')
@@ -557,15 +620,15 @@ fn truncate_texts(
         let kept = &text[..keep];
         let cursor = match scope {
             TruncateScope::Envelope(_) => None,
-            TruncateScope::Item(tool) => continuation_cursor(tool, kept, read_offset),
+            TruncateScope::Item(tool) => continuation_cursor(tool, kept, read_start),
         };
-        let cursor = cursor
-            .map(|next| format!("next: {next}; "))
-            .unwrap_or_default();
-        let notice = format!(
-            "\n[truncated: kept {keep} of {} body bytes to fit the client output limit; {cursor}{hint}]",
-            text.len()
-        );
+        let total = text.len();
+        let notice = match cursor {
+            Some(next) => format!("\n[truncated: kept {keep} of {total} bytes; next: {next}]"),
+            None => format!(
+                "\n[truncated: kept {keep} of {total} body bytes to fit the client output limit; {hint}]"
+            ),
+        };
         let mut body = String::with_capacity(keep + notice.len());
         body.push_str(kept);
         body.push_str(&notice);
@@ -576,13 +639,22 @@ fn truncate_texts(
     truncated
 }
 // 항목 이어 읽기 커서
-fn continuation_cursor(tool: &str, kept: &str, read_offset: u64) -> Option<String> {
+fn continuation_cursor(
+    tool: &str,
+    kept: &str,
+    (read_offset, first_line): (u64, Option<u64>),
+) -> Option<String> {
     match tool {
         "file-read" | "web-fetch" => {
             // 경로·URL 헤더 제외
             let header_end = kept.find('\n')? + 1;
-            let chars = kept[header_end..].chars().count() as u64;
-            Some(format!("offset={}", read_offset + chars))
+            let body = &kept[header_end..];
+            let offset = read_offset + body.chars().count() as u64;
+            let line = first_line.filter(|_| tool == "file-read").map(|first| {
+                let passed = memchr::memchr_iter(b'\n', body.as_bytes()).count() as u64;
+                format!(" or start_line={}", first + passed)
+            });
+            Some(format!("offset={offset}{}", line.unwrap_or_default()))
         }
         "file-read-line-range" => {
             let whole = kept.ends_with('\n');
@@ -950,6 +1022,30 @@ fn create_display_text(
           -----------------------------------"
     )
 }
+// 9. Sent reply probe ---------------------------------------------------------
+// truncated 필드 값과 실제 본문 절단 여부
+#[cfg(test)]
+pub(crate) fn probe_sent_reply(tool_name: &str, reply: RawResult, mode: CompressMode) -> [bool; 2] {
+    let (host, limit) = (ClientHost::ClaudeCode, max_output_bytes());
+    let budget = whole_reply_budget(host, mode, limit, &[&reply], 0);
+    let sent = normalize_within(tool_name, reply, Duration::ZERO, budget, mode);
+    let (body, fields) = match mode {
+        CompressMode::Off => {
+            let data = &sent["structuredContent"]["data"];
+            (&data["content"], data["structuredContent"].clone())
+        }
+        CompressMode::Lossless => {
+            let text = sent["content"][0]["text"].as_str().unwrap();
+            let (_, meta) = text.rsplit_once("[meta] ").unwrap();
+            (&sent["content"], serde_json::from_str(meta).unwrap())
+        }
+    };
+    let text = body[0]["text"].as_str().unwrap();
+    [
+        fields["truncated"] == true,
+        text.contains("\n[truncated: kept "),
+    ]
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,6 +1202,53 @@ mod tests {
             "{}",
             &text[text.len().saturating_sub(300)..]
         );
+    }
+    #[test]
+    fn a_cut_read_names_the_next_line() {
+        let next = |structured: Value| {
+            let body = format!("C:/a.txt:\n{}", "abcdefghi\n".repeat(5_000));
+            let mut read = RawResult::structured(body, structured);
+            let scope = TruncateScope::Item("file-read");
+            enforce_payload_budget(&mut read, 10_000, 1, CompressMode::Lossless, scope);
+            let text = read.content[0]["text"].as_str().unwrap();
+            let (kept, notice) = text.split_once("\n[truncated: ").unwrap();
+            let lines = kept.matches('\n').count() - 1;
+            (lines, notice.split_once("next: ").unwrap().1.to_string())
+        };
+        let (lines, cursor) = next(json!({ "bytes": 50_000, "lineCount": 5_000 }));
+        let expected = format!("offset={} or start_line={}]", lines * 10, lines + 1);
+        assert_eq!(cursor, expected);
+        let (lines, cursor) =
+            next(json!({ "bytes": 90_000, "lineCount": 9_000, "offset": 70, "startLine": 8 }));
+        let expected = format!("offset={} or start_line={}]", 70 + lines * 10, lines + 8);
+        assert_eq!(cursor, expected);
+        // 줄 번호를 모르는 본문 (PDF, 시작 줄 없는 구간)
+        for unknown in [
+            json!({ "pdf": true, "chars": 50_000 }),
+            json!({ "lineCount": 9_000, "offset": 70 }),
+        ] {
+            assert!(!next(unknown).1.contains("start_line"));
+        }
+    }
+    #[test]
+    fn a_multibyte_near_miss_is_whole_for_claude_code_only() {
+        let budget_of = |host: ClientHost, mode: CompressMode, text: String| {
+            let read = RawResult::structured(text, json!({ "path": "C:/a.txt" }));
+            whole_reply_budget(host, mode, 10_000, &[&read], 0)
+        };
+        let (claude, lossless) = (ClientHost::ClaudeCode, CompressMode::Lossless);
+        let near = format!("{}{}", "가".repeat(2_000), "a".repeat(5_500));
+        assert_eq!(budget_of(claude, lossless, near.clone()), 12_500);
+        for (host, mode, text) in [
+            (ClientHost::Codex, lossless, near.clone()),
+            (ClientHost::CopilotCli, lossless, near.clone()),
+            (claude, CompressMode::Off, near),
+            // 글자 수 초과, 바이트 비율 초과
+            (claude, lossless, "a".repeat(10_100)),
+            (claude, lossless, "가".repeat(4_300)),
+        ] {
+            assert_eq!(budget_of(host, mode, text), 10_000, "{host:?} {mode:?}");
+        }
     }
     #[test]
     fn output_budget_follows_env_overrides() {
@@ -1295,6 +1438,44 @@ mod tests {
         assert!(text.len() < 10_000, "{}", text.len());
         assert!(text.contains("[truncated: kept"));
         assert_eq!(raw.meta["outputTruncated"], Value::Bool(true));
+    }
+    #[test]
+    fn a_cut_body_turns_the_truncated_field_on_within_the_budget() {
+        let listing = |fields: Value, budget: usize, mode: CompressMode| {
+            let mut reply = RawResult::structured("C:/a/b.txt\n".repeat(300), fields);
+            let scope = TruncateScope::Item("dir-list");
+            enforce_payload_budget(&mut reply, budget, 1, mode, scope);
+            let sent = content_bytes(&reply, 1, mode, budget) + structured_bytes(&reply, 0, mode);
+            assert!(sent <= budget, "{sent} > {budget} {mode:?}");
+            reply.structured.unwrap()
+        };
+        for mode in [CompressMode::Lossless, CompressMode::Off] {
+            let whole = json!({ "entryCount": 300, "truncated": false });
+            for budget in 1_000..1_100 {
+                assert_eq!(listing(whole.clone(), budget, mode)["truncated"], true);
+            }
+            assert_eq!(listing(whole.clone(), 10_000, mode), whole);
+            // 필드 없는 도구는 안내문만
+            let unmarked = json!({ "bytes": 3_300 });
+            assert_eq!(listing(unmarked.clone(), 1_000, mode), unmarked);
+        }
+    }
+    #[test]
+    fn sqlite_row_cut_inside_itself_is_marked_as_truncated() {
+        let (lossless, off) = (CompressMode::Lossless, CompressMode::Off);
+        for (cell, mode, is_cut) in [
+            ("x".repeat(60_000), lossless, true),
+            ("x".repeat(60_000), off, true),
+            ("x".repeat(29_000), lossless, false),
+            ("x".repeat(29_000), off, false),
+            // 바이트만 한도를 넘는 한글
+            ("가".repeat(11_000), lossless, false),
+        ] {
+            let args = json!({ "path": ":memory:", "sql": "SELECT ? AS a", "params": [cell] });
+            let reply = crate::tools::sqlite::handle_sqlite_query(&args);
+            let sent = probe_sent_reply("sqlite-query", reply, mode);
+            assert_eq!(sent, [is_cut; 2], "{} {mode:?}", cell.len());
+        }
     }
     #[test]
     fn output_budget_keeps_small_results_byte_identical() {

@@ -226,7 +226,7 @@ impl StopPlan {
             root.end_tree(self.pid);
             return;
         };
-        let folders = LockFolders::locate(&change.worktree);
+        let folders = GitFolders::locate(&change.worktree);
         let ended = BTreeSet::from([self.pid]);
         #[cfg(windows)]
         let mut ended = ended;
@@ -270,7 +270,7 @@ impl StopPlan {
     }
     // 훅만 끊어도 되는 단계 (필터가 끊기면 git 이 변환 전 내용을 커밋할 수 있음)
     #[cfg(windows)]
-    fn can_git_finish(&self, kind: ChangeKind, folders: &LockFolders) -> bool {
+    fn can_git_finish(&self, kind: ChangeKind, folders: &GitFolders) -> bool {
         match kind {
             ChangeKind::Index => false,
             ChangeKind::Commit => true,
@@ -396,17 +396,18 @@ pub(super) fn stop_orphaned_tree(job: &Value) {
 }
 
 // 5. Lock files ---------------------------------------------------------------
-// 작업 트리의 git 폴더 (연결된 worktree 는 자기 폴더)
+// 0.5.0 공개 API 유지
 pub fn git_folder(worktree: &Path) -> PathBuf {
-    LockFolders::locate(worktree).git_dir
+    GitFolders::locate(worktree).git_dir
 }
-struct LockFolders {
-    git_dir: PathBuf,
-    common_dir: PathBuf,
+// 작업 트리의 git 폴더 (연결된 worktree 는 자기 폴더와 공유 폴더)
+pub struct GitFolders {
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
     index_lock: PathBuf,
 }
-impl LockFolders {
-    fn locate(worktree: &Path) -> Self {
+impl GitFolders {
+    pub fn locate(worktree: &Path) -> Self {
         let read_pointer = |file: &Path, prefix: &str, base: &Path| {
             let text = std::fs::read_to_string(file).ok()?;
             let target = text.strip_prefix(prefix)?.trim_end_matches(['\r', '\n']);
@@ -763,7 +764,7 @@ mod tests {
         write_lock(&objects, "maintenance", Some(42));
         write_lock(&git_dir, "HEAD", Some(77));
         write_lock(&heads, "other", None);
-        let folders = LockFolders::locate(&dir);
+        let folders = GitFolders::locate(&dir);
         folders.clear_locks(&BTreeSet::from([41, 42]), Some(&plan(41, 0)));
         for gone in [
             git_dir.join("index.lock"),
@@ -789,7 +790,7 @@ mod tests {
         let dir = temp_dir("old-git");
         let git_dir = dir.join(".git");
         let index_lock = git_dir.join("index.lock");
-        let folders = LockFolders::locate(&{
+        let folders = GitFolders::locate(&{
             write_lock(&git_dir, "index", None);
             dir.clone()
         });
@@ -825,7 +826,7 @@ mod tests {
             format!("gitdir: {}\n", linked.display()),
         )
         .unwrap();
-        LockFolders::locate(&worktree).clear_locks(&BTreeSet::from([41]), None);
+        GitFolders::locate(&worktree).clear_locks(&BTreeSet::from([41]), None);
         assert!(!linked.join("index.lock").exists());
         assert!(!common.join("packed-refs.lock").exists());
         std::fs::remove_dir_all(dir).ok();

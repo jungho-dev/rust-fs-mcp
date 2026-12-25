@@ -61,7 +61,7 @@
     - `git-add`, `git-commit`, `git-amend`는 `core.worktree`나 `GIT_WORK_TREE`가 다른 곳을 가리키는 저장소를 거부함
 6. **웹**
     - `web-search`에는 `page` 옵션과 `bing` 엔진이 없음. `engine`은 `auto`, `google`, `duckduckgo`, `yandex`, `seznam` 중 하나
-    - `web-fetch`는 바이너리 본문과 읽을 내용이 없는 페이지를 오류로 돌려주고, `isUrl`을 쓴 `file-read`는 2xx가 아닌 상태와 봇 챌린지도 오류로 돌려줌. 예전에는 내용으로 돌려줌
+    - `web-fetch`는 PDF가 아닌 바이너리 본문과 읽을 내용이 없는 페이지를 오류로 돌려주고, `isUrl`을 쓴 `file-read`는 2xx가 아닌 상태와 봇 챌린지도 오류로 돌려줌. 예전에는 내용으로 돌려줌
     - 로그인 페이지로 가는 redirect는 이제 성공으로 치지 않음: `web-fetch`는 fallback 단계를 시작하고, `fetchTop`, `download-to-file`, `isUrl`을 쓴 `file-read`는 오류를 돌려줌
     - 사이트가 거부하면 `web-fetch`는 두 번째 클라이언트로 한 번 더 요청한 뒤 Wayback Machine에 묻고, `fallback: false`가 이 단계를 모두 끔. 설치된 브라우저는 `[web]`에 `browser = true`가 있을 때만 이 단계에 들어감
     - `download-to-file`은 봇 챌린지나 로그인 페이지가 아닌 2xx 응답을 비어 있지 않은 본문까지 온전히 받았을 때만 쓰며, 오류 페이지나 빈 다운로드는 거부함
@@ -85,6 +85,7 @@
 1. **릴리스 아카이브**
     - [최신 릴리스](https://github.com/jungho-dev/rust-fs-mcp/releases/latest)에서 플랫폼에 맞는 아카이브를 받음
     - 직접 URL 형식: `https://github.com/jungho-dev/rust-fs-mcp/releases/download/<tag>/rust-fs-mcp-<target>.zip`
+    - 릴리스는 [crates.io](https://crates.io/crates/rust-fs-mcp)의 버전보다 오래된 것일 수 있으므로 태그를 먼저 비교하고, 더 새 버전이 필요하면 5번 항목처럼 소스에서 빌드함
 2. **Windows 타깃**
     - `x86_64-pc-windows-msvc`
     - `aarch64-pc-windows-msvc`
@@ -95,7 +96,7 @@
     - `x86_64-unknown-linux-gnu`
     - `aarch64-unknown-linux-gnu`
 5. **crates.io**
-    - 소스에서 빌드하려면 `cargo install rust-fs-mcp`를 실행함(Rust 1.98 이상, 기본 `web-wreq` 기능은 소스에서 빌드의 BoringSSL 빌드 사전 요구 사항이 필요하고 `--no-default-features`는 그것 없이 빌드함): [crates.io/crates/rust-fs-mcp](https://crates.io/crates/rust-fs-mcp)
+    - 소스에서 빌드하려면 `cargo install rust-fs-mcp`를 실행함. Rust 1.98 이상과 [소스에서 빌드](#소스에서-빌드)에 적은 빌드 도구가 필요하며, `--no-default-features`는 그 대부분 없이 빌드함
     - SQLite 수학 함수(`sqrt()` 등)가 필요하면 그 빌드의 환경 변수에 `LIBSQLITE3_FLAGS=SQLITE_ENABLE_MATH_FUNCTIONS`를 설정함. `cargo install`은 이 저장소의 `.cargo/config.toml`을 읽지 않으므로 변수가 없으면 `sqlite-query`에 수학 함수가 없음. 릴리스 아카이브에는 들어 있음
 
 ### 2. 검증
@@ -147,16 +148,17 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **재시작**
     - 클라이언트를 재시작하면 26개 도구가 `tools/list`에 나타나고(Windows는 `proc-list`까지 27개), config.toml에 `host`와 `user`를 갖춘 `[mysql]` 절이 있으면 `mysql-query`가, `host`를 갖춘 `[redis]` 또는 `[redis.<name>]` 절이 있으면 `redis-command`가 각각 하나 더 나타남
-2. **프로토콜 버전**
-    - `2024-11-05`, `2025-03-26`, `2025-06-18` 중에서 자동 협상하므로 클라이언트에 버전 설정 불필요
+2. **프로토콜과 실행 중인 호출**
+    - `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` 중에서 자동 협상하고, 그 밖의 버전을 요청한 클라이언트에는 `2025-11-25`를 제안하므로 클라이언트에 버전 설정 불필요
     - `ping`은 빈 결과를 반환하고, `logging/setLevel`은 MCP 표준 로그 레벨을 받음
     - `notifications/cancelled`를 받으면 해당 호출의 `fs-search`·`path-find` 탐색을 멈추고, fancy-regex 워커를 종료하고, MySQL·Redis·SQLite·웹 호출을 끝내며, 응답을 보내지 않음
     - 호출 취소, 시간 초과, 서버 종료는 외부 도구가 시작한 프로세스도 모두 멈춤: `git`, `ast-grep`, `pdftotext`, `magick`, 브라우저
     - 멈춘 `git-add`나 `git-commit`은 잠금 파일을 남기지 않음. 취소된 `git-commit`은 아무것도 바꾸지 않거나, 온전한 커밋과 최신 인덱스를 남기며, 이미 만들어진 커밋은 결과로 알림
     - 파일 쓰기는 중간에 멈추지 않음: 취소된 쓰기 도구는 쓰기를 끝까지 마침. 예외는 계획 단계에서 취소되면 아무것도 쓰지 않는 fancy-regex `file-replace`와, 취소되면 목적지를 그대로 두는 `download-to-file`
-    - 클라이언트가 stdin을 닫으면 실행 중인 호출을 1초 기다린 뒤 남은 호출을 취소하고 종료하며, 파일을 쓰는 중인 호출만 더 기다림
+    - 클라이언트가 stdin을 닫으면 실행 중인 호출을 1초 기다리고, Windows의 Claude Code면 0.3초 뒤 서버를 끝내므로 0.1초만 기다림. 그 뒤 남은 호출을 취소하고 종료하며, 파일을 쓰는 중인 호출만 더 기다림
     - 동시에 실행하는 호출은 최대 64개이고, 요청 크기 합이 64 MiB 안이면 256개까지 더 대기함. 그다음 호출은 `Server busy`를 담은 오류 `-32000`을 받음
     - JSON-RPC 배열은 `2025-03-26`으로 협상했을 때만 배열로 응답하고, 다른 버전이거나 잘못된 메시지면 오류 `-32600`을 반환
+    - JSON으로 해석할 수 없는 요청 줄은 아무것도 실행하지 않고 오류 `-32700`을 반환하며, 요청의 id를 읽을 수 있으면 그 id를 담음
     - 도구 안에서 난 panic은 그 호출만 오류 `-32603`으로 끝내고(병렬 batch에서는 그 항목만 오류) 서버는 계속 실행됨. 호출이 그 전에 바꾼 것은 되돌리지 않으므로 재시도하기 전에 확인
     - stack overflow나 메모리 부족은 여전히 서버를 끝냄
 3. **에이전트 라우팅**
@@ -200,19 +202,20 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `sqlite-query`와 `redis-command`는 노출될 때 `readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: false`를 선언하며, 둘 다 `anthropic/alwaysLoad`는 없음
     - `_meta` `anthropic/alwaysLoad: true`는 Claude Code처럼 스키마를 미루는 호스트가 `ToolSearch` 뒤로 미루지 않고 처음부터 노출하는 도구를 표시: `file-read`, `file-read-line-range`, `file-write`, `dir-create`, `dir-list`, `path-copy`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, Windows에서는 `proc-list`까지(Windows 21개, 그 밖 OS 20개)
     - config.toml의 `[tools]` `defer`로 이 집합에서 도구를 뺄 수 있으며, 뺀 도구도 목록에 남고 호출할 수 있음
-    - `file-write`, `dir-create`, `path-copy`, `path-remove`, `file-diff`, `proc-list`는 기존 11개에 더해졌으며, 미뤄진 도구는 `ToolSearch` 호출을 먼저 거쳐야 해서 에이전트가 내장 `Write`와 Bash `mkdir`, `cp`, `rm`을 대신 썼기 때문
 
 ### 2. 파일과 디렉터리
 
 1. **file-read**
     - 텍스트, 바이너리, 이미지, 디렉터리 대상을 병렬로 읽음
-    - `paths[]`는 대상 전체를 읽고, `items[]` 항목마다 선택적 `offset`/`length` 구간(텍스트는 문자 단위) 지정 가능
+    - `paths[]`는 대상 전체를 읽고, `items[]` 항목마다 선택적 `offset`/`length` 구간(텍스트는 문자 단위) 지정 가능하며, 끝을 넘는 `offset`에는 파일의 글자 수를 알려 줌
+    - 전원 차단으로 손상된 로그처럼 NUL 바이트 구간이 섞인 텍스트는 `fs-search`가 검색하는 파일이면 텍스트로 읽음. NUL 하나를 공백 하나로 보여 `offset`과 `startLine`이 파일과 맞고, 반환한 글의 NUL 수는 `nulBytesShownAsSpaces`로 알려 줌
     - `allowMissing: true`를 호출 전체나 `items[]` 항목 하나에 주면 없는 경로를 실패 대신 없음으로 보고
-    - `isUrl: true`면 공유 웹 클라이언트로 HTTP/HTTPS URL을 가져와 읽을 수 있는 텍스트 페이지만 돌려줌: 2xx가 아닌 상태, 봇 챌린지, 로그인 페이지로 가는 redirect, 바이너리, 빈 본문은 오류이며, 도움이 되는 경우 `web-fetch`나 `download-to-file`을 쓰라고 알려 줌
-    - 이미지: `png`, `jpg`, `gif`, `webp`는 image 블록으로 반환하고, `avif`, `heic`, `heif`, `bmp`, `tif`, `tiff`, `ico`, `jxl`은 `magick`으로 lossless `webp`로 변환(최대 2000x2000, lossless 결과가 3.5 MB를 넘으면 quality 90으로 다시 변환). 5 MB를 넘는 `png`, `jpg`, `gif`, `webp` 원본도 같은 방식으로 축소하고(`downscaledFrom`에 원본 크기), `magick`이 없으면 원본 그대로 보냄
-    - 한 호출의 이미지 합계가 9,000,000 byte를 넘는 동안 가장 큰 원본부터 하나씩 같은 방식으로 축소
+    - `isUrl: true`면 공유 웹 클라이언트로 HTTP/HTTPS URL을 가져와 읽을 수 있는 텍스트 페이지나 PDF의 텍스트만 돌려줌: 2xx가 아닌 상태, 봇 챌린지, 로그인 페이지로 가는 redirect, 그 밖의 바이너리, 빈 본문은 오류이며, 도움이 되는 경우 `web-fetch`나 `download-to-file`을 쓰라고 알려 줌
+    - 이미지: `png`, `jpg`, `gif`, `webp`는 image 블록으로 반환하고, `avif`, `heic`, `heif`, `bmp`, `tif`, `tiff`, `ico`, `jxl`은 `magick`으로 lossless `webp`로 변환(최대 2000x2000, lossless 결과가 3.5 MB를 넘으면 quality 90으로 다시 변환). 5 MB를 넘는 `png`, `jpg`, `gif`, `webp` 원본도 같은 방식으로 축소하고(`downscaledFrom`에 원본 크기), `magick`이 없으면 원본 그대로 보냄. 이 네 가지 이름의 파일은 이름이 아니라 첫 바이트로 형식을 정하며, 이름만 이미지인 파일은 텍스트나 바이너리로 읽음
+    - 한 호출의 이미지 합계가 9,000,000 byte를 넘는 동안 가장 큰 원본부터 한 번에 최대 4개씩 같은 방식으로 축소
     - PDF: `pdftotext` 텍스트를 반환하며, `items[].pages`는 `"N"` 또는 `"N-M"`(1-based)을 받고, 쪽마다 `--- page N ---` 줄로 시작하며, PDF가 아닌 파일에 `pages`를 주면 오류
-    - `magick`, `pdftotext`는 `RUST_FS_MCP_MAGICK`, `RUST_FS_MCP_PDFTOTEXT`(절대 경로), 그다음 PATH의 절대 경로 항목 순으로 찾으며, 셸 없이 파일 경로를 argv 항목 하나로 넘겨 실행
+    - `isUrl: true`로 읽은 PDF 주소도 같은 쪽별 텍스트를 주고 `pages`, `offset`, `length`를 받음. 다운로드와 텍스트 추출이 20초를 나눠 쓰며, `pdftotext`가 없거나 PDF에 텍스트가 없으면 `download-to-file`과 사유를 알려 주는 오류
+    - `magick`, `pdftotext`는 `RUST_FS_MCP_MAGICK`, `RUST_FS_MCP_PDFTOTEXT`(절대 경로), 그다음 `PATH`의 절대 경로 항목 순으로 찾으며, 셸 없이 파일 경로를 argv 항목 하나로 넘겨 실행하고 60초가 지나면 멈춤
 2. **file-read-line-range**
     - 1-based 줄 범위(`start_line`, 선택 `line_count`)를 줄 번호와 함께 스트리밍으로 반환
     - `tail_lines`는 마지막 N줄을 실제 1-based 줄 번호와 함께 반환하고 `totalLines`, `startLine`을 덧붙임(셸 `tail -n`), `line_count`보다 우선하며 1보다 큰 `start_line`과 같이 쓰면 오류
@@ -223,7 +226,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 덮어쓰기는 UTF-8로 쓰며, 그래서 16 MiB 이하 텍스트 파일의 인코딩이나 줄바꿈 형식이 바뀌면 응답에 `EUC-KR -> UTF-8, CRLF -> LF`처럼 표시
     - 같은 파일에 쓰는 호출(`file-write`, `file-edit`, `file-edit-lines`, `file-replace`)은 서로 다른 서버에서 오거나 다른 링크로 접근해도 하나씩 실행되어 변경이 유실되지 않음. 30초 넘게 기다리면 오류이고, `dryRun` 미리보기는 잠그지 않음
     - 읽은 뒤 쓰기 전에 다른 프로그램이 파일을 바꾸면 `the file changed on disk after it was read; nothing was written, retry`로 실패
-    - 쓰기는 파일을 한 번에 원자적으로 교체하며 권한(ACL), 속성, 대체 데이터 스트림, 생성 시각을 유지
+    - 쓰기는 파일을 한 번에 원자적으로 교체하며 권한(ACL), 속성, 대체 데이터 스트림, 생성 시각을 유지. Windows에서 디스크 부하가 크면 교체하는 수십 밀리초 동안 다른 프로그램에 "파일 없음"이 나올 수 있으나 내용은 사라지지 않으며, 다시 열면 열림
     - 하드 링크가 있거나 시스템이 교체를 막는 파일은 제자리에 써서 링크를 유지하며, 그 쓰기가 실패하면 새 내용 전체가 담긴 파일을 오류에 표시
     - 강제 종료된 서버는 `*.fsmcp.tmp` 파일을 남길 수 있으며, 같은 폴더의 다음 쓰기가 10분이 지났고 원본이 있는 것만 지움. `*.kept.fsmcp.tmp` 파일은 지우지 않음. 삭제 권한이 없는 폴더에서는 쓰기는 되지만 이런 파일이 남음
     - 파일 이름은 파일 시스템 한도(NTFS는 255자)까지 쓸 수 있고, `name:stream`은 그 대체 데이터 스트림에 바로 씀
@@ -233,9 +236,10 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `depth`, `maxEntries`, `includeFiles`, `excludePatterns`, `allowMissing`로 디렉터리 나열
     - 대상 경로가 그 안이 아니면 `node_modules/`, `target/`, `.git/`을 기본으로 숨기고, `noDefaultExcludes: true`면 함께 나열
     - 링크는 `name@`으로 표시하고 그 안으로 들어가지 않으며, `includeFiles: false`면 폴더 링크와 끊어진 링크만 표시
+    - 읽을 수 없는 하위 폴더는 마지막 `[not listed: ...]` 줄에 이름을 적고, 나머지는 그대로 나열
     - 빈 목록은 기본으로 숨긴 폴더를 `[0 entries, but node_modules/ hidden by default (noDefaultExcludes: true)]`처럼 알려 줌
 6. **레거시 인코딩**
-    - 읽기와 편집은 UTF-16(BOM), EUC-KR/CP949를 자동 디코딩하고 편집 결과를 원래 인코딩으로 다시 쓰며, 그 인코딩으로 표현할 수 없는 문자가 있으면 아무것도 쓰지 않고 오류
+    - 읽기와 편집은 UTF-16(BOM), EUC-KR/CP949를 자동 디코딩하고 편집 결과를 원래 인코딩으로 다시 쓰며, 그 인코딩으로 표현할 수 없는 문자가 있으면 아무것도 쓰지 않고 그 문자를 알려 주는 오류
     - BOM 없는 UTF-16 파일도 NUL 바이트의 75% 이상이 같은 바이트 위치(짝수 또는 홀수)에 있고 디코딩한 텍스트에 NUL이나 제어 문자가 없으면 디코딩
     - `git-diff`와 `git-show`도 EUC-KR/CP949 파일 내용을 디코딩
     - 감지한 인코딩은 `encoding`으로 보고
@@ -254,7 +258,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 하위까지 지우다가 중간에 실패하면 `N of M entries were removed, K are left`로 알려 줌
 2. **path-stat**
     - 여러 경로의 메타데이터를 한 번에 반환하며, 대상에 닿을 수 없는 링크는 `isSymlink`, `linkTarget`, `targetError`로 보고
-    - `lines: true`는 일반 파일에 `lineCount`, `crlfLines`, `lfLines`, `finalNewline`, `encoding`(앞 64 KiB로 감지)을 더해 셸 `wc -l`, `file`을 대신하며, 앞 8 KiB에 NUL이 있고 UTF-16으로 보이지 않는 파일은 대신 `binary: true`를 보고
+    - `lines: true`는 일반 파일에 `lineCount`, `crlfLines`, `lfLines`, `finalNewline`, `encoding`(앞 64 KiB로 감지)을 더해 셸 `wc -l`, `file`을 대신하며, 앞 8 KiB에 NUL이 있는 파일은 대신 `binary: true`를 보고하되, UTF-16으로 보이거나 `fs-search`가 읽는 것처럼 NUL 구간이 섞인 텍스트면 제외
     - `hash: "sha256"`은 `sha256`(소문자 hex, 바이너리 파일 포함)을 더해 셸 `sha256sum`을 대신
     - 두 옵션 모두 파일을 64 KiB 단위로 스트리밍
 3. **file-edit**
@@ -276,15 +280,15 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 5. **dryRun**
     - `file-edit`, `file-edit-lines` 항목은 `dryRun`(기본 `false`)을 받으며, 모든 검증과 인코딩 단계를 실행하고 쓰기만 건너뜀
     - 결과는 `Would edit ...`와 unified diff, 내용이 같으면 `No changes`, 줄바꿈만 바뀌면 `eolChanged`와 함께 `Only line endings would change`
-    - `dryRun` 항목이 하나라도 있는 batch는 전체 multi-line 출력을 쓰고, `dryRun`이 없으면 응답은 이전과 같음
+    - `dryRun` 항목이 하나라도 있는 batch는 모든 항목을 전체 multi-line 출력으로 보여 줌
 6. **file-replace**
     - `sd` 방식으로 파일 안의 정규식 또는 리터럴 찾아 바꾸기 실행, 항목 하나가 `file_path` 하나이며 `replacement`는 필수이고 `""`면 일치 부분 삭제
     - `mode: "regex"`(기본)는 항상 multi-line이고 `ignoreCase: true`가 아니면 대소문자를 구분하며, `fs-search`와 달리 smart-case가 아님, `dotAll`, `wordMatch`는 선택
     - look-around와 backreference는 fancy-regex로 전환되며, 잘못된 정규식은 리터럴 fallback 없이 오류
-    - 항목마다 `timeout_ms`(기본 25000)를 받고 결과 상한은 256 MiB
+    - 항목마다 `timeout_ms`(기본 25000, 최대 86400000)를 받으며, 파일은 64 MiB, 결과는 256 MiB까지 처리함
     - fancy-regex 항목은 kill 가능한 worker 프로세스에서 실행되며 찾는 즉시 일치 구간을 스트리밍하므로 결과 상한과 `maxReplacements`만 적용됨, worker는 항목의 `timeout_ms`에 kill되고, kill이나 worker crash는 그 항목을 실패시키고 아무것도 쓰지 않으며 서버는 계속 동작
-    - 치환 문자열은 `$1`, `${1}`, `${name}`, `$$`를 확장하고, 모호한 `$1a`/`$1_x`와 없는 group 참조는 거부
-    - 치환 문자열의 줄바꿈은 파일의 우세한 형식을 따르되 패턴이 줄 끝(`\n`, `\r`, `\R`)을 직접 지정하면 그대로 두며, LF로 쓴 여러 줄 리터럴 패턴은 CRLF 파일에서도 일치
+    - 치환 문자열은 `$1`, `${1}`, `${name}`, `$$`를 확장하고, 모호한 `$1a`/`$1_x`와 없는 group 참조는 거부하며, 반복되는 group은 look-around 패턴에서도 마지막 반복 값을 담음
+    - 치환 문자열의 줄바꿈은 파일의 우세한 형식을 따르되, `mode: "ast"`가 아닌 모드에서 패턴이 줄 끝(`\n`, `\r`, `\R`)을 직접 지정하면 그대로 두며, LF로 쓴 여러 줄 리터럴 패턴은 CRLF 파일에서도 일치
     - `\n`만 쓴 정규식이 CRLF 파일에서 아무것도 찾지 못하면 `write \r?\n for \n` 안내를 붙임
     - `mode: "literal"`은 줄바꿈 형식 말고는 치환 문자열을 그대로 넣고, `mode: "ast"`는 ast-grep 패턴과 template으로 다시 쓰며 중첩 일치는 `ast-grep -U`처럼 가장 바깥 것만 남김
     - `ast` 모드의 `lang`은 파일 확장자와 관계없이 적용되며, 파일이 `lang`으로 파싱되지 않으면 아무것도 쓰지 않고 오류에 줄 번호를 표시
@@ -310,7 +314,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 서버는 `file-replace` `mode: "ast"`에 쓸 `ast-grep` CLI를 다음 순서로 찾음:
         1) `RUST_FS_MCP_AST_GREP`, 절대 경로 또는 서버 작업 디렉터리 기준 상대 경로이며, `.cmd`, `.bat`, `.ps1` wrapper는 npm native 실행 파일로 해석하거나 오류;
         2) Windows에서는 서버 실행 파일 폴더, System32, Windows 폴더(Rust 표준 `Command` 순서);
-        3) PATH의 절대 경로 항목, 빈 항목과 상대 경로 항목은 건너뜀;
+        3) `PATH`의 절대 경로 항목, 빈 항목과 상대 경로 항목은 건너뜀;
         4) `ast-grep.cmd` shim 옆에 있는 npm `@ast-grep/cli` 설치의 native 실행 파일.
     - 모든 외부 도구는 Windows에서는 Job Object 안에서, Unix에서는 자체 process group으로 실행되므로, 시간 초과, 호출 취소, 서버 종료 시 하위 프로세스까지 종료됨
     - Claude Code의 숨은 conhost처럼 서버에 console이 있으면 자식이 그것을 물려받고, console이 없으면 `CREATE_NO_WINDOW`를 유지해 약 7 ms 더 걸림
@@ -345,7 +349,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 지원하지 않는 Unicode 모드 전환, 재귀 깊이, 컴파일 크기 같은 엔진 한도는 그대로 오류
     - `wordMatch`는 감싸기 전에 패턴만 따로 검증하므로 짝이 맞지 않는 `)`는 문법 오류이고 `(?x)` 주석은 동작
 6. **기타 동작**
-    - 바이너리 파일은 건너뛰고 이름을 알려 줌. BOM 없는 UTF-16은 검색함
+    - 바이너리 파일은 건너뛰고 이름을 알려 줌. BOM 없는 UTF-16은 검색하며, 전원 차단으로 손상된 로그처럼 NUL 바이트가 섞인 텍스트도 이어진 NUL 바이트를 공백 하나로 읽어 검색함
     - 큰 패턴은 `pattern_path`로 전달 가능
     - `^`와 `$`는 CRLF 파일에서도 LF 파일처럼 줄 경계에 일치하므로 `off$`, `^$`, `^\s*$`가 두 형식에서 같은 줄을 반환
     - 줄 단위 검색은 패턴이 CR을 직접 지정할 때만 줄 끝의 CR을 포함하므로, `\r`과 `\r$`는 파일의 CRLF 줄을 찾음
@@ -355,21 +359,21 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 7. **path-find**
     - `fd` 방식으로 이름 정규식 또는 glob으로 파일과 디렉터리를 찾으며, 내용은 읽지 않고 `fs-search`와 같은 `ignore` 탐색을 씀
     - `pattern`은 smart-case 정규식, `glob`은 `|`로 대안을 잇는 glob이며, `pattern`에 glob을 넣으면 정규식으로 유효하지 않거나 정규식으로 일치하는 항목이 없을 때 glob으로 읽고 그 사실을 알려 줌
-    - 둘 다 깊이와 무관하게 디렉터리를 포함한 항목 이름과 비교하되, `/`가 든 `glob`은 root 기준 경로와 비교하고 거기서 못 찾으면 임의 깊이로 다시 찾음
+    - 둘 다 깊이와 무관하게 디렉터리를 포함한 항목 이름과 비교하되, `/`가 든 `glob`은 root 기준 경로와 비교하고 거기서 못 찾으면 임의 깊이로 다시 찾음. `/` 없이는 일치할 수 없는 정규식 `pattern`은 `fullPath: true`처럼 root 기준 경로와 비교함
     - 절대 경로 `glob`은 검색 root 아래면 동작하고, root 밖을 가리키면 오류
     - `fullPath: true`면 둘 다 root 기준 `/` 경로와 비교하며, 이때 `*`는 `/`에서 멈추므로 깊이와 무관하게 찾으려면 `**/*.rs` 사용
     - 숨김 항목은 `includeHidden: true`이거나 pattern 또는 glob이 `.`으로 시작할 때만 포함
     - 저장소 `.gitignore`는 `fs-search`처럼 따르며, `node_modules/`, `target/`, `.git/`은 `noDefaultExcludes: true`가 아니고 root도 그 안이 아니면 건너뜀
 8. **path-find 필터**
     - `type`(`any`, `file`, `directory`, `symlink`), `extension`(`rs|toml`), `empty`, `minDepth`/`maxDepth`, `excludePatterns`(`fd --exclude`), `followLinks`
-    - `size`는 `fd -S`를 따름: `+10k` 이상, `-1M` 이하, `500b` 정확히, 단위 필수이며 `k`는 1000, `ki`는 1024, 파일에만 적용
+    - `size`는 `fd -S`를 따름: `+10k` 이상, `-1M` 이하, `500b` 정확히, `+1k,-1M` 범위. 단위는 `b`부터 `t`까지 필수이며 `k`는 1000, `ki`는 1024이고, 파일에만 적용
     - `changedWithin`, `changedBefore`는 기간(`30m`, `2h`, `7d`, `2w`) 또는 날짜(`YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, RFC 3339, `@epoch`)를 받음
     - offset 없는 날짜는 `fd`처럼 로컬 시간 기준이며, DST로 겹치는 시각은 나중 시점, 건너뛴 시각은 전환 전 offset을 씀
     - `TZ`는 TZif 경로, IANA 이름, POSIX 규칙을 받고, `TZ`가 없으면 시스템 시간대를 쓰며, Windows의 IANA 이름은 ICU(Windows 10 1703 이상)가 필요하고 없으면 날짜가 오류
 9. **path-find 출력**
     - 첫 줄은 `<root>:`, 이어서 `/` 구분자의 root 기준 항목이 나오고 디렉터리는 `/`로 끝남
-    - `details: true`면 탭, byte 단위 크기, 탭, UTC RFC 3339 수정 시각을 덧붙임
-    - `lines: true`면 탭과 파일별 줄 수(바이너리는 `binary`)를 덧붙이며 `find | xargs wc -l`을 대신함
+    - `details: true`면 `14 B` 같은 파일 크기와 UTC RFC 3339 수정 시각을 각각 탭 뒤에 덧붙이며, 디렉터리에는 시각만 붙음
+    - `lines: true`면 탭과 파일별 줄 수를 `3 lines`처럼(바이너리는 `binary`) 덧붙이며 `find | xargs wc -l`을 대신함
     - `sortBy`는 `path`(기본, 경로 구성 요소 단위), `modified`(최신순), `size`(큰 순), `lines`(줄 많은 순, `lines` 포함)이며, `maxResults`는 그 순서의 정확한 앞부분을 반환
     - 부분 결과는 `limitReached: true` 또는 `timedOut: true`로 표시하며, 첫 항목을 찾기 전에 시간이 초과되면 오류
     - 일치하는 항목이 없으면 건너뛴 항목을 최대 500 ms 동안 다시 확인해, `nothing matched as asked, but includeHidden: true finds .env`처럼 찾을 수 있는 옵션을 알려 주고, 시간이 다 되면 전부 확인하지는 못했다고 알려 줌
@@ -383,6 +387,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `core.worktree`나 `GIT_WORK_TREE`가 다른 곳을 가리키는 저장소는 읽기만 가능: `git-status`, `git-diff`, `git-show`는 읽으면서 그 폴더를 `workTree`로 알려 주고, `git-add`, `git-commit`, `git-amend`는 거부
     - `git`은 PATH의 절대 경로 항목에서만 찾음
     - git 자식 프로세스는 `GIT_TERMINAL_PROMPT=0`으로 실행되므로 console에서 자격 증명을 묻지 않음
+    - git 명령은 커밋 hook을 포함해 120초가 지나면 멈추며, 이 한도를 바꾸는 옵션은 없음
+    - 한 서버에서 같은 작업 트리를 바꾸는 호출(`git-add`, `git-commit`, `git-amend`)은 차례로 실행되므로 병렬 호출이 서로의 `index.lock` 때문에 실패하지 않으며, 30초를 기다린 호출은 아무것도 바꾸지 않고 오류로 끝남
     - Windows에서 git 자식은 서버에 console이 붙어 있으면 그것을 물려받고, 없으면 `CREATE_NO_WINDOW`로 실행됨
     - 없는 경로는 `Path does not exist`와 함께 가장 가까운 기존 폴더와 비슷한 이름을, git이 저장소로 인식하지 못한 경로는 `Not a git repository`를, 그 밖의 실패는 `Cannot open the git repository at <path>`와 git 원문 메시지를 보고
 2. **git-status**
@@ -396,7 +402,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `author`(`name`과 `email`)는 author와 committer를 함께 덮어씀
     - `filesToStage`는 추적하지 않던 파일을 포함해 그 파일들의 작업 트리 내용만 커밋하며, 이미 stage한 항목은 staged 상태로 남고, 거부되거나 실패한 커밋은 index를 원래대로 둠
     - `filesToStage: ["."]`는 새 파일을 포함해 `path` 아래의 모든 변경을 커밋
-    - `amend`, `allowEmpty`, `noVerify`를 지원하고, 메시지는 `message` 또는 `messagePath` 파일에서 읽으며, 파일의 UTF-8 BOM은 뺌
+    - `amend`, `allowEmpty`, `noVerify`를 지원하고, 메시지는 `message` 또는 `messagePath` 파일에서 읽으며, 파일의 UTF-8 BOM은 뺌. 메시지 길이에는 제한이 없으며, 명령행에 담기에 너무 긴 메시지는 임시 파일로 git에 넘김
     - 메시지는 Conventional Commit 헤더로 시작해야 함: 소문자 영어로 시작하는 type, 선택 scope, 선택 `!`, 요약이며, scope와 요약은 언어 무관
     - 커밋이 만들어진 뒤 git이 중단되어도 `The commit exists, but git did not finish after it`로 커밋 사실을 알려 주므로, 다시 커밋하기 전에 확인
 5. **git-amend**
@@ -412,6 +418,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - EUC-KR 파일의 diff는 UTF-8 텍스트로 돌아오므로 `git apply` 전에 EUC-KR로 바꿔야 함
 7. **git-show**
     - `object`와 `objects[]` 중 하나를 `git show`로 출력하고 둘 다 없으면 `HEAD`를 출력하며, `filePath`를 주면 각 시점의 그 파일 내용을 보여 줌
+    - object 이름에는 `HEAD:docs/my file.md`, `:/fix login`, `HEAD@{2 days ago}`처럼 공백이 들어가도 됨
     - `stat: true`는 patch 대신 파일 요약을, `format: "raw"`는 원본 커밋 헤더를 출력
     - 파일 내용은 `git-diff`와 같은 방식으로 디코딩
 8. **옵션 주입 차단**
@@ -426,14 +433,15 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 1순위인 Google Programmable Search는 `cse.google.com` element endpoint를 쓰므로 Google 도메인만 열린 망에서도 동작함. DuckDuckGo는 HTML 페이지(form POST), Yandex와 Seznam은 공개 결과 페이지를 읽음
     - 헤더 줄에 답한 엔진과 앞선 엔진이 답하지 못한 이유를 적고, structured `fallbackFrom`에도 같은 이유를 담음
     - Google은 공개 웹 전체 검색 엔진 id와 캐시한 `cse_token`(10분)을 쓰고, Google이 거부하면 1회 새로 받음. 여기 엔진은 모두 바뀔 수 있는 비공식 경로라 나머지 엔진이 뒤를 받침
-    - `fetchTop: N`(최대 5)은 상위 N개 결과의 readability 본문을 `fetchChars`(기본 3000)씩, 페이지당 10초와 5,000,000 byte 안에서 병렬로 함께 돌려줌. 이 읽기는 fallback 단계를 쓰지 않으며, 막힌 페이지는 한 줄 `(fetch failed: ...)` 메모로 대신함
+    - `fetchTop: N`(최대 5)은 상위 N개 결과의 readability 본문을 `fetchChars`(기본 3000)씩, 페이지당 10초와 5,000,000 byte 안에서 병렬로 함께 돌려줌. 이 읽기는 fallback 단계를 쓰지 않으며, 막힌 페이지는 한 줄 `(fetch failed: ...)` 메모로 대신함. 상위 결과의 PDF도 `pdftotext`가 있으면 텍스트를 돌려줌
     - `lang`은 Google의 인터페이스 언어이고, `ko`면 DuckDuckGo의 한국 지역도 고름. 한글 query면 기본 `ko`, 아니면 `en`. Yandex와 Seznam은 쓰지 않음
     - query 하나의 엔진 요청들은 `timeoutMs`(기본 15000) 예산 하나를 나눠 쓰고, `auto`에서는 남은 시간을 아직 물을 엔진 수로 똑같이 나눔. `fetchTop` 페이지 읽기는 그 뒤에 자체 제한으로 실행됨
-    - 요청을 거부한 엔진(챌린지, CAPTCHA, HTTP 403, 429, 503)은 `auto`가 5분 동안 건너뛰고, 연결할 수 없던 엔진은 1분 동안 맨 뒤에 물음. 엔진 이름을 지정하면 그대로 시도하며, 답이 오면 건너뛰기를 끝냄
-    - 연결을 버린다고 기억된 엔진은 5분 동안 바로 실패하므로(아래 전송 항목) `auto`는 곧장 다음 엔진에 물음. `auto`에서 엔진 하나가 실패하면 뒤 엔진들의 연결을 동시에 확인하므로, 막힌 엔진이 여럿이어도 합쳐서 약 3초가 걸림
+    - 요청을 거부한 엔진(챌린지, CAPTCHA, HTTP 403, 429, 503)은 `auto`가 5분 동안 건너뛰고, 연결할 수 없거나 호스트 이름을 찾지 못한 엔진은 1분 동안 맨 뒤에 물음. 시간 안에 물은 Google 엔진 id가 모두 그 밖의 방식(다른 상태, 오류 본문, 토큰 없음, 읽을 수 없는 응답)으로 실패해도 `auto`는 Google을 5분 동안 건너뛰며, 빈 결과와 모든 id가 HTTP 400으로 거절한 query는 실패로 치지 않음. 엔진 이름을 지정하면 그대로 시도하며, 답이 오면 건너뛰기를 끝냄
+    - 연결을 버린다고 기억된 엔진은 5분 동안 바로 실패하므로(아래 전송 항목) `auto`는 곧장 다음 엔진에 물음. `auto`에서 엔진 하나가 실패하면 서버는 다음 엔진에 묻는 동시에 그 뒤 엔진들의 연결을 확인하고, 거기서 답이 없던 엔진에는 다시 연결하지 않음. 따라서 연결을 버리는 뒤 엔진들은 모두 합쳐 연결 확인 한 번, 기본 `timeoutMs`에서 이름 조회를 빼고 약 3초만 쓰며, 첫 엔진이 연결을 버리면 그 앞에 자체 확인 시간이 더 듦
 2. **web-fetch**
     - URL 하나 또는 여러 개를 HTTP/HTTPS로 가져오며, 브라우저는 아래 fallback 단계에서만, `[web]`에 `browser = true`가 있을 때만 시작함
-    - 읽을 수 있는 페이지만 성공으로 처리: 2xx가 아닌 상태, PDF 등 바이너리, 빈 페이지, script나 새로고침 지시만 있는 페이지는 `save it with download-to-file, then open it with file-read` 같은 다음 방법을 알려 주는 오류
+    - 읽을 수 있는 페이지나 PDF만 성공으로 처리: 2xx가 아닌 상태, 그 밖의 바이너리, 빈 페이지, script나 새로고침 지시만 있는 페이지는 `save it with download-to-file, then open it with file-read` 같은 다음 방법을 알려 주는 오류
+    - PDF는 모든 `dump` 모드에서 `pdftotext`로 읽은 쪽별 텍스트(`--- page N ---` 줄)를 돌려주며, `offset`과 `maxChars`는 페이지와 같음. `pdftotext`가 없거나 PDF에 텍스트가 없으면 `download-to-file`과 사유를 알려 주는 오류. 추출하는 중에 제한 시간이 끝나면 텍스트 추출 시간이 모자랐다고 알려 주는 오류
     - 요청한 주소에서 로그인 페이지로 가는 redirect는 그대로 성공이 되지 않음: fallback 단계를 시작하고, 그 단계가 찾지 못하거나 꺼져 있으면 오류. `fetchTop`, `download-to-file`, `isUrl`을 쓴 `file-read`는 오류로 보고함
     - 스크립트가 채우는데 완성하지 못한 거의 빈 페이지와, 거부당한 뒤에 찾은 거의 빈 페이지에는 다음 방법을 적은 `[note: ...]` 줄이 붙고, structured `note` 필드에도 같은 글을 담음
     - `dump`로 출력 모드를 고름: `markdown`(기본), `text`, `links`, `readability`(본문), 원본 `html`
@@ -442,9 +450,9 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `markdown` 출력의 링크와 이미지, `links` 출력의 주소는 절대 주소
     - 페이지가 나중에 `<template for="id">`로 보내는 내용은 그 `id`를 가진 요소의 자리에 나오며, 그 안의 template에 둔 긴 글도 보여 줌
     - Latin-1로 잘못 선언했지만 올바른 UTF-8인 페이지는 UTF-8로 읽음
-    - 봇 챌린지(Cloudflare, Vercel, AWS WAF, DataDome, Akamai, CAPTCHA 페이지, 일반 JavaScript/cookie 검사)는 콘텐츠로 돌려주지 않고 에러에 이름을 밝히며, HTTP 200으로 온 챌린지 페이지도 같음
+    - 봇 챌린지(Cloudflare, Vercel, AWS WAF, DataDome, Akamai, DuckDuckGo, CAPTCHA 페이지, 일반 JavaScript/cookie 검사)는 콘텐츠로 돌려주지 않고 에러에 이름을 밝히며, HTTP 200으로 온 챌린지 페이지도 같음
 3. **web-fetch fallback**
-    - `fallback`(기본 `true`)이면 봇 챌린지, 로그인 페이지로 가는 redirect, HTTP 403, 429, 503, 끝없는 redirect를 만났을 때 다음 단계를 차례로 밟음. 처음으로 읽을 수 있는 페이지를 쓰되, 보이는 글이 200자 미만인 페이지는 더 나은 결과가 없을 때만 씀:
+    - `fallback`(기본 `true`)이면 봇 챌린지, 로그인 페이지로 가는 redirect, HTTP 403, 429, 503, 끝없는 redirect를 만났을 때 다음 단계를 차례로 밟음. 연결할 수 없는 호스트나 시간 초과에는 밟지 않음. 처음으로 읽을 수 있는 페이지를 쓰되, 보이는 글이 200자 미만인 페이지는 더 나은 결과가 없을 때만 씀:
         1) 두 번째 클라이언트 신원: 같은 URL을 Safari User-Agent로 다시 요청하고, 같은 호스트 안의 스크립트·쿠키 검사 이동을 4번까지 따라감. `browser = true`면 페이지 자체의 JavaScript 검사를 네트워크를 막은 설치 브라우저에서 계산함;
         2) 설치된 브라우저, 기본은 꺼짐: `[web]`에 `browser = true`가 있으면 빈 프로필로 창 없이 페이지를 엶;
         3) Wayback Machine: HTTP 200인 가장 최근 snapshot이며 내용이 오래되었을 수 있음. 브라우저가 꺼져 있거나 실패하면 즉시, 아니면 2단계가 시작된 지 6초 뒤에 물음.
@@ -457,9 +465,12 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - fallback 결과는 헤더 줄과 structured `via`, `sourceUrl`, `originStatus`, `originBlockedBy` 필드에 출처를 밝히며, structured `status`는 원 응답이 아니라 돌려준 페이지의 상태임
     - 원 요청과 fallback 요청 전체가 `timeoutMs` 예산 하나를 나눠 씀
     - loopback으로 해석되는 호스트는 모든 fallback 단계를 건너뜀
-    - fallback은 URL fragment를 뗌. 거부당한 URL에 userinfo나 토큰류 query 키(`token`, `signature`, `session`, `code`, `key`, `X-Amz-*` 등)가 있으면 archive.org로 보내지 않으며, 두 번째 신원과 브라우저는 그대로 그 사이트에 요청함. `?id=5` 같은 일반 query는 archive.org에도 보냄
-    - URL 경로 안에 든 비밀값은 알아보지 못하므로 그런 URL에는 `fallback: false`를 씀
-    - 서버는 성공한 단계를 호스트별로, 거부를 페이지별로 5분 동안 메모리에 기억함. 거부된 페이지는 Wayback Machine에 먼저, 그다음 사이트에 묻고, 사본이 없었으면 바로 실패함. 같은 호스트의 다른 페이지는 계속 직접 읽되, 중간에 읽을 수 있는 응답도 기억된 성공도 없이 서로 다른 두 페이지가 거부되면 호스트 전체를 Wayback Machine에 먼저 물음. 읽을 수 있는 응답은 거부 기억을 지우고, 오류에 적힌 `timeoutMs`는 모든 단계를 다시 시도함
+    - fallback은 URL fragment를 뗌. 거부당한 URL에 userinfo나 토큰류 query 키(`token`, `signature`, `session`, `code`, `key`, `X-Amz-*` 등)가 있으면 archive.org로 보내지 않으며, 두 번째 신원과 브라우저는 그대로 그 사이트에 요청함. `?id=5` 같은 일반 query는 archive.org에도 보냄. 이 검사가 놓치는 비밀값은 [네트워크와 개인정보](#네트워크와-개인정보)에 적음
+    - 서버는 성공한 단계를 호스트별로, 거부를 페이지별로 5분 동안 메모리에 기억함. 새로 가져올 때마다 페이지의 원래 주소에 먼저 묻는 것은 같고, 다시 거부당한 뒤의 단계만 달라짐:
+        1) 그 호스트에서 마지막으로 성공한 단계가 먼저;
+        2) 전에 모든 단계가 거부당한 페이지는 Wayback Machine이 다른 단계보다 먼저이고, 거기에도 사본이 없었으면 다른 단계에 다시 묻지 않고 실패;
+        3) 한 호스트의 두 페이지가 거부되고, 그 사이에 읽을 수 있는 응답도 기억된 성공 단계도 없으면 그 호스트의 모든 페이지에서 Wayback Machine이 먼저.
+    - 직접 받았든 단계를 거쳤든 읽을 수 있는 응답이 오면 그 호스트의 거부 기억이 지워지고, 오류에 적힌 `timeoutMs`를 주면 모든 단계를 다시 시도함
     - 모든 단계가 실패하면 에러의 `Fallback tried:` 아래에 단계별 사유를 싣고, `fallback: false`는 모든 단계를 끄고 원 응답 에러만 돌려줌
 4. **web-extract**
     - 이미 가진 HTML(inline `html` 또는 로컬 파일 `path` 중 하나)을 네트워크 없이 `dump`의 markdown, text, links, readability로 변환하며, 상대 링크는 `baseUrl`이나 페이지의 절대 주소 `<base href>`로 절대 주소가 되고, 둘 다 없으면 원문 그대로 남음
@@ -467,22 +478,22 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 256단계보다 깊게 중첩된 HTML은 그 깊이에서 평탄화하며, `web-fetch`도 같은 파서를 씀
 5. **download-to-file**
     - URL 하나 또는 여러 개를 임시 파일로 스트리밍하고, 봇 챌린지나 로그인 페이지가 아닌 2xx 응답을 비어 있지 않은 본문까지 온전히 받았을 때만 제자리로 rename
-    - `overwrite: true`는 기존 파일을 먼저 지우지 않고 그 rename으로 교체하므로, 어떤 실패든 원본이 그대로 남고 오류는 `nothing was written to <경로>`로 끝남
-    - 강제 종료된 서버는 `.download-*.tmp` 파일을 남길 수 있으며, 같은 폴더에 받는 다음 다운로드가 10분이 지난 그런 파일을 지움
+    - `overwrite: true`는 기존 파일을 먼저 지우지 않고 그 rename으로 교체하므로, 어떤 실패든 원본이 그대로 남고 오류는 `nothing was written to <path>`로 끝남
+    - 강제 종료된 서버는 `.download-*.tmp` 파일을 남길 수 있으며, 같은 폴더에 받는 다음 다운로드가 10분이 지난 그런 파일을 지움. 시스템 임시 폴더에 남은 `rust-fs-mcp-pdf-*.pdf` 파일은 다음 PDF 읽기가 같은 방식으로 지움
     - 한 batch에서 목적지가 같은 항목은 병렬이 아니라 순서대로 실행되며, `overwrite`가 없으면 뒤 항목이 `File already exists`로 실패
 6. **전송과 identity**
-    - 기본 전송은 `wreq`(기능 `web-wreq`, 기본 활성; `stream` 기능을 켠 `wreq`, `wreq-util`, `tokio`, `futures-util`을 포함)이고 `wreq`, `wreq-util`로 TLS/HTTP2 브라우저 에뮬레이션을 함; `[web]`의 `transport = "ureq"` 또는 `--no-default-features` 빌드는 기존 `ureq` 경로와 그 고정된 예전 헤더 집합을 유지함
-    - `wreq` 전송에서 `[web] profile`은 에뮬레이션할 Chrome 프로파일을 고름: `chrome149`(기본) 또는 `chrome148`; 설정은 소문자 `chrome<digits>` 이름이면 통과시키지만 실행 시에는 앞뒤 공백 제거와 대소문자 무시 비교로 `chrome148`만 그 프로파일을 고르고 나머지 이름은 `chrome149`로 실행됨
-    - 요청은 프로파일의 Windows User-Agent(Chrome/149.0.0.0 또는 Chrome/148.0.0.0)와 정합성 있는 `Sec-Ch-Ua*` client hint, Accept, Accept-Language, Accept-Encoding, Sec-Fetch, Upgrade-Insecure-Requests, Priority 기본값을 보냄; `userAgent` 미지정·공백, 내장 기본 UA, 프로파일 자체 UA는 프로파일 헤더를 쓰고, Chrome 주 버전이 148 또는 149인 사용자 지정 UA(`Edg/`, `EdgA/`, `EdgIOS/`, `Edge/`, `OPR/`는 대소문자 무시로 제외)는 맞는 프로파일의 헤더·hint·전송 에뮬레이션을 쓰며, 그 밖의 사용자 지정 UA는 프로파일 헤더를 유지하되 `sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform` 세 헤더를 지움; CR, LF, NUL이 든 사용자 지정 UA는 `Invalid User-Agent header value`로 실패함
-    - `wreq` 전송에서는 응답 cookie를 메모리 안 jar에 남겨 다음 요청에 쓰고, 응답을 `gzip`, `br`, `deflate`, `zstd`로 압축 해제함
-    - `ureq` 전송은 `gzip`만 압축 해제하고 proxy 환경 변수를 무시함
+    - 기본 전송은 Chrome의 TLS·HTTP/2 동작을 흉내 내는 `wreq`(Cargo 기능 `web-wreq`)임. `[web]`의 `transport = "ureq"`나 `--no-default-features` 빌드는 고정된 예전 Chrome 헤더 집합을 보내는 단순한 `ureq` 클라이언트를 씀. `[web]`의 모든 키는 [설정](#4-설정)에 있음
+    - `wreq`는 `[web] profile`로 정한 Chrome 버전이 Windows에서 보내는 헤더를 `Sec-Ch-Ua*` client hint까지 보냄
+    - Chrome 148·149나 Mac용 Safari 26의 `userAgent`를 지정하면 그 브라우저의 헤더와 TLS 동작을 씀. Edge와 Opera를 포함한 그 밖의 값은 프로파일 헤더에서 `Sec-Ch-Ua*` client hint 세 개를 빼고 보내며, 안에 줄바꿈이나 NUL이 든 값은 `Invalid User-Agent header value`로 실패함
+    - `wreq`는 응답 cookie를 메모리에 남겨 다음 요청에 쓰고 `gzip`, `br`, `deflate`, `zstd`를 압축 해제하며, `ureq`는 cookie를 남기지 않고 `gzip`만 압축 해제함
+    - 두 전송 모두 proxy 환경 변수를 읽지 않음
     - `timeoutMs` 데드라인 하나가 redirect 체인 전체와 identity 재시도를 함께 덮으며, SSRF 검사와 고정 DNS는 redirect hop마다 반복함
-    - 직접 보내는 요청은 먼저 호스트에 TCP로 연결해 봄: IPv4와 IPv6를 섞어 주소를 최대 6개까지 0.15초 간격으로 각각 최대 2.5초 동안 시도하고, 가장 먼저 답한 주소로 요청을 보냄. 그 주소는 1분 동안 다시 확인하지 않고 쓰되, 그 주소로 보낸 요청이 응답 없이 끝나면 지움
-    - 답하는 주소가 없으면 `timeoutMs`를 다 기다리지 않고 `connect timed out (host unreachable from this network)`로 끝남. 그 뒤 서버가 백그라운드에서 확인함: 다른 공개 호스트가 답하면 실패한 호스트의 모든 주소에 다시 연결해 보고, 두 번째도 모두 시간 초과일 때만 같은 호스트와 포트가 5분 동안 바로 실패함. 거부된 포트, TLS 오류, HTTP 오류는 기억하지 않음
-    - 따라서 네트워크가 끊겼을 때나 이 서버 프로세스가 아직 다른 공개 호스트에 연결한 적이 없을 때의 실패는 기억하지 않음. DNS가 다른 주소를 주거나 로컬 네트워크 주소가 바뀌면 기억은 효력을 잃고, 도구 기본값보다 큰 `timeoutMs`는 기억이 있어도 다시 연결함. loopback 대상과 `[web] proxy`를 거치는 요청은 이 단계를 건너뜀
-    - `wreq` 전송에서는 응답 본문이 chunk가 도착하는 대로 스트리밍되고 본문 상한은 압축 해제한 byte에 적용됨: `web-fetch`는 chunk가 `maxBytes`를 넘으면 그 즉시 본문을 중단하고, `download-to-file`은 상한 안의 완전한 chunk만 쓴 뒤 상한을 넘기는 chunk에서 중단함
-    - `wreq` 전송에서는 `[web] proxy`가 선택 proxy로 요청을 보내며 `localhost`, `127.0.0.1`, `::1`만 proxy를 건너뜀; proxy를 설정하면 proxy가 대상 호스트를 resolve하므로 DNS 고정은 직접 연결에만 적용되고, private 대상은 로컬에서 여전히 거부함; 잘못된 proxy URL은 자격 증명을 가린 오류와 함께 요청을 실패시킴
-    - `wreq` 전송에서 `identity_retry`(기본 `true`): 프로파일 헤더를 쓴 buffered GET 요청(사용자 지정 `userAgent` 제외)이 bot challenge가 없는 순수 HTTP 403을 받으면 같은 데드라인 안에서 대체 프로파일로 1회 재시도함; challenge 403, 사용자 지정 `userAgent`, form POST, 스트리밍 `download-to-file`은 재시도를 건너뛰고, 첫 응답의 cookie는 재시도용 공유 jar에 남으며, 재시도 요청이 오류로 끝나면 원래 응답을 돌려주고 두 번째 403은 그대로 반환함
+    - 직접 보내는 요청은 먼저 호스트에 TCP로 연결해 봄: IPv4와 IPv6를 섞어 주소를 최대 6개까지 0.15초 간격으로 각각 최대 2.5초(20000보다 큰 `timeoutMs`면 그 8분의 1, 최대 10초) 동안 시도하고, 가장 먼저 답한 주소로 요청을 보냄. 그 주소는 1분 동안 다시 확인하지 않고 쓰되, 그 주소로 보낸 요청이 응답 없이 끝나거나 1.9초 이상 걸리거나 로컬 네트워크 주소가 바뀌면 다시 확인함. 그 주소가 더는 연결을 받지 않으면 같은 요청이 호스트의 다른 주소를 시도함
+    - 답하는 주소가 없으면 `timeoutMs`를 다 기다리지 않고 `connect timed out (host unreachable from this network)`로 끝나며, 메시지에 위의 연결 제한을 적음. 그 뒤 서버가 백그라운드에서 확인함: 다른 공개 호스트가 답하면 실패한 호스트의 모든 주소에 다시 연결해 보고, 두 번째도 모두 시간 초과일 때만 같은 호스트와 포트가 5분 동안 바로 실패함. 거부된 포트, TLS 오류, HTTP 오류는 기억하지 않음
+    - 따라서 네트워크가 끊겼을 때나 이 서버 프로세스가 아직 다른 공개 호스트에 연결한 적이 없을 때의 실패는 기억하지 않음. DNS가 다른 주소를 주거나 로컬 네트워크 주소가 바뀌면 기억은 효력을 잃고, `web-fetch`, `web-search`(`fetchTop` 페이지 포함), `download-to-file`에 기본값보다 큰 `timeoutMs`를 주면 기억이 있어도 다시 연결함. `file-read`의 `isUrl`은 `timeoutMs`를 받지 않으므로 그런 호스트는 `web-fetch`로 읽음. loopback 대상과 `[web] proxy`를 거치는 요청은 이 단계를 건너뜀
+    - `maxBytes`는 도착하는 대로 압축 해제한 byte를 세며, 본문이 이를 넘는 순간 오류가 됨
+    - `[web] proxy`는 `localhost`, `127.0.0.1`, `::1`로 가는 것을 뺀 `wreq` 요청을 proxy로 보냄. 잘못된 proxy URL이면 요청이 실패하며 오류에 자격 증명은 나오지 않음
+    - `[web] identity_retry`(기본 `true`)면 `wreq`는 봇 챌린지가 없는 단순 HTTP 403을 받았을 때 같은 제한 시간 안에서 다른 Chrome 버전으로 한 번 더 요청함. 사용자 지정 `userAgent`, form POST 검색, `download-to-file`에는 이 재시도가 없으며, 재시도 자체가 실패하면 첫 응답을 씀
 7. **SSRF guard**
     - URL은 RFC 3986 퍼센트 인코딩이어야 함: 공백과 제어 문자를 그대로 보내면 `Invalid URL`로 거부됨(공백은 `%20` 사용)
     - `web-search`, `web-fetch`, `download-to-file`, `isUrl`을 쓴 `file-read`는 호스트를 resolve해서 공개 주소가 아니면 거부: private, link-local, unique-local, CGNAT, multicast/reserved, IPv4를 품은 IPv6 형태
@@ -533,7 +544,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 행은 한 줄에 객체 하나씩 담은 JSON 배열로 반환되고 key는 `SELECT` 순서를 따르며, 중복 열 이름에는 `_2`, `_3` 접미사가 붙음
     - 정수와 실수는 JSON number, `DECIMAL`과 날짜·시간 값은 자릿수를 잃지 않도록 문자열로 유지
     - JSON 열은 JSON 그대로 넣고, `NULL`은 `null`, 출력 가능한 UTF-8이 아닌 binary 값은 `0x` hex로 바꿔 256 byte까지 표시
-    - `maxRows` 또는 출력 예산의 절반에서 잘린 결과는 `truncated: true`를 보고하며, 메타데이터에는 `rowCount`, `columnCount`, `queryMs`도 담김
+    - `maxRows`, 셀 값 기준으로 출력 예산의 절반, 열 이름까지 센 출력 예산 중 하나에서 잘린 결과는 온전한 행 뒤에서 끝나고 `truncated: true`를 보고하며, 메타데이터에는 `rowCount`(보여 준 행 수), `columnCount`, `queryMs`도 담김
+    - 출력 예산보다 큰 행 하나는 행 안에서 잘리고 이때도 `truncated: true`를 보고하므로, 열을 줄이거나 `SUBSTRING`을 씀
 6. **Wire 클라이언트**
     - 드라이버 crate 없이 내장한 클라이언트이며, TLS 없는 평문 TCP와 text protocol(`COM_QUERY`)을 씀
     - 인증은 `mysql_native_password`와 `caching_sha2_password`(fast path, RSA full authentication)를 지원
@@ -569,10 +581,13 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 행은 한 줄에 객체 하나씩 담은 JSON 배열로 반환되고 key는 열 순서를 따르며, 중복 열 이름에는 `_2`, `_3` 접미사가 붙음
     - `INTEGER`와 `REAL`은 JSON number, `TEXT`는 문자열이며, `BLOB`이나 UTF-8이 아닌 `TEXT`는 `0x` hex로 바꿔 256 byte까지 표시
     - multi-statement 호출은 행을 반환한 문장마다 배열 위에 `-- statement N`을 붙이고 `OK (N statement(s), M row(s) affected)`로 끝나며, 행이 없는 단일 문장은 `OK (M row(s) affected)`를 보고
-    - `maxRows` 또는 출력 예산의 절반에서 잘린 결과는 `truncated: true`를 보고하며, 메타데이터에는 `statementCount`, `rowCount`, `columnCount`, `changes`, `lastInsertRowid`, `readOnly`, `queryMs`도 담김
+    - 구문 오류나 이름 오류는 스크립트 전체가 아니라 오류가 난 줄, 열, 그 주변 텍스트를 보여 줌
+    - `RETURNING`이 있는 쓰기는 행이 잘려도 끝까지 실행됨
+    - `maxRows`나 출력 예산의 절반에서, 또는 출력 예산에 걸려 행 하나의 안에서 잘린 결과는 `truncated: true`를 보고하며, 메타데이터에는 `statementCount`, `rowCount`, `columnCount`, `changes`, `lastInsertRowid`, `readOnly`, `queryMs`도 담김
+    - 출력 예산보다 큰 행 하나는 행 안에서 잘리므로, 열을 줄이거나 `substr`을 씀
 6. **안전**
     - 문장 게이트가 없어 쓰기, 삭제, DDL이 바로 적용되며, 읽기 전용 스위치는 `readOnly: true` 하나뿐
-    - 데이터베이스가 바쁘거나 잠겨 있으면 재시도, `timeout_ms` 상향, `readOnly: true` 사용을 안내하는 오류를 반환
+    - 데이터베이스가 바쁘거나 잠겨 있으면 재시도, `timeout_ms` 상향, `readOnly: true` 사용을 안내하는 오류를 반환하며, 이미 `readOnly: true`인 호출에는 앞의 둘만 안내
 
 ### 9. Redis
 
@@ -586,7 +601,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `commands`: 문자열로 된 argv 배열 1-100개, 순서대로 실행하며 숫자는 `"60"`처럼 문자열로 씀
     - `db`: 이번 호출의 논리 데이터베이스, 기본값은 대상의 `db`
     - `scanAll`: 커서가 0으로 돌아오거나 `maxItems`에 닿을 때까지 `SCAN`, `SSCAN`, `HSCAN`, `ZSCAN`을 반복
-    - `maxItems`: 응답마다의 항목 상한, 대상의 `max_items`를 넘지 못함
+    - `maxItems`: 응답마다의 항목 상한, 대상의 `max_items`를 넘지 못하며 `scanAll`에는 2 이상이 필요함
     - `timeout_ms`: 호출 전체의 시간 제한, 대상의 `command_timeout_ms`를 넘지 못함
 3. **게이트**
     - 호출의 모든 명령을 아무것도 보내기 전에 검사하며, 하나라도 걸리면 호출 전체를 거부함:
@@ -605,8 +620,11 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 명령마다 JSON 한 줄: `{"cmd":...,"reply":...}`, 오류 응답은 `{"cmd":...,"error":...}`
     - status 응답은 문자열, 정수는 number, nil은 `null`, 배열은 배열이며, bulk 텍스트는 UTF-8이면 문자열, 아니면 `{"base64":...}`
     - `scanAll`이면 scan 줄의 reply가 `{"cursor":...,"items":[...]}` 형태
+    - `scanAll`이 중간에 멈추면 반환된 `cursor`로 다시 호출해 이어 갈 수 있으며, 같은 항목이 두 번 나올 수 있음. 빠지는 항목은 줄에 `note`가 있을 때만 있음
+    - 잘린 첫 페이지는 더 작은 `COUNT`로 다시 읽음. Redis가 한 페이지로 돌려주는 작은 hash처럼 `COUNT 1`에서도 잘리는 페이지는 나머지를 잃음: `note`가 빠지거나 잘린 항목 수, 그 페이지의 커서, 그리고 더 큰 `maxItems`, `HGET`, `ZRANGE`, 더 좁은 `MATCH` 같은 해결 방법을 알려 줌
+    - 같은 호출의 앞선 응답이 출력 예산을 다 쓴 경우처럼 아무것도 읽지 못한 scan은 커서 대신 `{"cmd":...,"error":"nothing was read: ..."}`를 반환함. `errorCount`에 세며, 뒤 명령은 계속 실행됨
     - 트랜잭션 밖의 오류 응답은 `[stopped: command N returned an error; M later command(s) were not sent]`와 함께 batch를 멈춤
-    - `maxItems` 또는 출력 예산의 절반에서 잘린 응답은 `truncated: true`를 담으며, 메타데이터에는 `target`, `db`, `commandCount`, `executed`, `errorCount`, `truncated`, `elapsedMs`가 담김
+    - `maxItems`, 출력 예산의 절반, 출력 예산 중 하나에서 잘린 응답은 `truncated: true`를 보고하며, 메타데이터에는 `target`, `db`, `commandCount`, `executed`, `errorCount`, `truncated`, `elapsedMs`가 담김
 6. **보안 한계**
     - 연결이 TLS 없는 평문 TCP라 명령과 응답이 암호화 없이 네트워크를 지나므로 신뢰할 수 있는 네트워크에서만 사용
     - 읽기 전용 모드가 없어 쓰기와 삭제가 바로 적용되므로 바꾸기 전에 먼저 읽음
@@ -617,13 +635,13 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 1. **proc-list**
     - Windows에서만 실행 중인 프로세스를 나열하며, `tools/list`에도 Windows에서만 포함되고 다른 OS의 호출은 오류를 반환
     - `wtsapi32`로 서버 안에서 프로세스 표를 읽으므로 자식 프로세스를 띄우지 않음
-    - `name`: 이미지 이름에 대한 대소문자 무시 glob(`*`, `?`), 점이 없는 패턴은 `.exe`를 뺀 이름과도 일치
+    - `name`: 이미지 이름에 대한 대소문자 무시 glob(`*`, `?`), 점이 없는 패턴은 `.exe`를 뺀 이름과도 일치하며, 빈 `name`은 필터가 없는 것과 같음
     - `pids`: 정확히 일치하는 PID, `name`과 AND로 결합
     - `maxResults`: 1-2000, 기본 200
 2. **출력**
     - 첫 줄은 `N of M processes`: 나열한 행이 N개, 조건에 맞는 프로세스가 M개. 행이 잘리면 같은 줄에 걸린 한도와 해결 방법을 적음
     - 이어서 `PID\tNAME\tMEM_KB\tSESSION` 헤더 한 줄과 프로세스당 한 줄이 나오며, 이름이 없는 세션은 `id N`으로 표시
-    - 일치하는 항목이 없어도 오류가 아니며, 결과는 헤더 줄과 `0 processes`
+    - 일치하는 항목이 없어도 오류가 아니며, 결과는 헤더 줄과 `0 processes`이고, `*`나 `?`가 없는 `name`이면 그 줄에 그 글자를 포함하는 실행 중인 이름도 다섯 개까지 나열
     - structured 결과에 `count`, `truncated`, `processes`를 담음. lossless 모드에서는 행을 텍스트로 한 번만 보내고, `[meta]`에 `count`와, 행이 잘렸을 때 `truncated`를 담음
 
 ### 11. 파라미터
@@ -697,10 +715,10 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 2. **형태 보정**
     - 뜻이 하나로 분명한 흔한 실수는 거부하지 않고 고쳐서 실행:
         1) 단일 flat 작업, `items` 객체 하나, 경로 문자열 목록은 `items[]`로 바꿈;
-        2) `items` 옆에 둔 옵션은 모든 항목에 적용하고, 다른 값을 준 항목이 있으면 거부;
+        2) `items` 옆에 둔 옵션은 모든 항목에 적용. `file-read`와 웹 도구의 항목은 `allowMissing`이나 `timeoutMs`처럼 도구 자체에도 있는 옵션을 자기 값으로 바꿀 수 있고, 그 밖에 항목의 값이 다르면 거부;
         3) 키 이름은 대소문자, `_`, `-`를 구분하지 않고 흔한 alias도 받음(`file_path`와 `path`, `from`/`to`, `force` 대신 `overwrite`, `filePattern` 대신 `glob`, `depth` 대신 `maxDepth`);
-        4) `"true"`, 숫자 문자열, JSON 문자열로 인코딩한 배열과 객체는 파싱하고 `null`은 주지 않은 것으로 봄;
-        5) `file-read-line-range`는 `end_line`도 받고, `file-read`에 줄 관련 키를 주면 거부하며 그 도구를 안내;
+        4) `"true"`, 숫자 문자열, JSON 문자열로 인코딩한 배열과 객체는 파싱하고, `excludePatterns` glob 하나나 `pids` 숫자 하나는 목록으로 바꾸며, `null`은 주지 않은 것으로 봄;
+        5) `file-read-line-range`는 `end_line`도 받지만 `tail_lines`와 함께는 받지 않고, `file-read`에 줄 관련 키를 주면 거부하며 그 도구를 안내;
         6) flat으로 보낸 Redis 명령 하나는 배열로 감싸고 숫자는 문자열로 바꿈;
         7) 다른 필드가 같은 입력을 지정하면 빈 `[]`나 `""`는 주지 않은 것으로 보고, `mode: ""` 같은 빈 선택값은 기본값으로 봄.
     - 빈 대상만 보내면 `paths is empty`처럼 거부하고, `content: ""`, `replacement: ""` 같은 빈 글은 값으로 그대로 씀
@@ -728,7 +746,6 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 1. **인자 파일**
     - 모든 도구는 JSON 파일에서 인자를 읽을 수 있음: `{"args_path":"/abs/path/to/args.json"}`
     - 선택적 `args_offset`/`args_length`로 그 파일의 구간 지정, 파일 앞의 UTF-8 BOM은 허용
-    - `tools/list`는 이 세 키와 필드별 offset, length를 싣지 않지만, 모든 호출이 그대로 받음
 2. **필드별 파일**
     - 큰 값은 `content_path`, `old_string_path`, `new_string_path`, `replacement_path`, `pattern_path`, `messagePath`, `sql_path`로 전달 가능
     - 본문과 그 파일 중 하나만 주며, 파일 없이 offset이나 length만 주면 거부
@@ -770,7 +787,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
         4) `gemini-cli-mcp-client`: Gemini CLI, lossless, 30,000 byte
         5) `opencode`: OpenCode, lossless, 30,000 byte
         6) `claude-code`와 그 밖의 이름: 기본 envelope, 30,000 byte
-    - 서버는 `instructions`를 보내지 않음, 사용법은 `docs/<host>/FS.md`에 있음
+    - 서버는 `instructions`를 보내지 않음, `tools/list`의 도구마다 짧은 설명이 하나 붙고 사용법은 `docs/<host>/FS.md`에 있음
 3. **이유**
     - Claude Code는 직렬화한 `structuredContent`를 모델에 넘기므로 기본 envelope에서도 본문이 그대로 전달됨
     - Gemini CLI는 `content`만 읽고, OpenCode는 비어 있지 않은 `content`를 쓰고, VS Code는 텍스트 대신 직렬화한 `structuredContent`를 보여 주고, Codex는 `structuredContent`를 우선해 이미지를 버리므로, 이 호스트들에는 본문을 `content`로 보냄
@@ -796,8 +813,9 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `tools/list`의 `anthropic/maxResultSizeChars` `_meta`는 연결된 호스트와 관계없이 항상 Claude Code 예산을 씀
 3. **잘림 처리**
     - 초과 본문은 그 자리에서 자르고 안내 문구와 `outputTruncated`를 붙이며, 크기는 실제로 보내는 byte로 잼(lossless는 평문, 기본 envelope는 JSON escape 기준)
+    - lossless 모드의 Claude Code에는 byte로는 예산을 넘어도 글자 수로는 넘지 않는 응답을 예산의 1.25배까지 온전히 보냄. Claude Code가 글자 수를 세기 때문이며, ASCII뿐인 텍스트는 여전히 `max_bytes`에서 잘림
     - batch에서는 작은 항목부터 온전히 두고 큰 항목들만 나눠 자름
-    - 잘린 `file-read`, `web-fetch` 항목은 `next: offset=N`, 잘린 `file-read-line-range` 항목은 `next: start_line=N`으로 끝남
+    - 잘린 `file-read` 항목은 `next: offset=N or start_line=M`으로 끝나고 `M`은 `file-read-line-range`에 쓰는 값이며, PDF처럼 줄을 알 수 없으면 `start_line` 부분이 빠짐. 잘린 `web-fetch` 항목은 `next: offset=N`, 잘린 `file-read-line-range` 항목은 `next: start_line=N`으로 끝남
     - 항목이 너무 많아 다 보일 수 없는 batch도 실패는 번호로 모두 나열하고(`failed items: 17, 20-30`), 내용을 뺀 성공 항목은 `not shown`으로 표시: 읽기는 그 항목만 다시 호출하고, 쓰기는 다시 실행하지 않음
     - 실패한 호출은 일반 `content` 텍스트에도 오류 사유를 담음
 
@@ -811,7 +829,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 2. **Lossless 모드**
     - `compress = "lossless"`면 `structuredContent` 없이 `content` 평문 블록 하나로 반환, Claude Code는 둘 다 있으면 `content` 대신 `structuredContent`를 전달하기 때문
     - 본문은 JSON escape와 반복 메타데이터 없이 전달되고, 텍스트에 없는 structured 필드만 `[meta] {...}` 한 줄로 붙음
-    - `[meta]`에는 `finalUrl`이나 `file-replace`의 `replacements`처럼 텍스트가 이미 말한 필드, `truncated: false` 같은 꺼진 표시, 파일 전체를 보여 준 `file-read`의 크기를 싣지 않으며, Batch 결과에 적은 쓰기 도구의 성공 항목에는 아예 붙지 않음
+    - `[meta]`에는 `finalUrl`, `file-replace`의 `replacements`, 잘린 batch 항목의 `truncated` 표시(잘린 `dir-list` 항목은 자기 `truncated: true`를 그대로 보여 줌)처럼 텍스트가 이미 말한 필드, `truncated: false` 같은 꺼진 표시, 파일 전체를 보여 준 `file-read`의 크기를 싣지 않으며, Batch 결과에 적은 쓰기 도구의 성공 항목에는 아예 붙지 않음
     - 실행 시간과 상태는 `_meta.fsMcpResult`로 이동
     - 결과 본문은 바꾸지 않으므로 정확한 내용 보장은 그대로 유지
     - `compress = "off"`면 모든 호스트에 기본 envelope를 강제하고, `compress`를 비워 두면 호스트 프로필을 따름
@@ -851,7 +869,6 @@ max_rows = 1000 # 기본 1000, maxRows 상한
     - 비밀번호는 MySQL과 같은 순서로 설정된 출처 중 먼저 오는 것을 씀: `password_env`, `password_dpapi`, `password`
     - `connect_timeout_ms`(기본 10000)는 TCP 연결 시간을 제한함
     - `command_timeout_ms`(기본 10000)와 `max_items`(기본 1000)는 `timeout_ms`, `maxItems` 인자의 기본값이자 상한임
-    - 연결은 평문 TCP뿐이며 TLS 옵션은 없음
 
 ```toml
 [redis.local]
@@ -881,11 +898,11 @@ $sealed = [Security.Cryptography.ProtectedData]::Protect($plain, $null, 'Current
 ```
 
 6. **웹 전송**
-    - `[web]`은 웹 도구의 전송, 브라우저 프로파일, 선택 proxy, identity retry, 브라우저 단계를 설정하며, 모든 키는 선택이고 잘못된 값은 stderr 경고와 함께 기본값을 유지함
-    - `transport`는 `"wreq"`(기본, `web-wreq` 기능을 통한 브라우저 TLS/HTTP2 에뮬레이션) 또는 `"ureq"`(기존 클라이언트)이고, `--no-default-features` 빌드에는 `ureq` 경로만 있음
-    - `wreq` 전송에서 `profile`은 `"chrome149"`(기본) 또는 `"chrome148"`이고, 설정은 소문자 `chrome<digits>` 이름이면 통과시키지만 실행 시에는 앞뒤 공백 제거와 대소문자 무시 비교로 `chrome148`만 그 프로파일을 고르고 나머지 이름은 `chrome149`로 실행됨
-    - `proxy`는 `wreq` 전송이 쓰는 `"http://127.0.0.1:8080"` 같은 선택 proxy URL이고, 빈 값은 없음을 뜻하며 `localhost`, `127.0.0.1`, `::1`만 proxy를 건너뛰고, 잘못된 proxy URL은 자격 증명을 가린 오류와 함께 요청을 실패시킴
-    - `wreq` 전송에서 `identity_retry`(기본 `true`)는 프로파일 헤더를 쓴 buffered GET 요청이 bot challenge가 없는 순수 HTTP 403을 받으면 대체 프로파일로 1회 재시도함; challenge 403, 사용자 지정 `userAgent`, form POST, 스트리밍 `download-to-file`은 재시도를 건너뛰며, 재시도 요청이 오류로 끝나면 원래 응답을 돌려줌
+    - `[web]`의 모든 키는 선택이고, 잘못된 값은 stderr 경고와 함께 기본값을 유지함. `profile`, `proxy`, `identity_retry`는 `wreq` 전송에서만 동작하며, 각 키가 요청에 미치는 영향은 [웹](#6-웹)에 있음
+    - `transport`는 `"wreq"`(기본) 또는 `"ureq"`이고, `--no-default-features` 빌드에는 `ureq`만 있음
+    - `profile`은 `"chrome149"`(기본) 또는 `"chrome148"`이고, 그 밖의 `chrome<digits>` 이름은 받아들이되 `chrome149`로 실행됨
+    - `proxy`는 `"http://127.0.0.1:8080"` 같은 proxy URL이고, 빈 값은 없음을 뜻함
+    - `identity_retry`(기본 `true`)는 단순 HTTP 403 뒤에 한 번 더 요청함
     - `browser`(기본 `false`)를 켜면 `web-fetch`가 거부당했거나 스크립트로 그리는 페이지를 설치된 Chrome, Chromium, Brave, Vivaldi로 창 없이 빈 프로필에서 엶. Reddit처럼 JavaScript 검사로 답하는 사이트를 읽으려면 `true`로 설정하며, `proxy`가 설정된 동안에는 효과가 없음
 
 ```toml
@@ -941,13 +958,13 @@ defer = ["git-show", "file-diff"] # 필요할 때 불러옴, 생략하면 전체
     - 기본 `web-wreq` 기능은 `btls-sys`로 BoringSSL을 컴파일하므로 CMake, C·C++ 컴파일러, bindgen용 LLVM libclang이 필요하고, x86_64 Windows에서는 NASM도 필요함. `CMAKE_GENERATOR=Ninja`를 설정하면 Ninja로 빌드하며, 이때는 Ninja가 설치되어 있어야 함
     - PATH의 Git: 기본 `web-wreq` 빌드에서 `btls-sys`가 `git init`과 `git apply`로 BoringSSL 패치를 적용함(미리 컴파일하거나 미리 패치한 native BoringSSL을 설정하면 건너뜀)
     - `LIBCLANG_PATH`를 libclang이 있는 디렉터리(Windows `libclang.dll`, Linux `libclang.so`, macOS `libclang.dylib`)로 지정하며, 예를 들어 로컬 `.cargo/config.toml`의 `[env]` 절 또는 환경 변수로 설정함
-    - 추적 중인 `.cargo/config.toml`의 `[env]` 절은 Windows gnullvm 호스트 타깃만이 아니라 모든 호스트에 적용됨(host-wide): `CC`, `CXX`, `CMAKE_GENERATOR=Ninja`, `BORING_BSSL_RUST_CPPLIB=c++`, `LIBCLANG_PATH`, `LIBSQLITE3_FLAGS`, 타깃 접미사가 붙은 `CC_x86_64_pc_windows_gnullvm`, `CXX_x86_64_pc_windows_gnullvm`, `AR_x86_64_pc_windows_gnullvm` clang 경로, libclang 22가 gnullvm을 모르므로 `BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm=--target=x86_64-pc-windows-gnu`를 설정함; 추적 중인 파일을 유지하는 비 Windows 또는 비로컬 체크아웃은 이 값들을 환경 변수로 덮어쓰거나(강제가 아니므로 외부 값이 우선) 파일에서 지워야 하며, CI는 빌드 전에 `.cargo/config.toml`을 지움
+    - 추적 중인 `.cargo/config.toml`은 관리자의 Windows PC용임. crates-io를 Git이 무시하는 `vendor/` 디렉터리로 치환하고 모든 호스트에 컴파일러 경로를 설정하므로, 새로 clone한 저장소에서는 빌드 전에 이 파일을 지우거나, `[source]` 테이블을 지우고 `[env]` 값을 덮어써야 함. CI는 이 파일을 지우고 crates.io에서 빌드함
     - `--no-default-features`로 빌드하면 `wreq`와 BoringSSL을 건너뛰고 `ureq` 전송만 남으며 C 컴파일러만 필요하고, CI가 `cargo check --locked --no-default-features`로 검사함
-    - 추적 중인 `.cargo/config.toml`은 crates-io를 Git이 무시하는 프로젝트 `vendor/` 디렉터리로 치환하므로, 새로 clone한 저장소는 빌드 전에 이 파일이나 그 안의 `[source]` 테이블을 지워야 하며, CI는 이 파일을 지우고 crates.io에서 빌드함
+    - 빌드용으로 그 `[env]` 절은 `CC`, `CXX`, `CMAKE_GENERATOR=Ninja`, `BORING_BSSL_RUST_CPPLIB=c++`, `LIBCLANG_PATH`, `LIBSQLITE3_FLAGS`와, `x86_64_pc_windows_gnullvm` 타깃용 `CC_*`, `CXX_*`, `AR_*`, `BINDGEN_EXTRA_CLANG_ARGS_*`를 설정하며, 같은 이름의 환경 변수가 있으면 그 값이 우선함
 3. **런타임**
     - git 도구를 쓸 때만 PATH의 `git` 필요
     - `file-replace` `mode: "ast"`를 쓸 때만 선택 설치인 `ast-grep` CLI가 PATH에 필요
-    - `file-read`의 PDF 텍스트와 웹 밖 이미지 읽기에만 선택 설치인 `pdftotext`, `magick`이 필요하며, `RUST_FS_MCP_PDFTOTEXT`, `RUST_FS_MCP_MAGICK`에 절대 경로를 주거나 PATH에 둠
+    - 선택 설치인 `pdftotext`는 `file-read`, `web-fetch`, `web-search` `fetchTop`의 PDF 텍스트에만, `magick`은 `file-read`의 이미지 변환과 축소에만 필요하며, `RUST_FS_MCP_PDFTOTEXT`, `RUST_FS_MCP_MAGICK`에 절대 경로를 주거나 PATH에 둠
     - 외부 프로그램은 모두 셸 없이 실행하며 경로는 argv 항목 하나로 전달
 
 ### 2. 호스트 빌드
@@ -996,16 +1013,12 @@ cargo build --release --target aarch64-apple-darwin
 5. **시간대**
     - Windows에서 `TZ`의 IANA 이름은 ICU(Windows 10 1703 이상)가 필요하며, 없으면 offset 없는 `path-find` 날짜는 UTC로 대체하지 않고 오류
 6. **MCP 범위**
-    - MCP resources와 resource templates는 빈 목록을 반환하며, 이 프로젝트는 도구에 집중함
-7. **MySQL**
-    - `mysql-query`는 TLS 없는 평문 TCP로 연결하므로 신뢰할 수 있는 네트워크에서만 사용
-    - 읽기 전용 게이트는 다중 방어의 한 겹이며, 데이터베이스 계정 자체가 읽기 전용이어야 함
-    - 인증은 `mysql_native_password`, `caching_sha2_password`만 지원하고, `password_dpapi`는 Windows에서만 동작
-8. **Redis**
-    - `redis-command`는 TLS 없는 평문 TCP로 연결하므로 신뢰할 수 있는 네트워크에서만 사용
-    - config.toml 대상에만 닿고 게이트가 서버를 바꾸는 명령, Lua 스크립팅, 스트리밍을 막지만 도구를 읽기 전용으로 만들지는 않으므로 쓰기와 삭제는 바로 적용됨
-    - RESP2만 쓰고 `HELLO`는 보내지 않으며, cluster redirect는 따라가지 않고 그대로 반환
-9. **SQLite**
+    - 이 프로젝트는 도구에 집중하므로 서버는 `tools` capability만 선언하며, `resources/list`와 `resources/templates/list`는 여전히 빈 목록으로 응답하고 `logging/setLevel`도 응답함
+7. **MySQL과 Redis**
+    - 둘 다 TLS 없는 평문 TCP로 연결하며, 어느 게이트도 권한이 적은 데이터베이스 계정을 대신하지 못함. 준비할 것은 [데이터베이스](#7-데이터베이스)와 [Redis](#9-redis)의 보안 한계 항목에 있음
+    - MySQL 인증은 `mysql_native_password`와 `caching_sha2_password`만 지원
+    - Redis는 RESP2만 쓰고 `HELLO`는 보내지 않으며, cluster redirect는 따라가지 않고 그대로 반환
+8. **SQLite**
     - `sqlite-query`에는 문장 게이트가 없으며 읽기 전용 스위치는 `readOnly: true` 하나뿐이고, 프로세스 사용자가 열 수 있는 경로면 어디든 닿음
     - 확장 로딩과 `sqlite3` 셸 dot-command는 쓸 수 없고 `file:` URI는 거부
 

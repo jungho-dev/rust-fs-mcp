@@ -3,6 +3,8 @@
 //!
 //! Google Programmable Search through the cse.google.com element endpoint, reachable where only
 //! Google domains are allowed. Tokens are cached per engine id and refreshed once when rejected.
+//! When every id failed, auto rests Google like an engine that refused, except when each id only
+//! turned the query down (HTTP 400): another query can still work.
 //!
 
 use super::super::fallback::percent_encode;
@@ -10,9 +12,11 @@ use super::super::http::{FetchedPage, http_fetch};
 use super::{
     CseToken, EngineFailure, FailureKind, SearchBackends, SearchHit, SearchRequest, budget_options,
 };
+use crate::core::cancel::current_cancel_flag;
 use crate::core::config::settings::settings;
 use serde_json::Value;
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 // 웹 전체 검색 공개 CSE 엔진 id (앞에서부터 시도)
@@ -46,7 +50,8 @@ pub(super) fn search_google(
 
     // 2) 엔진 id별 시도
     let mut last_error = String::new();
-    for cx in GOOGLE_CSE_IDS {
+    let mut is_bad_query = true;
+    'ids: for (index, cx) in GOOGLE_CSE_IDS.into_iter().enumerate() {
         for refresh in [false, true] {
             let attempt = cse_token(backends, cx, refresh, request)
                 .and_then(|token| cse_query(backends, cx, &token, request));
@@ -61,13 +66,32 @@ pub(super) fn search_google(
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(cx);
             }
-            if failure.kind != FailureKind::Other {
+            // 답은 했지만 한 id가 끝까지 실패한 뒤의 시간 부족
+            let is_late = matches!(
+                failure.kind,
+                FailureKind::OutOfTime | FailureKind::Unreachable
+            );
+            if is_late && index > 0 {
+                break 'ids;
+            }
+            if !matches!(failure.kind, FailureKind::Other | FailureKind::BadQuery) {
                 return Err(failure);
             }
+            is_bad_query &= failure.kind == FailureKind::BadQuery;
             last_error = failure.reason;
         }
     }
-    Err(last_error.into())
+
+    // 3) 모든 id의 실패는 거부처럼 휴지, 취소와 검색어 거절은 제외
+    let is_cancelled = current_cancel_flag().is_some_and(|flag| flag.load(Ordering::Relaxed));
+    Err(EngineFailure {
+        reason: last_error,
+        kind: match (is_cancelled, is_bad_query) {
+            (true, _) => FailureKind::Other,
+            (false, true) => FailureKind::BadQuery,
+            (false, false) => FailureKind::Refused,
+        },
+    })
 }
 fn cse_token(
     backends: &SearchBackends,
@@ -86,7 +110,14 @@ fn cse_token(
 
     // 2) cse.js에서 토큰·라이브러리 버전 추출
     let url = format!("{}/cse.js?cx={}", backends.google_url, percent_encode(cx));
-    let page = fetch_google_page(&url, "cse.js", request)?;
+    let page = fetch_google_page(&url, "cse.js", request).map_err(|failure| EngineFailure {
+        // 검색어가 없는 요청의 400은 id 문제
+        kind: match failure.kind {
+            FailureKind::BadQuery => FailureKind::Other,
+            kind => kind,
+        },
+        ..failure
+    })?;
     let script = page.body_text();
     let quoted_value = |key: &str| {
         let start = script.find(&format!("\"{key}\""))?;
@@ -138,10 +169,10 @@ fn cse_query(
     let payload: Value = serde_json::from_str(json_text)
         .map_err(|error| format!("element search returned invalid JSON: {error}"))?;
     if let Some(error) = payload.get("error") {
-        let kind = if error["code"].as_i64() == Some(429) {
-            FailureKind::Refused
-        } else {
-            FailureKind::Other
+        let kind = match error["code"].as_i64() {
+            Some(429) => FailureKind::Refused,
+            Some(400) => FailureKind::BadQuery,
+            _ => FailureKind::Other,
         };
         return Err(EngineFailure {
             reason: format!("element search error: {error}"),
@@ -173,7 +204,7 @@ fn cse_query(
         .collect();
     Ok(hits)
 }
-// 429와 HTML 차단 페이지는 사용량 제한, JSON 본문의 403은 토큰 거부
+// 429와 HTML 차단 페이지는 사용량 제한, JSON 본문의 403은 토큰 거부, 400은 검색어 거절
 fn fetch_google_page(
     url: &str,
     label: &str,
@@ -188,6 +219,8 @@ fn fetch_google_page(
     let detail = if blocked { " (block page)" } else { "" };
     let kind = if blocked || page.status == 429 {
         FailureKind::Refused
+    } else if page.status == 400 {
+        FailureKind::BadQuery
     } else {
         FailureKind::Other
     };

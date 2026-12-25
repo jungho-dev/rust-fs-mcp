@@ -77,13 +77,18 @@ pub(super) fn render_scan_line(
     command: &str,
     cursor: &str,
     items: &[Reply],
+    note: Option<&str>,
     truncated: &mut bool,
 ) -> String {
     let rendered: Vec<Value> = items
         .iter()
         .map(|item| render_reply(item, truncated))
         .collect();
-    json!({ "cmd": command, "reply": { "cursor": cursor, "items": rendered } }).to_string()
+    let mut line = json!({ "cmd": command, "reply": { "cursor": cursor, "items": rendered } });
+    if let Some(note) = note {
+        line["note"] = json!(note);
+    }
+    line.to_string()
 }
 pub(super) fn render_batch_body(
     lines: &[String],
@@ -187,7 +192,7 @@ mod tests {
         );
         let items = [Reply::Bulk(b"k1".to_vec())];
         assert_eq!(
-            render_scan_line("SCAN", "0", &items, &mut truncated),
+            render_scan_line("SCAN", "0", &items, None, &mut truncated),
             r#"{"cmd":"SCAN","reply":{"cursor":"0","items":["k1"]}}"#
         );
         assert!(!truncated);

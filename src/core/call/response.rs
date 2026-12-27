@@ -792,13 +792,7 @@ const META_ECHO_KEYS: &[&str] = &[
     "destination",
 ];
 // 꺼짐이면 할 말이 없는 표시
-const META_FLAG_KEYS: &[&str] = &[
-    "truncated",
-    "limitReached",
-    "timedOut",
-    "readonly",
-    "isDirectory",
-];
+const META_FLAG_KEYS: &[&str] = &["truncated", "limitReached", "timedOut", "readonly"];
 // 도구 본문에 이미 있는 필드
 const META_TEXT_KEYS: &[(&str, &[&str])] = &[
     ("file-read-line-range", &["returned"]),
@@ -1375,8 +1369,8 @@ mod tests {
             drop_text_fields(tool, &mut result, CompressMode::Lossless);
             summarize_structured(&result.structured.unwrap(), "C:/a")
         };
-        let stat = json!({ "path": "C:/a", "isDirectory": false, "isFile": true, "len": 5, "readonly": false, "modified": 7, "sha256": "ab" });
-        assert_eq!(line("path-stat", stat).unwrap(), "{\"modified\":7}");
+        let stat = json!({ "path": "C:/a", "isFile": true, "len": 5, "readonly": false, "created": 7, "sha256": "ab" });
+        assert_eq!(line("path-stat", stat).unwrap(), "{\"created\":7}");
         let rows = json!({ "count": 300, "truncated": true, "processes": [{ "pid": 4 }] });
         assert_eq!(
             line("proc-list", rows).unwrap(),

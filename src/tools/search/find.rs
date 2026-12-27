@@ -42,6 +42,7 @@ const REGEX_ONLY_SYNTAX: [char; 6] = ['\\', '^', '$', '(', ')', '+'];
 // tier = pattern 단계 * GLOB_LEVELS + glob 단계
 const GLOB_LEVELS: u8 = 3;
 const ANY_DEPTH_LEVEL: u8 = 2;
+const TIER_COUNT: usize = (GLOB_LEVELS * GLOB_LEVELS) as usize;
 // 0건 재확인 상한 (테스트는 부하에 흔들리지 않게 넉넉히)
 const RECHECK_MIN_MS: u64 = if cfg!(test) { 10_000 } else { 250 };
 const RECHECK_MAX_MS: u64 = if cfg!(test) { 10_000 } else { 500 };
@@ -157,6 +158,8 @@ struct TopSet {
     bytes: usize,
     floor: Option<FoundEntry>,
     clipped: bool,
+    // 단계별 일치 항목 수 (상한 무관)
+    matched: [usize; TIER_COUNT],
 }
 // 워커 종료 시 로컬 집합 반납
 struct WorkerSink<'a> {
@@ -180,6 +183,8 @@ struct FindOutcome {
     timed_out: bool,
     partial: bool,
     limit_reached: bool,
+    // 일치 항목 전체 수 (경로순 가지치기·시간 초과·읽기 실패면 모름)
+    total: Option<usize>,
     tier: u8,
     pattern_extra: bool,
     glob_extra: bool,
@@ -290,8 +295,33 @@ fn find_item(item: &Value) -> RawResult {
     if outcome.timed_out {
         text.push_str("\n[walk stopped at the time budget; results are partial. Narrow the path or raise timeout_ms]");
     }
+    let total = outcome.total.filter(|_| outcome.limit_reached);
+    let is_cut = outcome.limit_reached || outcome.timed_out || outcome.partial;
     if outcome.limit_reached {
-        text.push_str("\n[stopped at maxResults or the output budget; more entries match. Narrow with pattern, glob, or a deeper path]");
+        let order = if item.get("sortBy").is_none_or(Value::is_null) {
+            ""
+        } else {
+            match spec.sort {
+                SortKey::Path => ", sorted by path",
+                SortKey::Modified => ", sorted by modified (newest first)",
+                SortKey::Size => ", sorted by size (largest first)",
+                SortKey::Lines => ", sorted by lines (most first)",
+            }
+        };
+        let shown = outcome.entries.len();
+        let advice = if shown < spec.max_results {
+            "; the output budget is full, so narrow with pattern, glob, or a deeper path"
+        } else {
+            ""
+        };
+        match total {
+            Some(total) => text.push_str(&format!(
+                "\n[{shown} of {total} matching entries shown{order}{advice}]"
+            )),
+            None => text.push_str(&format!(
+                "\n[{shown} matching entries shown{order}; more match{advice}]"
+            )),
+        }
     }
     if outcome.partial {
         text.push_str("\n[some entries could not be read; the listing may be incomplete]");
@@ -356,7 +386,7 @@ fn find_item(item: &Value) -> RawResult {
             labels.join(", ")
         ));
     }
-    if outcome.entries.is_empty() {
+    if outcome.entries.is_empty() && !outcome.limit_reached {
         text.push_str("\n(no matches)");
     }
     for found in &outcome.entries {
@@ -368,12 +398,13 @@ fn find_item(item: &Value) -> RawResult {
     let mut structured = json!({
         "path": root_label,
         "backend": FIND_BACKEND,
-        "totalCount": outcome.entries.len(),
+        "totalCount": total.unwrap_or(outcome.entries.len()),
     });
     for (key, flag) in [
         ("limitReached", outcome.limit_reached),
         ("timedOut", outcome.timed_out),
         ("partial", outcome.partial),
+        ("totalAtLeast", outcome.total.is_none() && is_cut),
     ] {
         if flag {
             structured[key] = json!(true);
@@ -975,6 +1006,8 @@ fn parse_size_bounds(text: &str) -> Result<Vec<SizeBound>, String> {
         let amount: u64 = digits.parse().map_err(|_| invalid())?;
         let scale: u64 = match unit {
             "b" => 1,
+            // 0은 단위 불필요
+            "" if amount == 0 => 1,
             "k" | "kb" => 1_000,
             "ki" | "kib" => 1 << 10,
             "m" | "mb" => 1_000_000,
@@ -1264,6 +1297,8 @@ fn run_find_walk(spec: &FindSpec, opened: Option<&[PassedEntry]>) -> Result<Find
     let shared = Mutex::new(Vec::new());
     let timed_out = AtomicBool::new(false);
     let partial = AtomicBool::new(false);
+    // 경로순에서 하위 폴더는 가지치기 대상이라 전체 수 불명
+    let has_folder = AtomicBool::new(false);
     let needs_metadata = !spec.sizes.is_empty()
         || !spec.times.is_empty()
         || spec.details
@@ -1304,6 +1339,7 @@ fn run_find_walk(spec: &FindSpec, opened: Option<&[PassedEntry]>) -> Result<Find
         let timed_out = &timed_out;
         let cancel_flag = &cancel_flag;
         let partial = &partial;
+        let has_folder = &has_folder;
         let build_rel = &build_rel;
         let mut tick: u32 = 0;
         Box::new(move |entry| {
@@ -1333,6 +1369,9 @@ fn run_find_walk(spec: &FindSpec, opened: Option<&[PassedEntry]>) -> Result<Find
             let is_dir = file_type.is_some_and(|kind| kind.is_dir());
             let is_file = file_type.is_some_and(|kind| kind.is_file());
             let mut rel = None;
+            if is_dir && spec.sort == SortKey::Path {
+                has_folder.store(true, Ordering::Relaxed);
+            }
             if is_dir
                 && spec.sort == SortKey::Path
                 && let Some(floor) = &sink.set.floor
@@ -1482,6 +1521,7 @@ fn run_find_walk(spec: &FindSpec, opened: Option<&[PassedEntry]>) -> Result<Find
                 rel: rel.unwrap_or_else(|| build_rel(entry.path())),
                 tail,
             };
+            sink.set.matched[usize::from(tier)] += 1;
             keep_top_entry(&mut sink.set, found, spec.max_results, spec.byte_budget);
             WalkState::Continue
         })
@@ -1506,14 +1546,19 @@ fn run_find_walk(spec: &FindSpec, opened: Option<&[PassedEntry]>) -> Result<Find
         glob_extra |= other / GLOB_LEVELS == tier / GLOB_LEVELS && other > tier;
     }
     entries.retain(|found| found.tier == tier);
+    let timed_out = timed_out.into_inner();
+    let partial = partial.into_inner();
+    let total = (!timed_out && !partial && !has_folder.into_inner())
+        .then_some(merged.matched[usize::from(tier)]);
     Ok(FindOutcome {
+        total,
         tier,
         pattern_extra,
         glob_extra,
         limit_reached: merged.clipped && floor_tier.is_none_or(|floor| floor <= tier),
         entries,
-        timed_out: timed_out.into_inner(),
-        partial: partial.into_inner(),
+        timed_out,
+        partial,
         passed: log.take_entries(),
         passed_over: log.has_overflowed(),
         saw_repo: log.has_repo(),
@@ -1570,6 +1615,9 @@ fn merge_top_sets(sets: Vec<TopSet>, max_results: usize, byte_budget: usize) -> 
     let mut heaps = Vec::with_capacity(sets.len());
     for set in sets {
         merged.clipped |= set.clipped;
+        for (sum, count) in merged.matched.iter_mut().zip(set.matched) {
+            *sum += count;
+        }
         merged.floor = match (merged.floor.take(), set.floor) {
             (Some(left), Some(right)) => Some(left.min(right)),
             (left, right) => left.or(right),
@@ -1583,18 +1631,41 @@ fn merge_top_sets(sets: Vec<TopSet>, max_results: usize, byte_budget: usize) -> 
 }
 // SystemTime → RFC 3339 UTC 초 단위 (civil_from_days)
 fn format_rfc3339_utc(time: SystemTime) -> String {
-    let seconds = match time.duration_since(UNIX_EPOCH) {
+    format!("{}Z", format_civil_seconds(unix_seconds(time)))
+}
+// SystemTime → 로컬 RFC 3339 초 단위 (path-stat, 시간대를 모르면 UTC)
+pub(crate) fn format_rfc3339_local(time: SystemTime) -> String {
+    let seconds = unix_seconds(time);
+    let Some(offset) = local_zone::offset_at(seconds) else {
+        return format_rfc3339_utc(time);
+    };
+    // 분 단위 오프셋 (표기한 시각과 오프셋이 같은 순간)
+    let offset = offset - offset % 60;
+    let sign = if offset < 0 { '-' } else { '+' };
+    let magnitude = offset.unsigned_abs();
+    format!(
+        "{}{sign}{:02}:{:02}",
+        format_civil_seconds(seconds.saturating_add(offset)),
+        magnitude / 3_600,
+        magnitude / 60 % 60
+    )
+}
+// 1970 이전은 내림
+fn unix_seconds(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
         Err(before) => {
             let before = before.duration();
             let whole = i64::try_from(before.as_secs()).unwrap_or(i64::MAX);
             -whole - i64::from(before.subsec_nanos() > 0)
         }
-    };
+    }
+}
+fn format_civil_seconds(seconds: i64) -> String {
     let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
     let second_of_day = seconds.rem_euclid(86_400);
     format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
         second_of_day / 3_600,
         second_of_day / 60 % 60,
         second_of_day % 60
@@ -2383,6 +2454,10 @@ pub(crate) mod local_zone {
     pub(crate) fn local_to_utc_seconds(local: i64) -> Result<(i64, i64), String> {
         resolve_with_tz(local, std::env::var_os("TZ").as_deref(), load_icu_api())
     }
+    // UTC 초의 시스템 시간대 오프셋 (표시용, 항목마다 ICU 없이)
+    pub(crate) fn offset_at(seconds: i64) -> Option<i64> {
+        dynamic_offset_at(&read_system_zone()?, seconds)
+    }
 
     #[cfg(test)]
     mod tests {
@@ -2555,38 +2630,39 @@ pub(crate) mod local_zone {
     }
     // 오프셋 없는 로컬 시각 → (UTC 초, 적용 오프셋)
     pub(crate) fn local_to_utc_seconds(local: i64) -> Result<(i64, i64), String> {
+        pick_local_instant(local, &mut offset_at).ok_or_else(|| UNRESOLVED_LOCAL.to_string())
+    }
+    // UTC 초의 로컬 오프셋
+    pub(crate) fn offset_at(seconds: i64) -> Option<i64> {
+        let mut civil = CivilTm {
+            second: 0,
+            minute: 0,
+            hour: 0,
+            day: 0,
+            month: 0,
+            year: 0,
+            weekday: 0,
+            year_day: 0,
+            is_dst: 0,
+            tail: [0; 8],
+        };
         // SAFETY: 인자 없는 libc TZ 재적재
         unsafe { tzset() };
-        pick_local_instant(local, &mut |seconds| {
-            let mut civil = CivilTm {
-                second: 0,
-                minute: 0,
-                hour: 0,
-                day: 0,
-                month: 0,
-                year: 0,
-                weekday: 0,
-                year_day: 0,
-                is_dst: 0,
-                tail: [0; 8],
-            };
-            // SAFETY: 64비트 time_t 입력, struct tm 보다 큰 지역 출력 버퍼
-            let filled = unsafe { localtime_r(&seconds, &mut civil) };
-            if filled.is_null() {
-                return None;
-            }
-            let days = days_from_civil(
-                i64::from(civil.year) + 1_900,
-                i64::from(civil.month) + 1,
-                i64::from(civil.day),
-            );
-            let wall = days * 86_400
-                + i64::from(civil.hour) * 3_600
-                + i64::from(civil.minute) * 60
-                + i64::from(civil.second);
-            Some(wall - seconds)
-        })
-        .ok_or_else(|| UNRESOLVED_LOCAL.to_string())
+        // SAFETY: 64비트 time_t 입력, struct tm 보다 큰 지역 출력 버퍼
+        let filled = unsafe { localtime_r(&seconds, &mut civil) };
+        if filled.is_null() {
+            return None;
+        }
+        let days = days_from_civil(
+            i64::from(civil.year) + 1_900,
+            i64::from(civil.month) + 1,
+            i64::from(civil.day),
+        );
+        let wall = days * 86_400
+            + i64::from(civil.hour) * 3_600
+            + i64::from(civil.minute) * 60
+            + i64::from(civil.second);
+        Some(wall - seconds)
     }
 }
 
@@ -2599,6 +2675,9 @@ pub(crate) mod local_zone {
     // 로컬 시간대 미지원 플랫폼
     pub(crate) fn local_to_utc_seconds(_local: i64) -> Result<(i64, i64), String> {
         Err(UNRESOLVED_LOCAL.to_string())
+    }
+    pub(crate) fn offset_at(_seconds: i64) -> Option<i64> {
+        None
     }
 }
 
@@ -3437,6 +3516,10 @@ mod tests {
         );
         assert_eq!(listed(&root, json!({ "size": "1ki" })), vec!["dir/kib.bin"]);
         assert_eq!(listed(&root, json!({ "size": "10B" })), vec!["tiny.bin"]);
+        assert_eq!(
+            listed(&root, json!({ "size": "+0,-10b" })),
+            vec!["tiny.bin"]
+        );
         for bad in ["10", "+1x", "k", "+-1k", "1k,", "99999999999999999999t"] {
             let result = run_find(&root, json!({ "size": bad }));
             assert!(result.is_error, "{bad}");
@@ -3679,8 +3762,56 @@ mod tests {
         let text = result_text(&run_find(&root, json!({ "maxResults": 2 })));
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some(format!("{}:", root.display()).as_str()));
-        assert!(lines.next().unwrap().starts_with("[stopped at maxResults"));
+        assert_eq!(lines.next(), Some("[2 matching entries shown; more match]"));
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn max_results_cut_states_shown_of_total_and_order() {
+        let root = temp_dir("rfm-find-cut-note");
+        for (name, size) in [("a.bin", 3), ("b.bin", 1), ("c.bin", 2)] {
+            write_file(&root, name, &vec![0; size]);
+        }
+        let check = |extra: Value, note: &str, total: u64, at_least: bool| {
+            let (_, notes) = split_find(&root, extra.clone());
+            assert_eq!(notes, note, "{extra}");
+            let data = run_find(&root, extra).structured.unwrap();
+            assert_eq!(data["totalCount"], total, "{data}");
+            assert_eq!(data["totalAtLeast"] == true, at_least, "{data}");
+        };
+        check(
+            json!({ "sortBy": "size", "maxResults": 2 }),
+            "[2 of 3 matching entries shown, sorted by size (largest first)]",
+            3,
+            false,
+        );
+        check(
+            json!({ "sortBy": "path", "maxResults": 2 }),
+            "[2 of 3 matching entries shown, sorted by path]",
+            3,
+            false,
+        );
+        // 경로순 가지치기가 가능한 트리는 전체 수 불명
+        write_file(&root, "sub/d.bin", b"dddd");
+        check(
+            json!({ "maxResults": 2 }),
+            "[2 matching entries shown; more match]",
+            2,
+            true,
+        );
+        check(
+            json!({ "type": "file", "sortBy": "size", "maxResults": 2 }),
+            "[2 of 4 matching entries shown, sorted by size (largest first)]",
+            4,
+            false,
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn local_stamp_names_the_same_instant() {
+        let instant = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let stamp = format_rfc3339_local(instant);
+        let parsed = parse_time_point("changedWithin", &stamp).unwrap();
+        assert_eq!(parsed.0, instant, "{stamp}");
     }
     fn entry_of(rel: &str) -> FoundEntry {
         FoundEntry {
@@ -3844,7 +3975,11 @@ mod tests {
         if result.is_error {
             assert!(text.contains("timed out"), "{text}");
         } else {
-            assert_eq!(result.structured.unwrap()["timedOut"], json!(true));
+            let data = result.structured.unwrap();
+            assert!(
+                data["timedOut"] == true && data["totalAtLeast"] == true,
+                "{data}"
+            );
             assert!(text.contains("[walk stopped at the time budget"), "{text}");
         }
         fs::remove_dir_all(root).unwrap();

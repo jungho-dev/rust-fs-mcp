@@ -2,7 +2,8 @@
 //! tools::search::walk
 //!
 //! Path-ordered parallel walk, per-file grep sink, line clipping, and the match / byte / time budgets.
-//! A capped search keeps the exact first matches in path order, whatever the thread timing.
+//! A capped search keeps the exact first matches in path order, whatever the thread timing;
+//! a second count-only walk, stopped after 50 ms, then totals the matching lines.
 //! Everything the walk leaves out is recorded, so a zero can say what it did not cover.
 //!
 
@@ -40,7 +41,9 @@ pub(super) struct SearchSpec {
     pub(super) file_globs: Vec<String>,
     pub(super) exclude_globs: Vec<String>,
     pub(super) default_excludes: bool,
-    pub(super) context: usize,
+    // 매치 앞뒤 문맥 줄 수
+    pub(super) before: usize,
+    pub(super) after: usize,
     pub(super) max_results: usize,
     pub(super) max_columns: usize,
     pub(super) byte_budget: usize,
@@ -51,6 +54,8 @@ pub(super) struct SearchSpec {
     pub(super) korean: bool,
     // 매우 긴 줄에서 격리 워커로 전환
     pub(super) hands_over: bool,
+    // 행을 쌓지 않고 매치 줄만 집계
+    pub(super) count_only: bool,
 }
 pub(super) struct NativeOutcome {
     pub(super) lines: Vec<String>,
@@ -58,11 +63,15 @@ pub(super) struct NativeOutcome {
     pub(super) timed_out: bool,
     pub(super) partial: bool,
     pub(super) limit_reached: bool,
+    // 출력 예산에 닿아 문맥 줄도 잘렸을 수 있음
+    pub(super) bytes_full: bool,
     pub(super) handed_over: bool,
     pub(super) searched_files: usize,
     pub(super) saw_crlf: bool,
     pub(super) skips: Vec<Skip>,
-    deadline: Option<Instant>,
+    // 검색한 파일의 매치 줄 합 (파일마다 max_results 까지)
+    pub(super) counted: usize,
+    pub(super) deadline: Option<Instant>,
 }
 // 건너뛴 항목을 여는 데 필요한 옵션
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -118,6 +127,8 @@ const HAND_OVER_BYTES: usize = 256 * 1024;
 // 결과 0건일 때 건너뛴 항목 확인 예산
 const LOOK_LIMIT_MS: u64 = 50;
 const LOOK_MATCHES: usize = 50;
+// 상한 뒤 재집계 시간 (테스트는 부하에 흔들리지 않게 넉넉히)
+const COUNT_LIMIT_MS: u64 = if cfg!(test) { 10_000 } else { 50 };
 // path-find 순회 규칙 (fs-search 목록 판정의 기준)
 pub(super) fn ignore_walk_builder(
     root: &Path,
@@ -484,6 +495,7 @@ struct TaskYield {
     failed: Cell<bool>,
     searched: bool,
     skips: Vec<Skip>,
+    counted: usize,
 }
 struct WalkQueue {
     tasks: BinaryHeap<WalkTask>,
@@ -501,6 +513,7 @@ struct WalkQueue {
     unfinished: Option<Place>,
     searched_files: usize,
     skips: Vec<Skip>,
+    counted: usize,
 }
 struct SearchRun<'a> {
     spec: &'a SearchSpec,
@@ -541,8 +554,8 @@ impl<'a> SearchRun<'a> {
         let mut searchers = SearcherBuilder::new();
         searchers
             .line_number(true)
-            .before_context(spec.context)
-            .after_context(spec.context)
+            .before_context(spec.before)
+            .after_context(spec.after)
             .multi_line(spec.multiline)
             .binary_detection(BinaryDetection::quit(0))
             .encoding(spec.encoding.clone());
@@ -562,6 +575,7 @@ impl<'a> SearchRun<'a> {
                 unfinished: None,
                 searched_files: 0,
                 skips: Vec::new(),
+                counted: 0,
             }),
             wakeup: Condvar::new(),
             stops: vec![AtomicBool::new(false)],
@@ -580,6 +594,7 @@ impl<'a> SearchRun<'a> {
 
         // 1. 읽기 실패·건너뜀·파일 결과 반영
         queue.searched_files += usize::from(finished.searched);
+        queue.counted += finished.counted;
         queue.skips.extend(finished.skips);
         if finished.failed.get()
             && queue
@@ -743,7 +758,7 @@ impl<'a> SearchRun<'a> {
                 rows: Vec::new(),
                 match_lines: 0,
                 match_room: spec.max_results,
-                context: spec.context,
+                after_room: spec.after,
                 after: 0,
                 bytes: 0,
                 byte_room: spec.byte_budget,
@@ -754,6 +769,7 @@ impl<'a> SearchRun<'a> {
                 timed_out: &self.timed_out,
                 tick: 0,
                 nul_at: None,
+                count_only: spec.count_only,
             };
             let search = File::open(&path).and_then(|file| {
                 let feed = TextFeed {
@@ -825,6 +841,7 @@ impl<'a> SearchRun<'a> {
             (Ok(()), None) => None,
         };
         finished.searched = reason != Some(SkipReason::Unreadable);
+        finished.counted = sink.match_lines;
         finished.failed.set(matches!(
             reason,
             Some(SkipReason::Unreadable | SkipReason::TooLarge)
@@ -948,10 +965,12 @@ pub(super) fn run_native_search(
     let mut lines = Vec::new();
     let mut match_lines = 0;
     let mut limit_reached = false;
+    let mut bytes_full = false;
     let mut match_room = spec.max_results;
     let mut byte_room = spec.byte_budget;
     for hit in queue.hits.into_values() {
-        limit_reached = hit.match_lines >= match_room || hit.bytes >= byte_room;
+        bytes_full = hit.bytes >= byte_room;
+        limit_reached = hit.match_lines >= match_room || bytes_full;
         let mut used = hit.path.as_os_str().len() + 1;
         let mut kept = 0;
         let mut matched = 0;
@@ -959,7 +978,7 @@ pub(super) fn run_native_search(
         for row in &hit.rows {
             used += row.text.len() + 1;
             // 마지막 매치 뒤는 뒤쪽 컨텍스트만
-            let trails = !row.is_match && row.number - last_match <= spec.context as u64;
+            let trails = !row.is_match && row.number - last_match <= spec.after as u64;
             if used > byte_room || (matched == match_room && !trails) {
                 break;
             }
@@ -987,12 +1006,39 @@ pub(super) fn run_native_search(
         timed_out: run.timed_out.into_inner(),
         partial,
         limit_reached,
+        bytes_full,
         handed_over: run.handed_over.into_inner(),
         searched_files: queue.searched_files,
         saw_crlf: run.saw_crlf.into_inner(),
         skips,
+        counted: queue.counted,
         deadline,
     })
+}
+// 상한으로 멈춘 검색의 매치 줄 재집계 (true: 정확, false: 하한)
+// - 행을 쌓지 않고, 재집계 시간과 호출 기한 중 이른 쪽에서 중단
+pub(super) fn count_matches(
+    spec: &SearchSpec,
+    matcher: &SearchMatcher,
+    deadline: Option<Instant>,
+    heavy_repeats: bool,
+) -> Result<(usize, bool), String> {
+    let limit = Instant::now() + Duration::from_millis(COUNT_LIMIT_MS);
+    let limit = deadline.map_or(limit, |end| end.min(limit));
+    let left = limit.saturating_duration_since(Instant::now());
+    let count_spec = SearchSpec {
+        before: 0,
+        after: 0,
+        max_results: usize::MAX,
+        byte_budget: usize::MAX,
+        timeout_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
+        hands_over: heavy_repeats,
+        count_only: true,
+        ..spec.clone()
+    };
+    let outcome = run_native_search(&count_spec, matcher)?;
+    let stopped = outcome.timed_out || outcome.handed_over || outcome.partial;
+    Ok((outcome.counted, !stopped && Instant::now() < limit))
 }
 
 // 5-1. Skip report ------------------------------------------------------------
@@ -1082,7 +1128,8 @@ pub(super) fn report_skips(
         return Ok(groups);
     }
     let look = SearchSpec {
-        context: 0,
+        before: 0,
+        after: 0,
         max_results: LOOK_MATCHES,
         byte_budget: usize::MAX,
         hands_over: false,
@@ -1328,7 +1375,7 @@ struct FileSink<'a> {
     rows: Vec<HitRow>,
     match_lines: usize,
     match_room: usize,
-    context: usize,
+    after_room: usize,
     // 직전 매치 이후 컨텍스트 줄 수
     after: usize,
     bytes: usize,
@@ -1341,6 +1388,7 @@ struct FileSink<'a> {
     tick: u32,
     // 검색이 멈춘 NUL 위치
     nul_at: Option<u64>,
+    count_only: bool,
 }
 impl FileSink<'_> {
     fn push_line(
@@ -1354,6 +1402,12 @@ impl FileSink<'_> {
         if self.tick & 63 == 0 && self.deadline.is_some_and(|limit| Instant::now() >= limit) {
             self.timed_out.store(true, Ordering::Relaxed);
             return Ok(false);
+        }
+        // 재집계는 줄 수만 (context 0 이라 매치만 도착)
+        if self.count_only {
+            let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            self.match_lines += 1 + memchr::memchr_iter(b'\n', body).count();
+            return Ok(true);
         }
         // 비UTF-8 줄 EUC-KR 디코딩
         let (text, _) = self.decoder.decode(bytes);
@@ -1390,7 +1444,7 @@ impl FileSink<'_> {
                 return Ok(false);
             }
         }
-        Ok(self.match_lines < self.match_room || self.after < self.context)
+        Ok(self.match_lines < self.match_room || self.after < self.after_room)
     }
 }
 // 긴 줄 매치 주변 절단
@@ -1563,7 +1617,7 @@ mod tests {
             rows: Vec::new(),
             match_lines: 0,
             match_room: 10,
-            context: 0,
+            after_room: 0,
             after: 0,
             bytes: 0,
             byte_room: usize::MAX,
@@ -1574,6 +1628,7 @@ mod tests {
             timed_out: &timed_out,
             tick: 0,
             nul_at: None,
+            count_only: false,
         };
         let failure = SearcherBuilder::new()
             .build()
@@ -1606,7 +1661,7 @@ mod tests {
             rows: Vec::new(),
             match_lines: 0,
             match_room: 10,
-            context: 0,
+            after_room: 0,
             after: 0,
             bytes: 0,
             byte_room: usize::MAX,
@@ -1617,6 +1672,7 @@ mod tests {
             timed_out: &timed_out,
             tick: 0,
             nul_at: None,
+            count_only: false,
         };
         SearcherBuilder::new()
             .line_number(true)
@@ -1638,7 +1694,8 @@ mod tests {
             file_globs: Vec::new(),
             exclude_globs: Vec::new(),
             default_excludes: true,
-            context: 0,
+            before: 0,
+            after: 0,
             max_results: 10,
             max_columns: DEFAULT_MAX_COLUMNS,
             byte_budget: usize::MAX,
@@ -1647,6 +1704,7 @@ mod tests {
             encoding: None,
             korean: false,
             hands_over: false,
+            count_only: false,
         }));
         let overrides: &'static Override = Box::leak(Box::new(Override::empty()));
         let node = DirNode {

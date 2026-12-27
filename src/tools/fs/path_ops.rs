@@ -18,6 +18,7 @@ use crate::core::encoding::{
 use crate::core::response::RawResult;
 use crate::core::sql::Sha256;
 use crate::tools::args::common::{bool_field, readable_path};
+use crate::tools::search::find::format_rfc3339_local;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
@@ -383,14 +384,15 @@ fn describe_removed(root: &Path, before: Result<TreeListing, String>) -> String 
     )
 }
 fn info_item(item: &Value, allow_missing: bool, probe: ContentProbe) -> RawResult {
-    let Some(path) = item.get("path").and_then(Value::as_str) else {
+    let Some(given) = item.get("path").and_then(Value::as_str) else {
         return RawResult::error("path must be a string");
     };
-    let path = match readable_path(path) {
+    let path = match readable_path(given) {
         Ok(path) => path,
         Err(error) => return RawResult::error(error),
     };
 
+    // 찾은 항목은 받은 표기 그대로 (없는 경로만 해석한 절대 경로)
     let target = literal_path(&path);
     let own_metadata = match fs::symlink_metadata(&target) {
         Ok(metadata) => metadata,
@@ -415,30 +417,28 @@ fn info_item(item: &Value, allow_missing: bool, probe: ContentProbe) -> RawResul
                 .map(|link| link.display().to_string())
                 .unwrap_or_default();
             return RawResult::structured(
-                format!(
-                    "{}: link to {link_target}, target unreachable: {error}",
-                    path.display()
-                ),
-                json!({
-                    "path": path.display().to_string(),
-                    "isDirectory": false,
-                    "isFile": false,
-                    "isSymlink": true,
-                    "linkTarget": link_target,
-                    "targetError": error.to_string()
-                }),
+                format!("{given}: link to {link_target}, target unreachable: {error}"),
+                json!({ "path": given }),
             );
         }
     };
 
-    let mut text = format!("{}: {} bytes", path.display(), metadata.len());
+    let kind = if metadata.is_dir() {
+        "directory".to_string()
+    } else {
+        format!("{} bytes", metadata.len())
+    };
+    let mut text = format!("{given}: {kind}");
+    if let Ok(modified) = metadata.modified() {
+        text.push_str(" modified=");
+        text.push_str(&format_rfc3339_local(modified));
+    }
+    // 본문에 실은 값(종류, 수정 시각)은 구조화 필드에서 제외
     let mut structured = json!({
-        "path": path.display().to_string(),
-        "isDirectory": metadata.is_dir(),
+        "path": given,
         "isFile": metadata.is_file(),
         "len": metadata.len(),
         "readonly": metadata.permissions().readonly(),
-        "modified": timestamp(metadata.modified().ok()),
         "created": timestamp(metadata.created().ok()),
         "accessed": timestamp(metadata.accessed().ok())
     });
@@ -951,6 +951,25 @@ mod tests {
         result.structured.unwrap()
     }
 
+    #[test]
+    fn path_stat_text_shows_local_time_and_the_given_path() {
+        let probe = ContentProbe {
+            lines: true,
+            hash: false,
+        };
+        // 상대 경로는 서버 작업 디렉터리 기준
+        for (given, kind) in [("Cargo.toml", " bytes"), ("src", "directory")] {
+            let modified = std::fs::metadata(given).unwrap().modified().unwrap();
+            let result = info_item(&json!({ "path": given }), false, probe);
+            let text = first_text(&result);
+            let stamp = format!("{kind} modified={}", format_rfc3339_local(modified));
+            assert!(text.starts_with(&format!("{given}: ")), "{text}");
+            assert!(text.contains(&stamp), "{text}");
+            let data = result.structured.unwrap();
+            assert_eq!(data["path"], given, "{data}");
+            assert!(data["modified"].is_null() && data["isDirectory"].is_null());
+        }
+    }
     #[test]
     fn path_stat_counts_lines_and_hashes() {
         let dir = make_temp_dir("rust-fs-mcp-stat-lines");
@@ -1546,11 +1565,15 @@ mod tests {
         link_dir(&gone, &link);
         std::fs::remove_dir(&gone).unwrap();
 
-        let stat = stat_one(&link, json!({}));
-        assert_eq!(stat["isSymlink"], true, "{stat}");
+        let probe = ContentProbe {
+            lines: false,
+            hash: false,
+        };
+        let stat = info_item(&json!({ "path": link.display().to_string() }), false, probe);
+        let text = first_text(&stat);
         assert!(
-            stat["linkTarget"].as_str().unwrap().ends_with("gone"),
-            "{stat}"
+            text.contains(": link to ") && text.contains("gone, target unreachable: "),
+            "{text}"
         );
         let copied = copy_item(&json!({
             "source": link.display().to_string(),

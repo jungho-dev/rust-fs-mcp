@@ -23,10 +23,31 @@
     - One compact response envelope, size-bounded to stay under an MCP client's output-token cap.
 4. **Documents**
     - Korean version: [README-ko.md](README-ko.md)
+    - What the latest versions changed: [Recent Changes](#recent-changes)
     - Changes that can break an existing 0.4.x call: [Coming From 0.4.x](#coming-from-04x)
     - Source tree: [ARCHITECTURE.md](ARCHITECTURE.md)
     - Routing guides for agent instruction files: [Claude Code](docs/claude/FS.md), [Codex](docs/codex/FS.md), [GitHub Copilot](docs/copilot/FS.md), [Gemini CLI](docs/gemini/FS.md), [OpenCode](docs/opencode/FS.md)
     - License: [LICENSE.md](LICENSE.md)
+
+---
+
+## Recent Changes
+
+1. **0.5.2**
+    - Tool descriptions say what a tool replaces, how to batch it, what fails, and which neighbor fits better, and parameters whose names mislead carry a note.
+    - `root` names one folder for all relative paths of a call in the read, search, edit, write, and `path-stat` tools, `file-replace` excepted.
+    - `fs-search` takes `beforeLines` and `afterLines`, and a cut result says how many of all matching lines it shows; `totalCount` is then the full count, or a lower bound marked by `totalAtLeast: true`.
+    - A cut `path-find` result says how many entries it shows and, where known, how many match.
+    - `path-stat` shows the modification time as local time in its text; the `modified`, `isDirectory`, `isSymlink`, `linkTarget`, and `targetError` fields are gone, so a script that reads them needs an update.
+    - More argument slips are repaired: `-A`, `-B`, and `-C`, one string where a list belongs, and `database` for the `path` of `sqlite-query`.
+    - `dir-create` and `path-copy` are no longer marked `anthropic/alwaysLoad`.
+2. **0.5.1**
+    - `web-fetch`, `web-search`, and `file-read` with `isUrl` read the text of a PDF through `pdftotext`.
+    - Text with NUL bytes in it, such as a damaged log, is searched and read instead of being refused as binary.
+    - Git writes to one work tree take turns, and `git-commit` starts fewer git processes.
+    - Protocol version `2025-11-25` is supported.
+3. **0.5.0**
+    - The first version after 0.4.16; [Coming From 0.4.x](#coming-from-04x) lists what it changed for existing calls.
 
 ---
 
@@ -200,8 +221,9 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `openWorldHint: true`: `file-read` (for `isUrl` reads), `web-search`, `web-fetch`, `download-to-file`; every other tool declares `false`.
     - `mysql-query`, when listed, declares `readOnlyHint: true` and `openWorldHint: false`.
     - `sqlite-query` and `redis-command`, when listed, declare `readOnlyHint: false`, `destructiveHint: true`, and `openWorldHint: false`; neither carries `anthropic/alwaysLoad`.
-    - `_meta` `anthropic/alwaysLoad: true` marks the tools that a schema-deferring host such as Claude Code exposes from the start instead of behind `ToolSearch`: `file-read`, `file-read-line-range`, `file-write`, `dir-create`, `dir-list`, `path-copy`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, and `proc-list` on Windows (21 tools on Windows, 20 elsewhere).
+    - `_meta` `anthropic/alwaysLoad: true` marks the tools that a schema-deferring host such as Claude Code exposes from the start instead of behind `ToolSearch`: `file-read`, `file-read-line-range`, `file-write`, `dir-list`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, and `proc-list` on Windows (19 tools on Windows, 18 elsewhere).
     - `defer` under `[tools]` in config.toml takes names out of this set; a deferred tool stays listed and callable.
+    - Keys that are almost never sent (`encoding` and `wordMatch` of `fs-search`, `fallback` and `maxBytes` of `web-fetch`, and others) are left out of the `tools/list` schema but still accepted.
 
 ### 2. Files And Directories
 
@@ -248,8 +270,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **path-copy, path-move, path-remove**
     - Copy, move or rename, and delete; a move across volumes copies and then removes the source.
-    - `path-copy` and `path-remove` take `recursive`, required for a directory, and `force`, which lets a copy write over an existing destination and a remove accept an absent path.
-    - `path-move` needs no `recursive` and refuses an existing destination unless `force: true` replaces it; a rename that changes only letter case works without `force`.
+    - `path-copy` and `path-remove` take `recursive`, required for a directory, and `force`, which lets a copy write over an existing destination and a remove accept an absent path; a copy onto an existing directory merges into it and keeps its other files.
+    - `path-move` needs no `recursive` and refuses an existing destination unless `force: true` replaces it, which fails for a non-empty directory; a rename that changes only letter case works without `force`.
     - A move across volumes finishes the whole copy next to the destination before it removes the source, and it refuses a directory that contains links, naming them; read-only files and folders move too and stay read-only.
     - Such a move removes only what it copied, so a file that another program adds to the source meanwhile stays there, and the error says that the source could not be removed completely.
     - Independent paths run in parallel; overlapping paths fall back to a sequential runner.
@@ -257,7 +279,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `path-remove` on a link removes the link and keeps its target.
     - A recursive removal that fails partway reports `N of M entries were removed, K are left`.
 2. **path-stat**
-    - Returns metadata for many paths at once; a link whose target is unreachable reports `isSymlink`, `linkTarget`, and `targetError`.
+    - Returns metadata for many paths at once; a link whose target is unreachable is reported with its target and the error.
     - `lines: true` adds `lineCount`, `crlfLines`, `lfLines`, `finalNewline`, and `encoding` (detected from the first 64 KiB) for regular files, like shell `wc -l` and `file`; a file with a NUL in its first 8 KiB reports `binary: true` instead, unless it looks like UTF-16 or is text with runs of NUL bytes, as `fs-search` reads it.
     - `hash: "sha256"` adds `sha256` (lowercase hex, binary files included), like shell `sha256sum`.
     - Both options stream the file in 64 KiB chunks.
@@ -324,7 +346,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 1. **fs-search**
     - Runs ripgrep-compatible regex content search in-process and returns the batch result directly.
 2. **Flags**
-    - `ignoreCase`, `literal` (`rg -F`), `wordMatch` (`rg -w`), `multiline` (`rg -U`), `contextLines`, `includeHidden`, `filePattern`, `excludePatterns`, `maxResults`, `maxColumns`, `respectGitignore`, `noDefaultExcludes`, `encoding`, `timeout_ms`
+    - `ignoreCase`, `literal` (`rg -F`), `wordMatch` (`rg -w`), `multiline` (`rg -U`), `contextLines`, `beforeLines`, `afterLines`, `includeHidden`, `filePattern`, `excludePatterns`, `maxResults`, `maxColumns`, `respectGitignore`, `noDefaultExcludes`, `encoding`, `timeout_ms`
     - `filePattern` takes globs joined with `|`, such as `*.rs|*.toml`.
     - `excludePatterns` is an array of globs that leave files out; it wins over `filePattern`.
 3. **Defaults**
@@ -332,6 +354,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Repository `.gitignore` files are respected; `respectGitignore: false` includes ignored files.
     - `node_modules/` and `target/` are skipped, and `.git/` too under `includeHidden: true`, unless `noDefaultExcludes: true` or the search root is inside one.
     - `contextLines` is 2 and `timeout_ms` is 25000.
+    - `beforeLines` and `afterLines` set one side like `rg -B` and `rg -A`; with only one of them the other side is 0 unless `contextLines` is sent too.
     - Lines longer than `maxColumns` (500) are clipped around the match; `0` keeps lines whole, but one longer than half the output budget is still clipped.
 4. **Results**
     - Results are sorted by path, and a limit keeps the first matches in that order.
@@ -339,8 +362,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Collection stops at the response budget with `limitReached: true`.
     - A timeout returns the matches found so far with `timedOut: true`.
     - A missing search path is an error, not zero matches, and the error names the nearest existing folder and the closest names.
-    - `totalCount` counts matched lines only, excluding file headings and context lines; with `limitReached: true` it counts the returned match lines, a lower bound.
-    - The items of a batch share the output budget: small ones stay whole, larger ones are cut, and `totalCount` then counts what is shown.
+    - `totalCount` counts matched lines only, excluding file headings and context lines; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
+    - The items of a batch share the output budget: small ones stay whole, larger ones are cut, and the note says how many of the matching lines are shown.
     - When something was not searched, one bracketed line above the matches names it and the option that includes it, such as `[0 matches here, but 2 in node_modules (noDefaultExcludes: true)]`; with matches present, hidden and gitignored skips stay silent.
 5. **Pattern flavor**
     - Rust regex: a linear-time engine with Unicode-aware `\d \w \b`, so Korean word boundaries work.
@@ -366,7 +389,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Repository `.gitignore` files are respected like `fs-search`; `node_modules/`, `target/`, and `.git/` are skipped unless `noDefaultExcludes: true` or the root is inside one.
 8. **path-find filters**
     - `type` (`any`, `file`, `directory`, `symlink`), `extension` (`rs|toml`), `empty`, `minDepth`/`maxDepth`, `excludePatterns` (`fd --exclude`), and `followLinks`.
-    - `size` follows `fd -S`: `+10k` at least, `-1M` at most, `500b` exactly, and `+1k,-1M` for a range. A unit is required, from `b` to `t`; `k` is 1000 and `ki` is 1024, and only files match.
+    - `size` follows `fd -S`: `+10k` at least, `-1M` at most, `500b` exactly, and `+1k,-1M` for a range. A unit is required, from `b` to `t`, except for 0; `k` is 1000 and `ki` is 1024, and only files match.
     - `changedWithin` and `changedBefore` take a duration (`30m`, `2h`, `7d`, `2w`) or a date (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, RFC 3339, `@epoch`).
     - A date without an offset is local time, like `fd`: a DST overlap takes the later instant, and a gap takes the pre-transition offset.
     - `TZ` is honored as a TZif path, an IANA name, or a POSIX rule; without `TZ` the system zone applies, and on Windows an IANA name needs ICU (Windows 10 1703 or later) or the date errors.
@@ -652,27 +675,28 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Every tool also takes `args_path`, `args_offset` (0), and `args_length`, as Large Arguments describes.
     - `tools/list` leaves these accepted keys out to stay short:
         1) `args_path`, `args_offset`, `args_length`, and every `_offset`, `_length`, `messageOffset`, and `messageLength` key that slices a file;
-        2) in an entry: `isUrl` and `allowMissing` of `file-read`, `allowMissing` of `file-read-line-range`, `engine`, `lang`, `fetchTop`, `fetchChars`, and `timeoutMs` of `web-search`, `timeoutMs`, `maxBytes`, `userAgent`, and `fallback` of `web-fetch`, and `maxBytes` and `timeoutMs` of `download-to-file`.
+        2) in an entry: `isUrl` and `allowMissing` of `file-read`, `allowMissing` of `file-read-line-range`, `encoding`, `pattern_path`, `timeout_ms`, and `wordMatch` of `fs-search`, `empty`, `minDepth`, and `timeout_ms` of `path-find`, `engine`, `lang`, `fetchTop`, `fetchChars`, and `timeoutMs` of `web-search`, `timeoutMs`, `maxBytes`, `userAgent`, and `fallback` of `web-fetch`, and `maxBytes` and `timeoutMs` of `download-to-file`;
+        3) at call level: `root` of `fs-search`, `path-find`, `path-stat`, `file-write`, and `file-edit-lines`, `items`, `query`, `lang`, and `timeoutMs` of `web-search`, and `fallback`, `maxBytes`, `maxRedirects`, `timeoutMs`, and `userAgent` of `web-fetch`.
     - Where a tool takes both `paths` and `items`, one of them is enough, and a call that sends both handles all of them.
 2. **Files and directories**
-    - `file-read`: `paths`, `allowMissing`, `items`; entry: `path` (required), `isUrl`, `offset` (0), `length`, `pages`, `allowMissing`
-    - `file-read-line-range`: `paths`, `allowMissing`, `items`; entry: `path` (required), `start_line` (1), `line_count`, `tail_lines`, `allowMissing`
-    - `file-write`: `items`; entry: `path` (required), `content`, `content_path`, `content_offset` (0), `content_length`, `mode` (rewrite)
+    - `file-read`: `root`, `paths`, `allowMissing`, `items`; entry: `path` (required), `isUrl`, `offset` (0), `length`, `pages`, `allowMissing`
+    - `file-read-line-range`: `root`, `paths`, `allowMissing`, `items`; entry: `path` (required), `start_line` (1), `line_count`, `tail_lines`, `allowMissing`
+    - `file-write`: `root`, `items`; entry: `path` (required), `content`, `content_path`, `content_offset` (0), `content_length`, `mode` (rewrite)
     - `dir-create`: `paths`
     - `dir-list`: `allowMissing`, `items`; entry: `path` (required), `depth` (2), `maxEntries`, `excludePatterns`, `includeFiles` (true), `noDefaultExcludes`
 3. **Paths**
     - `path-copy`: `items`; entry: `source` (required), `destination` (required), `recursive`, `force`
     - `path-move`: `items`; entry: `source` (required), `destination` (required), `force`
     - `path-remove`: `paths`, `recursive`, `force`, `items`; entry: `path` (required), `recursive`, `force`
-    - `path-stat`: `paths`, `allowMissing`, `lines`, `hash`
+    - `path-stat`: `root`, `paths`, `allowMissing`, `lines`, `hash`
 4. **Edits**
-    - `file-edit`: `items`; entry: `file_path` (required), `old_string`, `old_string_path`, `old_string_offset` (0), `old_string_length`, `new_string`, `new_string_path`, `new_string_offset` (0), `new_string_length`, `expected_replacements` (1), `replace_all`, `dryRun`
-    - `file-edit-lines`: `items`; entry: `file_path` (required), `start_line` (required), `end_line`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `after`, `expected_lines`, `dryRun`
+    - `file-edit`: `root`, `items`; entry: `file_path` (required), `old_string`, `old_string_path`, `old_string_offset` (0), `old_string_length`, `new_string`, `new_string_path`, `new_string_offset` (0), `new_string_length`, `expected_replacements` (1), `replace_all`, `dryRun`
+    - `file-edit-lines`: `root`, `items`; entry: `file_path` (required), `start_line` (required), `end_line`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `after`, `expected_lines`, `dryRun`
     - `file-replace`: `items`; entry: `file_path` (required), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `mode` (regex), `ignoreCase`, `dotAll`, `wordMatch`, `maxReplacements` (0), `expectedReplacements`, `lang`, `timeout_ms` (25000), `dryRun`
     - `file-diff`: `items`; entry: `path` (required), `otherPath`, `content`, `content_path`, `content_offset` (0), `content_length`, `contextLines` (3, at most 10000), `ignoreWhitespace`, `algorithm` (myers)
 5. **Search**
-    - `fs-search`: `items`; entry: `path` (required), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `filePattern`, `excludePatterns`, `ignoreCase`, `literal`, `wordMatch`, `multiline`, `contextLines` (2), `maxResults`, `maxColumns` (500), `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `encoding`, `timeout_ms` (25000)
-    - `path-find`: `items`; entry: `path` (required), `pattern`, `glob`, `fullPath`, `ignoreCase`, `type` (any), `extension`, `size`, `changedWithin`, `changedBefore`, `empty`, `minDepth`, `maxDepth`, `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `excludePatterns`, `followLinks`, `sortBy` (path), `lines`, `details`, `maxResults`, `timeout_ms` (25000)
+    - `fs-search`: `root`, `items`; entry: `path` (required), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `filePattern`, `excludePatterns`, `ignoreCase`, `literal`, `wordMatch`, `multiline`, `contextLines` (2), `beforeLines`, `afterLines`, `maxResults`, `maxColumns` (500), `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `encoding`, `timeout_ms` (25000)
+    - `path-find`: `root`, `items`; entry: `path` (required), `pattern`, `glob`, `fullPath`, `ignoreCase`, `type` (any), `extension`, `size`, `changedWithin`, `changedBefore`, `empty`, `minDepth`, `maxDepth`, `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `excludePatterns`, `followLinks`, `sortBy` (path), `lines`, `details`, `maxResults`, `timeout_ms` (25000)
 6. **Git**
     - `git-status`: `path` (required), `includeUntracked` (true)
     - `git-add`: `path` (required), `paths`, `all`, `update`, `force`
@@ -716,8 +740,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Common slips with one clear meaning are repaired instead:
         1) a single flat operation, one `items` object, or a list of path strings becomes `items[]`;
         2) an option beside `items` applies to every entry; an entry of `file-read` or a web tool can override an option the tool itself has, such as `allowMissing` or `timeoutMs`, and any other different value in an entry is refused;
-        3) key names ignore case, `_`, and `-`, and common aliases work (`file_path` and `path`, `from`/`to`, `overwrite` for `force`, `glob` for `filePattern`, `maxDepth` for `depth`);
-        4) `"true"`, number strings, and JSON-encoded arrays or objects are parsed, one `excludePatterns` glob or one `pids` number becomes a list, and `null` counts as not given;
+        3) key names ignore case, `_`, and `-`, and common aliases work (`file_path` and `path`, `from`/`to`, `overwrite` for `force`, `glob` for `filePattern`, `maxDepth` for `depth`, `-A`, `-B`, `-C` for `afterLines`, `beforeLines`, `contextLines`, and in `sqlite-query` only `database`, `db`, `file`, or `db_path` for `path`);
+        4) `"true"`, number strings, and JSON-encoded arrays or objects are parsed, one non-empty string for `paths`, `queries`, `filesToStage`, or `objects` becomes a list of one (text joined with commas or line breaks is refused, except in `queries`), one `excludePatterns` glob or one `pids` number becomes a list, a choice such as `hash` loses the quotes around it, and `null` counts as not given;
         5) `end_line` works in `file-read-line-range`, but not together with `tail_lines`, while `file-read` with line keys is refused and points there;
         6) one flat Redis command is wrapped, and its numbers become strings;
         7) an empty `[]` or `""` counts as not given when another field names the same input, and an empty choice such as `mode: ""` means the default.
@@ -727,7 +751,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **Resolution**
     - Prefer absolute paths.
-    - Relative paths resolve against the server's working directory.
+    - Relative paths resolve against the server's working directory, or against `root`, which `file-read`, `file-read-line-range`, `file-write`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, and `path-stat` take beside `items` or `paths` (also spelled `cwd`, `base`, `baseDir`).
+    - `root` must be absolute (`.` counts as not sent); it also joins the relative `content_path`, `old_string_path`, and other payload paths of an entry (not `args_path`), and an `fs-search` or `path-find` entry without `path` searches `root`. A `root` inside one `items` entry applies to that entry only.
     - A leading `~` expands to the home directory.
     - On Windows a Git Bash drive path such as `/c/work/a.txt` resolves to `C:\work\a.txt`.
     - A path wrapped in matching quotes, such as `"C:/work/a.txt"`, is unwrapped when the inner value is absolute, because some models send JSON strings with the quotes still inside.
@@ -771,7 +796,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - A batch is marked as an error only when every item fails.
     - Image blocks of a batch (`file-read` images, converted ones included) are appended to the top-level `content` in item order, and the item's body line reads `- [i] OK <path> (<mime>, N bytes)`.
     - `file-write`, `file-edit`, `file-edit-lines`, `dir-create`, `path-copy`, `path-move`, and `path-remove` return one line per successful item, with only what the request did not say: a replacement count other than 1, the line range and the new line count, the bytes written, a legacy encoding, a change of encoding or line endings, or `already absent`.
-    - In lossless mode these lines and the `path-stat` lines add `at <resolved path>` when the requested path was relative, started with `~`, or was a Git Bash path.
+    - In lossless mode these lines, and the `path-stat` lines of missing paths, add `at <resolved path>` when the requested path was relative, started with `~`, or was a Git Bash path.
     - Neighboring successful items with the same path and note share one line, such as `- [1-3] OK <path>`; a failed item always has its own line with the full reason.
 
 ### 2. Host Profiles
@@ -787,7 +812,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
         4) `gemini-cli-mcp-client`: Gemini CLI, lossless, 30,000 bytes;
         5) `opencode`: OpenCode, lossless, 30,000 bytes;
         6) `claude-code` or any other name: default envelope, 30,000 bytes.
-    - The server sends no `instructions`; each tool carries one short description in `tools/list`, and usage lives in `docs/<host>/FS.md`.
+    - The server sends no `instructions`; each tool carries a description in `tools/list` (what it replaces, how to batch, what fails, which neighbor fits better), a parameter carries a note only where its name and type mislead, and the full guide lives in `docs/<host>/FS.md`.
 3. **Reason**
     - Claude Code passes the serialized `structuredContent` to the model, so the default envelope keeps the body there.
     - Gemini CLI reads only `content`, OpenCode uses `content` whenever it is non-empty, VS Code shows serialized `structuredContent` in place of the text, and Codex prefers `structuredContent` and drops images, so those hosts get the body in `content`.

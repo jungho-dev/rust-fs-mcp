@@ -2,6 +2,7 @@
 //! tools::args::arg_shape
 //!
 //! Repairs flat calls, key spellings, and string-marshaled values, then refuses whatever the tool's input schema does not accept.
+//! A call's `root` is joined to its relative paths here, so no handler sees it.
 //!
 
 use super::arg_check::{
@@ -10,10 +11,11 @@ use super::arg_check::{
 use crate::core::args_ref::whole_number;
 use crate::protocol::catalog::input_schema;
 use serde_json::{Value, json};
+use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 // 스키마에 뒤쪽 키가 있을 때만 적용
-const KEY_ALIASES: [(&str, &str); 12] = [
+const KEY_ALIASES: [(&str, &str); 21] = [
     ("file_path", "path"),
     ("path", "file_path"),
     ("from", "source"),
@@ -26,7 +28,29 @@ const KEY_ALIASES: [(&str, &str); 12] = [
     ("detailed", "details"),
     ("format", "dump"),
     ("maxChars", "length"),
+    ("cwd", "root"),
+    ("base", "root"),
+    ("baseDir", "root"),
+    // rg -A, -B, -C
+    ("A", "afterLines"),
+    ("afterContext", "afterLines"),
+    ("B", "beforeLines"),
+    ("beforeContext", "beforeLines"),
+    ("C", "contextLines"),
+    ("context", "contextLines"),
 ];
+// root 를 앞에 붙이는 항목 키
+const ROOTED_KEYS: [&str; 7] = [
+    "path",
+    "file_path",
+    "content_path",
+    "old_string_path",
+    "new_string_path",
+    "replacement_path",
+    "pattern_path",
+];
+// sqlite-query 전용 path 별칭 (redis-command의 db는 자기 옵션)
+const SQLITE_PATH_KEYS: [&str; 4] = ["database", "db", "file", "db_path"];
 const MODE_FLAGS: [&str; 2] = ["append", "literal"];
 // 배치 도구의 최상위 대상 키
 const TARGET_LISTS: [&str; 3] = ["items", "paths", "queries"];
@@ -208,7 +232,9 @@ fn settle_args(tool_name: &str, schema: &'static Value, map: &mut Fields) -> Res
         };
         return Err(format!("no target was given; send {example}"));
     }
-    Ok(())
+
+    // 10. 기준 폴더 결합
+    join_root(map)
 }
 // 2. One item -----------------------------------------------------------------
 fn settle_item(
@@ -234,7 +260,17 @@ fn settle_item(
         item.entry(key.as_str()).or_insert_with(|| value.clone());
     }
 
-    // 3. 최상위 전용 옵션 올림
+    // 3. 항목에 든 root 는 그 항목에만
+    let takes_root = !own["root"].is_null() && item.get("root").is_some_and(Value::is_string);
+    let item_root = takes_root.then(|| item.remove("root")).flatten();
+    if let Some(root) = &item_root
+        && let Some(shared) = map.get("root")
+        && shared != root
+    {
+        return Err("root differs from the top-level root; send it in one place".to_string());
+    }
+
+    // 4. 최상위 전용 옵션 올림
     let raised: Vec<String> = item
         .keys()
         .filter(|key| item_keys.is_some_and(|known| !known.contains_key(*key)))
@@ -249,7 +285,14 @@ fn settle_item(
         put_once(map, &key, value, &key)?;
     }
 
-    // 4. 줄 범위, 본문 참조, 형식
+    // 5. path 없는 검색 항목 = root 전체
+    let searches = matches!(tool_name, "fs-search" | "path-find");
+    let root = item_root.as_ref().or(map.get("root"));
+    if searches && root.is_some_and(|root| root != "") {
+        item.entry("path").or_insert_with(|| json!("."));
+    }
+
+    // 6. 줄 범위, 본문 참조, 형식
     if item_keys.is_some_and(|known| known.contains_key("tail_lines")) {
         settle_line_window(item)?;
     }
@@ -259,7 +302,15 @@ fn settle_item(
         .filter(|key| own[*key].is_null())
         .collect();
     settle_payloads(tool_name, item, item_schema, &outer_strays)?;
-    check_fields(tool_name, item, item_schema, None)
+    check_fields(tool_name, item, item_schema, None)?;
+
+    // 7. 자기 기준 폴더 결합
+    if let Some(root) = item_root.as_ref().and_then(Value::as_str)
+        && let Some(root) = base_folder(root)?
+    {
+        join_item(root, item);
+    }
+    Ok(())
 }
 // 3. Key names and marshaled values -------------------------------------------
 fn tidy_fields(
@@ -298,7 +349,11 @@ fn tidy_fields(
                 "force" => rule_of("destination").is_some(),
                 _ => true,
             });
-        let target = spelled.or(alias.map(|(_, to)| *to));
+        let db_file = tool_name == "sqlite-query"
+            && SQLITE_PATH_KEYS.iter().any(|name| same_name(name, &key));
+        let target = spelled
+            .or(alias.map(|(_, to)| *to))
+            .or(db_file.then_some("path"));
         if let Some(target) = target
             && let Some(value) = fields.remove(&key)
         {
@@ -306,10 +361,18 @@ fn tidy_fields(
         }
     }
 
-    // 3. 빈 선택값 = 미지정
+    // 3. 선택값: 빈 값 = 미지정, 따옴표째 온 값은 벗김
     fields.retain(|key, value| {
-        let is_choice = rule_of(key).is_some_and(|rule| rule["enum"].is_array());
-        !is_choice || value != ""
+        let Some(choices) = rule_of(key).and_then(|rule| rule["enum"].as_array()) else {
+            return true;
+        };
+        let bare = value
+            .as_str()
+            .map(|text| json!(text.trim_matches(['"', '\''])));
+        if let Some(bare) = bare.filter(|bare| choices.contains(bare)) {
+            *value = bare;
+        }
+        value != ""
     });
 
     // 4. append, literal 플래그 = mode 값
@@ -337,7 +400,7 @@ fn tidy_fields(
         }
     }
 
-    // 5. JSON 문자열로 온 배열, 객체
+    // 5. JSON 문자열로 온 배열, 객체와 목록 자리의 값 하나
     for (key, value) in fields.iter_mut() {
         let rule = rule_of(key);
         let kind = match rule {
@@ -350,7 +413,13 @@ fn tidy_fields(
         }
         let text = value
             .as_str()
-            .filter(|text| text.trim_start().starts_with(['[', '{']));
+            .filter(|text| text.trim_start().starts_with(['[', '{']))
+            // {a,b}/** 는 JSON이 아니라 제외 패턴
+            .filter(|text| {
+                key != "excludePatterns"
+                    || text.trim_start().starts_with('[')
+                    || serde_json::from_str::<Value>(text).is_ok()
+            });
         if let Some(text) = text {
             let parsed = serde_json::from_str::<Value>(text);
             *value = parsed.map_err(|error| {
@@ -358,14 +427,17 @@ fn tidy_fields(
             })?;
         }
 
-        // 목록 자리의 값 하나 (쉼표로 이은 패턴은 거부)
-        let is_lone_pattern = key == "excludePatterns"
+        // 목록 자리의 글 하나 = 한 항목 (쉼표나 줄바꿈으로 이은 글은 여럿일 수 있어 거부)
+        let is_text_list = rule.map_or(key == "paths", |rule| rule["items"]["type"] == "string");
+        let is_lone_text = is_text_list
             && value.as_str().is_some_and(|text| {
-                !text.is_empty() && (!text.contains(',') || text.contains('{'))
+                let is_one = !text.contains([',', '\n']);
+                let is_brace_glob = key == "excludePatterns" && text.contains('{');
+                !text.is_empty() && (is_one || is_brace_glob || key == "queries")
             });
         let is_lone_number = rule.is_some_and(|rule| rule["items"]["type"] == "integer")
             && whole_number(value).is_some();
-        if is_lone_pattern || is_lone_number {
+        if is_lone_text || is_lone_number {
             *value = Value::Array(vec![value.take()]);
         }
 
@@ -546,6 +618,74 @@ fn settle_payloads(
     }
     Ok(())
 }
+// 6. Base folder --------------------------------------------------------------
+// - 검사를 마친 인자의 상대 경로만 결합, 절대·~·드라이브 경로와 URL 은 그대로
+fn join_root(map: &mut Fields) -> Result<(), String> {
+    let Some(Value::String(sent)) = map.remove("root") else {
+        return Ok(());
+    };
+    let Some(root) = base_folder(&sent)? else {
+        return Ok(());
+    };
+    let entries = map
+        .iter_mut()
+        .filter(|(key, _)| matches!(key.as_str(), "paths" | "items"))
+        .filter_map(|(_, list)| list.as_array_mut())
+        .flatten();
+    for entry in entries {
+        match entry {
+            Value::Object(item) => join_item(root, item),
+            path => join_path(root, path),
+        }
+    }
+    Ok(())
+}
+// 빈 값과 지금 폴더 = 미지정
+fn base_folder(sent: &str) -> Result<Option<&str>, String> {
+    let root = sent.trim_matches(['"', '\'']);
+    if matches!(root, "" | "." | "./" | ".\\") {
+        return Ok(None);
+    }
+    if !is_home(root) && !Path::new(root).has_root() {
+        let shown = describe_value(&json!(root));
+        return Err(format!(
+            "root {shown} is relative; send an absolute folder such as \"C:/repo\""
+        ));
+    }
+    Ok(Some(root))
+}
+fn is_home(path: &str) -> bool {
+    path == "~" || path.starts_with("~/") || path.starts_with("~\\")
+}
+fn join_item(root: &str, item: &mut Fields) {
+    for (key, path) in item.iter_mut() {
+        if ROOTED_KEYS.contains(&key.as_str()) {
+            join_path(root, path);
+        }
+    }
+}
+fn join_path(root: &str, slot: &mut Value) {
+    let Some(path) = slot.as_str() else {
+        return;
+    };
+    // 따옴표째 온 절대 경로 포함
+    let bare = path.trim_start_matches(['"', '\'']);
+    let first = Path::new(bare).components().next();
+    let is_anchored = matches!(first, Some(Component::Prefix(_) | Component::RootDir));
+    if is_anchored || is_home(bare) || bare.contains("://") {
+        return;
+    }
+    let tail = path
+        .strip_prefix("./")
+        .or_else(|| path.strip_prefix(".\\"))
+        .unwrap_or(path);
+    let joined = if matches!(tail, "" | ".") {
+        root.to_string()
+    } else {
+        format!("{}/{tail}", root.trim_end_matches(['/', '\\']))
+    };
+    *slot = Value::String(joined);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,6 +850,13 @@ mod tests {
                 json!(["*.{js,ts}"]),
                 "{tool}"
             );
+            let sent = json!({ "path": "C:/a", "pattern": "x", "excludePatterns": "{a,b}/**" });
+            let shaped = absorb_arg_shape(tool, sent).unwrap();
+            assert_eq!(
+                shaped["items"][0]["excludePatterns"],
+                json!(["{a,b}/**"]),
+                "{tool}"
+            );
             let joined =
                 json!({ "path": "C:/a", "pattern": "x", "excludePatterns": "dist,target" });
             let refused = absorb_arg_shape(tool, joined).unwrap_err();
@@ -765,11 +912,8 @@ mod tests {
         assert!(plain.contains("content is missing; send"), "{plain}");
     }
     #[test]
-    fn refuses_non_json_string_paths() {
-        // JSON 이 아닌 문자열은 배열로 추측하지 않고 명확히 오류를 낸다.
-        let refused = absorb_arg_shape("path-stat", json!({ "paths": "C:/single" })).unwrap_err();
-        assert!(refused.contains("paths must be an array"), "{refused}");
-        assert!(refused.contains("C:/single"), "{refused}");
+    fn refuses_broken_json_paths() {
+        // [ 로 시작하는 깨진 JSON은 경로 하나로 추측하지 않고 오류를 낸다.
         let broken = absorb_arg_shape("path-stat", json!({ "paths": "[\"C:/a\"" })).unwrap_err();
         assert!(broken.contains("not valid JSON"), "{broken}");
     }

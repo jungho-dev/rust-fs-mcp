@@ -16,7 +16,7 @@ rust-fs-mcp/
 │   │   │   └── stdio_tests.rs : stdin이 닫힌 뒤 종료, 배열 호출, 큰 줄의 메모리 테스트
 │   │   └── catalog/
 │   │       ├── mod.rs : 도구 catalog 묶음
-│   │       └── tools.rs : 도구 이름, title, 도구별 짧은 설명, 입력 스키마, 드물게 쓰는 키를 뺀 공개 스키마, annotation, [tools] defer를 뺀 항상 로드 집합, proc-list는 Windows에서만, sqlite-query는 항상, mysql-query와 redis-command는 설정 시에만 노출
+│   │       └── tools.rs : 도구 이름, title, 도구별 설명, 이름만으로 뜻을 알 수 없는 매개변수에 설명을 붙인 입력 스키마, 드물게 쓰는 키를 뺀 공개 스키마, annotation, [tools] defer를 뺀 항상 로드 집합, proc-list는 Windows에서만, sqlite-query는 항상, mysql-query와 redis-command는 설정 시에만 노출
 │   ├── tools/
 │   │   ├── mod.rs : 도구 이름 분기, 기존 모듈 경로 alias
 │   │   ├── args/

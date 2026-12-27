@@ -23,10 +23,31 @@
     - 클라이언트 출력 토큰 한도 아래로 크기를 제한한 단일 compact 응답 envelope
 4. **문서**
     - 영어 원문: [README.md](README.md)
+    - 최근 버전에서 바뀐 점: [최근 변경](#최근-변경)
     - 기존 0.4.x 호출을 깨뜨릴 수 있는 변경: [0.4.x에서 올라올 때](#04x에서-올라올-때)
     - 소스 트리: [ARCHITECTURE-ko.md](ARCHITECTURE-ko.md)
     - 에이전트 지침 파일용 라우팅 가이드: [Claude Code](docs/claude/FS.md), [Codex](docs/codex/FS.md), [GitHub Copilot](docs/copilot/FS.md), [Gemini CLI](docs/gemini/FS.md), [OpenCode](docs/opencode/FS.md)
     - 라이선스: [LICENSE.md](LICENSE.md)
+
+---
+
+## 최근 변경
+
+1. **0.5.2**
+    - 도구 설명에 대신하는 명령, 묶음 호출법, 실패 조건, 더 맞는 이웃 도구를 적고, 이름만으로 뜻을 알기 어려운 매개변수에 설명을 붙임
+    - 읽기, 검색, 편집(`file-replace` 제외), 쓰기, `path-stat` 도구에서 `root`로 한 호출의 상대 경로 전체에 기준 폴더를 한 번만 지정
+    - `fs-search`가 `beforeLines`, `afterLines`를 받고, 잘린 결과는 전체 매치 줄 중 몇 줄을 보여 줬는지 알림. 이때 `totalCount`는 전체 수이며, 하한값이면 `totalAtLeast: true` 표시
+    - 잘린 `path-find` 결과는 보여 준 항목 수와, 알 수 있으면 전체 일치 수를 알림
+    - `path-stat`은 수정 시각을 본문에 로컬 시간으로 표시. `modified`, `isDirectory`, `isSymlink`, `linkTarget`, `targetError` 필드는 없어졌으므로 이를 읽는 스크립트는 수정 필요
+    - 고쳐서 실행하는 인자 실수 추가: `-A`, `-B`, `-C`, 목록 자리에 온 문자열 하나, `sqlite-query`의 `path` 대신 쓴 `database`
+    - `dir-create`와 `path-copy`는 더 이상 `anthropic/alwaysLoad`로 표시하지 않음
+2. **0.5.1**
+    - `web-fetch`, `web-search`, `file-read`의 `isUrl`이 `pdftotext`로 PDF 본문을 읽음
+    - 손상된 로그처럼 NUL byte가 섞인 텍스트를 바이너리로 거부하지 않고 검색하고 읽음
+    - 한 작업 트리에 대한 git 쓰기는 차례로 실행하고, `git-commit`이 git 프로세스를 더 적게 띄움
+    - 프로토콜 버전 `2025-11-25` 지원
+3. **0.5.0**
+    - 0.4.16 다음 버전. 기존 호출에 영향을 주는 변경은 [0.4.x에서 올라올 때](#04x에서-올라올-때) 참고
 
 ---
 
@@ -200,8 +221,9 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `openWorldHint: true`: `file-read`(`isUrl` 읽기), `web-search`, `web-fetch`, `download-to-file`, 나머지 도구는 모두 `false`
     - `mysql-query`는 노출될 때 `readOnlyHint: true`, `openWorldHint: false`를 선언
     - `sqlite-query`와 `redis-command`는 노출될 때 `readOnlyHint: false`, `destructiveHint: true`, `openWorldHint: false`를 선언하며, 둘 다 `anthropic/alwaysLoad`는 없음
-    - `_meta` `anthropic/alwaysLoad: true`는 Claude Code처럼 스키마를 미루는 호스트가 `ToolSearch` 뒤로 미루지 않고 처음부터 노출하는 도구를 표시: `file-read`, `file-read-line-range`, `file-write`, `dir-create`, `dir-list`, `path-copy`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, Windows에서는 `proc-list`까지(Windows 21개, 그 밖 OS 20개)
+    - `_meta` `anthropic/alwaysLoad: true`는 Claude Code처럼 스키마를 미루는 호스트가 `ToolSearch` 뒤로 미루지 않고 처음부터 노출하는 도구를 표시: `file-read`, `file-read-line-range`, `file-write`, `dir-list`, `path-remove`, `path-stat`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, Windows에서는 `proc-list`까지(Windows 19개, 그 밖 OS 18개)
     - config.toml의 `[tools]` `defer`로 이 집합에서 도구를 뺄 수 있으며, 뺀 도구도 목록에 남고 호출할 수 있음
+    - 실사용이 거의 없는 키(`fs-search`의 `encoding`, `wordMatch`, `web-fetch`의 `fallback`, `maxBytes` 등)는 `tools/list` 스키마에서 빠지지만 보내면 그대로 받음
 
 ### 2. 파일과 디렉터리
 
@@ -248,8 +270,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **path-copy, path-move, path-remove**
     - 복사, 이동·이름 변경, 삭제를 실행하며, 볼륨을 넘는 이동은 복사한 뒤 원본을 지움
-    - `path-copy`와 `path-remove`는 디렉터리에 필수인 `recursive`와 `force`를 받으며, `force`면 복사는 기존 목적지에 덮어쓰고 삭제는 없는 경로를 허용
-    - `path-move`는 `recursive`가 필요 없고, 목적지가 이미 있으면 거부하되 `force: true`면 교체하며, 대소문자만 바꾸는 이름 변경은 `force` 없이도 동작
+    - `path-copy`와 `path-remove`는 디렉터리에 필수인 `recursive`와 `force`를 받으며, `force`면 복사는 기존 목적지에 덮어쓰고 삭제는 없는 경로를 허용하며, 기존 디렉터리 위로 복사하면 합쳐지고 그 안의 다른 파일은 남음
+    - `path-move`는 `recursive`가 필요 없고, 목적지가 이미 있으면 거부하고 `force: true`면 교체하지만 비어 있지 않은 디렉터리는 실패하며, 대소문자만 바꾸는 이름 변경은 `force` 없이도 동작
     - 볼륨을 넘는 이동은 목적지 옆에 전체 복사를 마친 뒤에 원본을 지우며, 링크가 든 디렉터리는 링크 이름을 알리고 거부함. 읽기 전용 파일과 폴더도 옮기고 읽기 전용 상태를 유지함
     - 이때 복사한 항목만 원본에서 지우므로, 그사이 다른 프로그램이 원본에 추가한 파일은 그대로 남고 원본을 완전히 지우지 못했다는 오류로 알림
     - 서로 독립된 경로는 병렬로, 겹치는 경로는 순차로 실행
@@ -257,7 +279,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `path-remove`에 링크를 주면 링크만 지우고 대상은 남김
     - 하위까지 지우다가 중간에 실패하면 `N of M entries were removed, K are left`로 알려 줌
 2. **path-stat**
-    - 여러 경로의 메타데이터를 한 번에 반환하며, 대상에 닿을 수 없는 링크는 `isSymlink`, `linkTarget`, `targetError`로 보고
+    - 여러 경로의 메타데이터를 한 번에 반환하며, 대상에 닿을 수 없는 링크는 대상 경로와 오류를 함께 보고
     - `lines: true`는 일반 파일에 `lineCount`, `crlfLines`, `lfLines`, `finalNewline`, `encoding`(앞 64 KiB로 감지)을 더해 셸 `wc -l`, `file`을 대신하며, 앞 8 KiB에 NUL이 있는 파일은 대신 `binary: true`를 보고하되, UTF-16으로 보이거나 `fs-search`가 읽는 것처럼 NUL 구간이 섞인 텍스트면 제외
     - `hash: "sha256"`은 `sha256`(소문자 hex, 바이너리 파일 포함)을 더해 셸 `sha256sum`을 대신
     - 두 옵션 모두 파일을 64 KiB 단위로 스트리밍
@@ -324,7 +346,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 1. **fs-search**
     - ripgrep 호환 정규식 내용 검색을 프로세스 안에서 실행하고 batch 결과를 바로 반환
 2. **플래그**
-    - `ignoreCase`, `literal`(`rg -F`), `wordMatch`(`rg -w`), `multiline`(`rg -U`), `contextLines`, `includeHidden`, `filePattern`, `excludePatterns`, `maxResults`, `maxColumns`, `respectGitignore`, `noDefaultExcludes`, `encoding`, `timeout_ms`
+    - `ignoreCase`, `literal`(`rg -F`), `wordMatch`(`rg -w`), `multiline`(`rg -U`), `contextLines`, `beforeLines`, `afterLines`, `includeHidden`, `filePattern`, `excludePatterns`, `maxResults`, `maxColumns`, `respectGitignore`, `noDefaultExcludes`, `encoding`, `timeout_ms`
     - `filePattern`은 `*.rs|*.toml`처럼 `|`로 이은 glob을 받음
     - `excludePatterns`는 뺄 파일의 glob 배열이며 `filePattern`보다 우선함
 3. **기본값**
@@ -332,6 +354,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 저장소 `.gitignore`를 따르며, `respectGitignore: false`면 무시 대상 파일도 검색
     - `node_modules/`, `target/`과 `includeHidden: true`일 때의 `.git/`은 건너뛰며, `noDefaultExcludes: true`이거나 검색 루트가 그 안이면 검색
     - `contextLines`는 2, `timeout_ms`는 25000
+    - `beforeLines`, `afterLines`는 `rg -B`, `rg -A`처럼 한쪽만 정하며, 하나만 주면 `contextLines`를 함께 주지 않는 한 반대쪽은 0
     - `maxColumns`(500)보다 긴 줄은 일치 위치 주변만 남김. `0`이면 줄을 자르지 않지만, 출력 예산의 절반보다 긴 줄은 그래도 자름
 4. **결과**
     - 경로순으로 정렬하며, 한도에 걸리면 그 순서로 앞선 매치를 남김
@@ -339,8 +362,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 응답 예산에 닿으면 수집을 멈추고 `limitReached: true` 표시
     - 시간 초과 시 그때까지 찾은 결과를 `timedOut: true`와 함께 반환
     - 없는 검색 경로는 0건이 아니라 오류이며, 오류에 가장 가까운 기존 폴더와 비슷한 이름을 적음
-    - `totalCount`는 매치 줄만 세고 파일 헤딩과 문맥 줄은 제외하며, `limitReached: true`면 반환된 매치 줄 수라 전체 수의 하한
-    - batch 항목들은 출력 예산을 나눠 씀: 작은 항목은 온전히 두고 큰 항목을 자르며, 이때 `totalCount`는 보여 준 매치 줄만 셈
+    - `totalCount`는 매치 줄만 세고 파일 헤딩과 문맥 줄은 제외하며, 결과가 잘려도 전체 수를 세며, 다 세지 못한 하한값이면 `totalAtLeast: true` 표시
+    - batch 항목들은 출력 예산을 나눠 씀: 작은 항목은 온전히 두고 큰 항목을 자르며, 이때 안내 줄이 전체 매치 중 몇 줄을 보여 줬는지 알림
     - 검색하지 않은 대상이 있으면 매치 위에 대괄호 한 줄로 그 대상과 포함하는 옵션을 알려 줌. 예: `[0 matches here, but 2 in node_modules (noDefaultExcludes: true)]`. 매치가 있으면 숨김·gitignore 대상은 알리지 않음
 5. **정규식 문법**
     - Rust regex: 선형 시간 엔진이며 `\d \w \b`가 Unicode 기준이라 한글 단어 경계도 동작
@@ -366,7 +389,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 저장소 `.gitignore`는 `fs-search`처럼 따르며, `node_modules/`, `target/`, `.git/`은 `noDefaultExcludes: true`가 아니고 root도 그 안이 아니면 건너뜀
 8. **path-find 필터**
     - `type`(`any`, `file`, `directory`, `symlink`), `extension`(`rs|toml`), `empty`, `minDepth`/`maxDepth`, `excludePatterns`(`fd --exclude`), `followLinks`
-    - `size`는 `fd -S`를 따름: `+10k` 이상, `-1M` 이하, `500b` 정확히, `+1k,-1M` 범위. 단위는 `b`부터 `t`까지 필수이며 `k`는 1000, `ki`는 1024이고, 파일에만 적용
+    - `size`는 `fd -S`를 따름: `+10k` 이상, `-1M` 이하, `500b` 정확히, `+1k,-1M` 범위. 단위는 0을 빼고 `b`부터 `t`까지 필수이며 `k`는 1000, `ki`는 1024이고, 파일에만 적용
     - `changedWithin`, `changedBefore`는 기간(`30m`, `2h`, `7d`, `2w`) 또는 날짜(`YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, RFC 3339, `@epoch`)를 받음
     - offset 없는 날짜는 `fd`처럼 로컬 시간 기준이며, DST로 겹치는 시각은 나중 시점, 건너뛴 시각은 전환 전 offset을 씀
     - `TZ`는 TZif 경로, IANA 이름, POSIX 규칙을 받고, `TZ`가 없으면 시스템 시간대를 쓰며, Windows의 IANA 이름은 ICU(Windows 10 1703 이상)가 필요하고 없으면 날짜가 오류
@@ -652,27 +675,28 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 모든 도구는 `args_path`, `args_offset` (0), `args_length`도 받으며, 큰 인자 절에서 설명
     - `tools/list`는 길이를 줄이려고 다음 키를 싣지 않으며, 보내면 그대로 받음:
         1) `args_path`, `args_offset`, `args_length`와, 파일의 구간을 정하는 모든 `_offset`, `_length`, `messageOffset`, `messageLength` 키;
-        2) 항목 안에서는 `file-read`의 `isUrl`, `allowMissing`, `file-read-line-range`의 `allowMissing`, `web-search`의 `engine`, `lang`, `fetchTop`, `fetchChars`, `timeoutMs`, `web-fetch`의 `timeoutMs`, `maxBytes`, `userAgent`, `fallback`, `download-to-file`의 `maxBytes`, `timeoutMs`.
+        2) 항목 안에서는 `file-read`의 `isUrl`, `allowMissing`, `file-read-line-range`의 `allowMissing`, `fs-search`의 `encoding`, `pattern_path`, `timeout_ms`, `wordMatch`, `path-find`의 `empty`, `minDepth`, `timeout_ms`, `web-search`의 `engine`, `lang`, `fetchTop`, `fetchChars`, `timeoutMs`, `web-fetch`의 `timeoutMs`, `maxBytes`, `userAgent`, `fallback`, `download-to-file`의 `maxBytes`, `timeoutMs`;
+        3) 호출 수준에서는 `fs-search`, `path-find`, `path-stat`, `file-write`, `file-edit-lines`의 `root`, `web-search`의 `items`, `query`, `lang`, `timeoutMs`, `web-fetch`의 `fallback`, `maxBytes`, `maxRedirects`, `timeoutMs`, `userAgent`.
     - `paths`와 `items`를 모두 받는 도구에는 하나만 주면 되고, 둘 다 주면 양쪽 항목을 모두 처리
 2. **파일과 디렉터리**
-    - `file-read`: `paths`, `allowMissing`, `items`; 항목: `path` (필수), `isUrl`, `offset` (0), `length`, `pages`, `allowMissing`
-    - `file-read-line-range`: `paths`, `allowMissing`, `items`; 항목: `path` (필수), `start_line` (1), `line_count`, `tail_lines`, `allowMissing`
-    - `file-write`: `items`; 항목: `path` (필수), `content`, `content_path`, `content_offset` (0), `content_length`, `mode` (rewrite)
+    - `file-read`: `root`, `paths`, `allowMissing`, `items`; 항목: `path` (필수), `isUrl`, `offset` (0), `length`, `pages`, `allowMissing`
+    - `file-read-line-range`: `root`, `paths`, `allowMissing`, `items`; 항목: `path` (필수), `start_line` (1), `line_count`, `tail_lines`, `allowMissing`
+    - `file-write`: `root`, `items`; 항목: `path` (필수), `content`, `content_path`, `content_offset` (0), `content_length`, `mode` (rewrite)
     - `dir-create`: `paths`
     - `dir-list`: `allowMissing`, `items`; 항목: `path` (필수), `depth` (2), `maxEntries`, `excludePatterns`, `includeFiles` (true), `noDefaultExcludes`
 3. **경로**
     - `path-copy`: `items`; 항목: `source` (필수), `destination` (필수), `recursive`, `force`
     - `path-move`: `items`; 항목: `source` (필수), `destination` (필수), `force`
     - `path-remove`: `paths`, `recursive`, `force`, `items`; 항목: `path` (필수), `recursive`, `force`
-    - `path-stat`: `paths`, `allowMissing`, `lines`, `hash`
+    - `path-stat`: `root`, `paths`, `allowMissing`, `lines`, `hash`
 4. **편집**
-    - `file-edit`: `items`; 항목: `file_path` (필수), `old_string`, `old_string_path`, `old_string_offset` (0), `old_string_length`, `new_string`, `new_string_path`, `new_string_offset` (0), `new_string_length`, `expected_replacements` (1), `replace_all`, `dryRun`
-    - `file-edit-lines`: `items`; 항목: `file_path` (필수), `start_line` (필수), `end_line`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `after`, `expected_lines`, `dryRun`
+    - `file-edit`: `root`, `items`; 항목: `file_path` (필수), `old_string`, `old_string_path`, `old_string_offset` (0), `old_string_length`, `new_string`, `new_string_path`, `new_string_offset` (0), `new_string_length`, `expected_replacements` (1), `replace_all`, `dryRun`
+    - `file-edit-lines`: `root`, `items`; 항목: `file_path` (필수), `start_line` (필수), `end_line`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `after`, `expected_lines`, `dryRun`
     - `file-replace`: `items`; 항목: `file_path` (필수), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `mode` (regex), `ignoreCase`, `dotAll`, `wordMatch`, `maxReplacements` (0), `expectedReplacements`, `lang`, `timeout_ms` (25000), `dryRun`
     - `file-diff`: `items`; 항목: `path` (필수), `otherPath`, `content`, `content_path`, `content_offset` (0), `content_length`, `contextLines` (3, 최대 10000), `ignoreWhitespace`, `algorithm` (myers)
 5. **검색**
-    - `fs-search`: `items`; 항목: `path` (필수), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `filePattern`, `excludePatterns`, `ignoreCase`, `literal`, `wordMatch`, `multiline`, `contextLines` (2), `maxResults`, `maxColumns` (500), `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `encoding`, `timeout_ms` (25000)
-    - `path-find`: `items`; 항목: `path` (필수), `pattern`, `glob`, `fullPath`, `ignoreCase`, `type` (any), `extension`, `size`, `changedWithin`, `changedBefore`, `empty`, `minDepth`, `maxDepth`, `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `excludePatterns`, `followLinks`, `sortBy` (path), `lines`, `details`, `maxResults`, `timeout_ms` (25000)
+    - `fs-search`: `root`, `items`; 항목: `path` (필수), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `filePattern`, `excludePatterns`, `ignoreCase`, `literal`, `wordMatch`, `multiline`, `contextLines` (2), `beforeLines`, `afterLines`, `maxResults`, `maxColumns` (500), `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `encoding`, `timeout_ms` (25000)
+    - `path-find`: `root`, `items`; 항목: `path` (필수), `pattern`, `glob`, `fullPath`, `ignoreCase`, `type` (any), `extension`, `size`, `changedWithin`, `changedBefore`, `empty`, `minDepth`, `maxDepth`, `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `excludePatterns`, `followLinks`, `sortBy` (path), `lines`, `details`, `maxResults`, `timeout_ms` (25000)
 6. **Git**
     - `git-status`: `path` (필수), `includeUntracked` (true)
     - `git-add`: `path` (필수), `paths`, `all`, `update`, `force`
@@ -716,8 +740,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 뜻이 하나로 분명한 흔한 실수는 거부하지 않고 고쳐서 실행:
         1) 단일 flat 작업, `items` 객체 하나, 경로 문자열 목록은 `items[]`로 바꿈;
         2) `items` 옆에 둔 옵션은 모든 항목에 적용. `file-read`와 웹 도구의 항목은 `allowMissing`이나 `timeoutMs`처럼 도구 자체에도 있는 옵션을 자기 값으로 바꿀 수 있고, 그 밖에 항목의 값이 다르면 거부;
-        3) 키 이름은 대소문자, `_`, `-`를 구분하지 않고 흔한 alias도 받음(`file_path`와 `path`, `from`/`to`, `force` 대신 `overwrite`, `filePattern` 대신 `glob`, `depth` 대신 `maxDepth`);
-        4) `"true"`, 숫자 문자열, JSON 문자열로 인코딩한 배열과 객체는 파싱하고, `excludePatterns` glob 하나나 `pids` 숫자 하나는 목록으로 바꾸며, `null`은 주지 않은 것으로 봄;
+        3) 키 이름은 대소문자, `_`, `-`를 구분하지 않고 흔한 alias도 받음(`file_path`와 `path`, `from`/`to`, `force` 대신 `overwrite`, `filePattern` 대신 `glob`, `depth` 대신 `maxDepth`, `afterLines`, `beforeLines`, `contextLines` 대신 `-A`, `-B`, `-C`, `sqlite-query`에서만 `path` 대신 `database`, `db`, `file`, `db_path`);
+        4) `"true"`, 숫자 문자열, JSON 문자열로 인코딩한 배열과 객체는 파싱하고, `paths`, `queries`, `filesToStage`, `objects`의 비어 있지 않은 문자열 하나는 항목 하나짜리 목록으로 바꾸고(`queries` 말고는 쉼표나 줄바꿈으로 이은 글은 거부), `excludePatterns` glob 하나나 `pids` 숫자 하나도 목록으로 바꾸며, `hash` 같은 선택값은 감싼 따옴표를 벗기고, `null`은 주지 않은 것으로 봄;
         5) `file-read-line-range`는 `end_line`도 받지만 `tail_lines`와 함께는 받지 않고, `file-read`에 줄 관련 키를 주면 거부하며 그 도구를 안내;
         6) flat으로 보낸 Redis 명령 하나는 배열로 감싸고 숫자는 문자열로 바꿈;
         7) 다른 필드가 같은 입력을 지정하면 빈 `[]`나 `""`는 주지 않은 것으로 보고, `mode: ""` 같은 빈 선택값은 기본값으로 봄.
@@ -727,7 +751,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 
 1. **해석 방식**
     - 절대 경로 권장
-    - 상대 경로는 서버 작업 디렉터리 기준으로 해석
+    - 상대 경로는 서버 작업 디렉터리 기준으로 해석하며, `file-read`, `file-read-line-range`, `file-write`, `file-edit`, `file-edit-lines`, `fs-search`, `path-find`, `path-stat`에서 `items`나 `paths` 옆에 `root`(`cwd`, `base`, `baseDir`도 같음)를 주면 그 폴더 기준
+    - `root`는 절대 경로만 받고(`.`은 주지 않은 것으로 봄), 항목의 상대 `content_path`, `old_string_path` 같은 본문 파일 경로에도 붙고(`args_path` 제외), `path` 없는 `fs-search`, `path-find` 항목은 `root`를 검색. `items` 항목 안에 넣은 `root`는 그 항목에만 적용
     - 맨 앞의 `~`는 홈 디렉터리로 확장
     - Windows에서는 `/c/work/a.txt` 같은 Git Bash 드라이브 경로를 `C:\work\a.txt`로 해석
     - `"C:/work/a.txt"`처럼 같은 따옴표로 감싼 경로는 안쪽 값이 절대 경로면 따옴표를 벗겨서 해석함, 일부 모델이 따옴표를 남긴 JSON 문자열을 보내기 때문
@@ -771,7 +796,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - 모든 항목이 실패할 때만 batch 전체를 오류로 표시
     - batch의 image 블록(`file-read` 이미지, 변환된 이미지 포함)은 최상위 `content`에 항목 순서대로 붙고, 그 항목의 본문 줄은 `- [i] OK <path> (<mime>, N bytes)` 형태
     - `file-write`, `file-edit`, `file-edit-lines`, `dir-create`, `path-copy`, `path-move`, `path-remove`는 성공 항목마다 한 줄에 요청이 말하지 않은 것만 담음: 1이 아닌 치환 수, 줄 범위와 새 줄 수, 쓴 byte 수, 레거시 인코딩, 바뀐 인코딩이나 줄바꿈 형식, `already absent`
-    - lossless 모드에서는 요청한 경로가 상대 경로이거나 `~`로 시작하거나 Git Bash 경로면 이 줄과 `path-stat` 줄에 `at <resolved path>`를 덧붙임
+    - lossless 모드에서는 요청한 경로가 상대 경로이거나 `~`로 시작하거나 Git Bash 경로면 이 줄과 없는 경로의 `path-stat` 줄에 `at <resolved path>`를 덧붙임
     - 경로와 메모가 같은 이웃 성공 항목은 `- [1-3] OK <path>`처럼 한 줄로 합치며, 실패 항목은 항상 자기 줄에 전체 사유를 담음
 
 ### 2. 호스트 프로필
@@ -787,7 +812,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
         4) `gemini-cli-mcp-client`: Gemini CLI, lossless, 30,000 byte
         5) `opencode`: OpenCode, lossless, 30,000 byte
         6) `claude-code`와 그 밖의 이름: 기본 envelope, 30,000 byte
-    - 서버는 `instructions`를 보내지 않음, `tools/list`의 도구마다 짧은 설명이 하나 붙고 사용법은 `docs/<host>/FS.md`에 있음
+    - 서버는 `instructions`를 보내지 않음, `tools/list`의 도구마다 설명(대신하는 명령, 묶음 호출법, 실패 조건, 더 맞는 이웃 도구)이 붙고 이름과 형식만으로 뜻을 알 수 없는 매개변수에만 짧은 설명이 붙으며, 전체 안내는 `docs/<host>/FS.md`에 있음
 3. **이유**
     - Claude Code는 직렬화한 `structuredContent`를 모델에 넘기므로 기본 envelope에서도 본문이 그대로 전달됨
     - Gemini CLI는 `content`만 읽고, OpenCode는 비어 있지 않은 `content`를 쓰고, VS Code는 텍스트 대신 직렬화한 `structuredContent`를 보여 주고, Codex는 `structuredContent`를 우선해 이미지를 버리므로, 이 호스트들에는 본문을 `content`로 보냄

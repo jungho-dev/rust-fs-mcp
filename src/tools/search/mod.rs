@@ -11,6 +11,7 @@
 //! A fancy-regex item runs whole in a kill-able worker process (core::isolate), killed at timeout_ms + 1 s;
 //! a counted-repetition item moves there when it meets a line past 256 KB.
 //! Whatever a call leaves out or reads differently is named in one line above the matches.
+//! A search cut by maxResults or the output budget counts every matching line for a short extra time.
 //!
 
 mod ast;
@@ -39,9 +40,8 @@ use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use walk::{
-    LINE_LIMIT_BYTES, Opens, SearchSpec, SkipGroup, SkipReason, report_skips, run_native_search,
-};
+use walk::{LINE_LIMIT_BYTES, Opens, SearchSpec, SkipGroup, SkipReason};
+use walk::{count_matches, report_skips, run_native_search};
 
 const SEARCH_BACKEND: &str = "native-grep";
 // 기본 타임아웃은 Codex 계열 tools/call 30초 상한 안쪽이면서 대형 트리를 감당하는 25초.
@@ -54,7 +54,21 @@ const WORKER_GRACE_MS: u64 = 1_000;
 const HEAVY_REPEATS: u64 = 16;
 // 묶음 항목 최소 몫
 const MIN_ITEM_BYTES: usize = 1_024;
-const LIMIT_NOTE: &str = "[stopped at maxResults or the output budget; these are the first matches in path order, and more may follow from the last file shown. Narrow with filePattern or a deeper path]";
+const DEFAULT_CONTEXT: usize = 2;
+// 잘림 안내의 고정 부분 (share_output 이 이전 안내를 찾는 표식)
+const SHOWN_MARK: &str = " matching lines shown";
+
+// 잘린 까닭 (안내할 대처)
+#[derive(Clone, Copy)]
+enum CutBy {
+    MaxResults,
+    // 매치 줄은 전부 보이고 문맥 줄만 잘림
+    Context,
+    // 컨텍스트 줄 수
+    FileBudget(usize),
+    TreeBudget(usize),
+    SharedBudget,
+}
 
 #[derive(Clone, Debug)]
 struct SearchSession {
@@ -62,7 +76,11 @@ struct SearchSession {
     pattern_note: Option<String>,
     skip_note: Option<String>,
     lines: Vec<String>,
-    match_lines: usize,
+    // 전체 매치 줄 수 (total_exact 가 아니면 하한)
+    total: usize,
+    total_exact: bool,
+    single_file: bool,
+    limit_note: Option<String>,
     backend: String,
     partial: bool,
     timed_out: bool,
@@ -81,7 +99,7 @@ pub fn handle_fs_search(args: &Value) -> RawResult {
     share_output(&mut results, max_output_bytes() * 4 / 5);
     create_batch_response("fs-search", results, true)
 }
-// 묶음 예산 분배: 작은 항목은 온전히, 큰 항목은 균등 절단 뒤 totalCount 재계산
+// 묶음 예산 분배: 작은 항목은 온전히, 큰 항목은 균등 절단 뒤 안내 교체
 fn share_output(results: &mut [BatchItem], budget: usize) {
     let text_of = |item: &BatchItem| {
         let block = item.result.content.first();
@@ -106,11 +124,19 @@ fn share_output(results: &mut [BatchItem], budget: usize) {
         }
 
         // 1. 안내 자리를 뺀 마지막 줄까지
+        let fields = item.result.structured.as_ref();
+        let is_set = |key: &str| fields.is_some_and(|fields| fields[key] == true);
+        let total = fields.and_then(|fields| fields["totalCount"].as_u64());
+        let total = total.unwrap_or_default() as usize;
+        let exact = !["totalAtLeast", "timedOut", "partial"]
+            .into_iter()
+            .any(is_set);
+        let longest = describe_cut(total, total, exact, CutBy::SharedBudget);
         let text = text_of(item);
-        let limited = text.contains(LIMIT_NOTE);
-        let room = share - if limited { 0 } else { LIMIT_NOTE.len() + 1 };
+        let room = share.saturating_sub(longest.len() + 1);
         let mut rows: Vec<&str> = text[..text.floor_char_boundary(room)].split('\n').collect();
         rows.pop();
+        rows.retain(|row| !(row.starts_with('[') && row.contains(SHOWN_MARK)));
 
         // 2. 매치 줄만 집계 (N: 형식, 결과 없는 헤딩 제거)
         let kind_of = |row: &str| {
@@ -122,16 +148,39 @@ fn share_output(results: &mut [BatchItem], budget: usize) {
         while rows.last().is_some_and(|row| kind_of(row).is_none()) {
             rows.pop();
         }
-        let total = rows.iter().filter(|row| kind_of(row) == Some(':')).count();
-        if !limited {
-            rows.insert(0, LIMIT_NOTE);
-        }
+        let shown = rows.iter().filter(|row| kind_of(row) == Some(':')).count();
+        let note = describe_cut(shown, total, exact, CutBy::SharedBudget);
+        rows.insert(0, &note);
         item.result.content[0]["text"] = json!(rows.join("\n"));
         if let Some(structured) = &mut item.result.structured {
-            structured["totalCount"] = json!(total);
             structured["limitReached"] = json!(true);
+            if !exact {
+                structured["totalAtLeast"] = json!(true);
+            }
         }
     }
+}
+// 잘림 안내 한 줄: 보인 수, 전체 수, 대처
+fn describe_cut(shown: usize, total: usize, exact: bool, cut: CutBy) -> String {
+    let at_least = if exact { "" } else { "at least " };
+    let advice = match cut {
+        CutBy::MaxResults => "; raise maxResults to see more",
+        CutBy::Context => ", but the output budget cut context lines, so ask for fewer of them",
+        CutBy::FileBudget(0) => "; the output budget is full, so narrow the pattern",
+        CutBy::FileBudget(_) => {
+            "; the output budget is full, so narrow the pattern or ask for fewer context lines"
+        }
+        CutBy::TreeBudget(context) if context > DEFAULT_CONTEXT => {
+            "; the output budget is full, so ask for fewer context lines or narrow the pattern, filePattern, or path"
+        }
+        CutBy::TreeBudget(_) => {
+            "; the output budget is full, so narrow the pattern, filePattern, or path"
+        }
+        CutBy::SharedBudget => {
+            "; the items share the output budget, so narrow the pattern or send this one alone"
+        }
+    };
+    format!("[{shown} of {at_least}{total}{SHOWN_MARK}{advice}]")
 }
 
 fn regex_item(item: &Value) -> RawResult {
@@ -147,7 +196,10 @@ fn search_item(item: &Value, byte_budget: usize, isolates: bool) -> RawResult {
                 pattern_note: None,
                 skip_note: None,
                 lines: Vec::new(),
-                match_lines: 0,
+                total: 0,
+                total_exact: false,
+                single_file: false,
+                limit_note: Some("[maxResults is 0, so nothing was searched]".to_string()),
                 backend: SEARCH_BACKEND.to_string(),
                 partial: false,
                 timed_out: false,
@@ -199,28 +251,27 @@ fn render_session(search: SearchSession) -> RawResult {
     let mut notes = Vec::new();
     notes.extend(search.pattern_note.as_deref());
     if search.timed_out {
-        notes.push("[search stopped at the time budget; results are partial. Narrow the path or raise timeout_ms]");
+        notes.push(if search.single_file {
+            "[search stopped at the time budget; results are partial. Narrow the pattern or raise timeout_ms]"
+        } else {
+            "[search stopped at the time budget; results are partial. Narrow the path or raise timeout_ms]"
+        });
     }
-    // 시간 초과 시 앞선 경로의 매치 누락 가능
-    if search.limit_reached && search.timed_out {
-        notes.push("[stopped at maxResults or the output budget; more matches may exist. Narrow with filePattern or a deeper path]");
-    } else if search.limit_reached {
-        notes.push(LIMIT_NOTE);
-    }
+    notes.extend(search.limit_note.as_deref());
     notes.extend(search.skip_note.as_deref());
     notes.extend(search.lines.iter().map(String::as_str));
     let text = notes.join("\n");
     let backend = search.backend;
-    // totalCount counts match lines only
-    let total = search.match_lines;
+    // totalCount counts all matching lines found, not only the shown ones
     let mut structured = json!({
         "backend": &backend,
-        "totalCount": total
+        "totalCount": search.total
     });
     for (key, flag) in [
         ("partial", search.partial),
         ("timedOut", search.timed_out),
         ("limitReached", search.limit_reached),
+        ("totalAtLeast", search.partial || !search.total_exact),
     ] {
         if flag {
             structured[key] = json!(true);
@@ -241,6 +292,8 @@ struct Prepared {
     bare_newline: bool,
     // CRLF의 두 글자 사이를 가리키는 패턴
     cr_before_end: bool,
+    // 긴 줄에서 느린 반복 (워커 안 재집계도 중단)
+    heavy_repeats: bool,
 }
 // 줄 단위 검색과 어긋나는 패턴 특성
 #[derive(Default)]
@@ -358,6 +411,15 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
         Some(value) => value as usize,
         None => DEFAULT_MAX_COLUMNS,
     };
+    // 한쪽만 보내면 반대쪽은 0 (rg -A, -B)
+    let line_count = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_u64)
+            .map(|count| count as usize)
+    };
+    let (before, after) = (line_count("beforeLines"), line_count("afterLines"));
+    let one_sided = before.or(after).is_some();
+    let both = line_count("contextLines").unwrap_or(if one_sided { 0 } else { DEFAULT_CONTEXT });
     let spec = SearchSpec {
         include_hidden,
         respect_ignore: bool_field(item, "respectGitignore", true),
@@ -371,11 +433,8 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
         // 소진의 주범. 검색 루트가 그 내부이거나 noDefaultExcludes:true면 적용하지 않는다.
         default_excludes: !bool_field(item, "noDefaultExcludes", false)
             && !path_in_heavy_dir(&root),
-        context: item
-            .get("contextLines")
-            .and_then(Value::as_u64)
-            .map(|value| value as usize)
-            .unwrap_or(2),
+        before: before.unwrap_or(both),
+        after: after.unwrap_or(both),
         max_results,
         max_columns,
         // 응답 예산 80% 수집 (이스케이프 여유)
@@ -395,6 +454,7 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
         hands_over: false,
         encoding,
         root,
+        count_only: false,
     };
     let mut parse_error = None;
     let (matcher, backend) = if opts.literal {
@@ -478,6 +538,7 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
         pattern_note,
         bare_newline: traits.has_newline && !pattern.contains("\\r") && !pattern.contains('\r'),
         cr_before_end: !is_literal && pattern.contains("\\r$"),
+        heavy_repeats: traits.repeats >= HEAVY_REPEATS,
     }))
 }
 // 격리 전환이면 없음
@@ -489,9 +550,15 @@ fn finish_search(prepared: &Prepared) -> Result<Option<SearchSession>, String> {
     }
 
     // 1. 수집분 있는 타임아웃은 부분 성공
+    let single_file = fs::metadata(&spec.root).is_ok_and(|meta| meta.is_file());
     if outcome.timed_out && outcome.lines.is_empty() {
+        let narrow = if single_file {
+            "narrow the pattern"
+        } else {
+            "narrow the search path, add filePattern,"
+        };
         return Err(format!(
-            "{SEARCH_BACKEND} timed out after {}ms with no matches yet; narrow the search path, add filePattern, or raise timeout_ms",
+            "{SEARCH_BACKEND} timed out after {}ms with no matches yet; {narrow} or raise timeout_ms",
             spec.timeout_ms
         ));
     }
@@ -546,11 +613,42 @@ fn finish_search(prepared: &Prepared) -> Result<Option<SearchSession>, String> {
     let lines = std::mem::take(&mut outcome.lines);
     let (match_lines, partial) = (outcome.match_lines, outcome.partial);
     let (timed_out, limit_reached) = (outcome.timed_out, outcome.limit_reached);
+    let (counted, deadline) = (outcome.counted, outcome.deadline);
+    let bytes_full = outcome.bytes_full;
     let mut skips = report_skips(spec, matcher, outcome, found_none)?;
     // 포기한 줄이 있으면 전부 확인한 것이 아님
     if count_given_up() != gave_up {
         skips.iter_mut().for_each(|group| group.complete = false);
     }
+
+    // 4. 상한 뒤까지의 전체 매치 수
+    let mut total = match_lines;
+    let mut total_exact = !(timed_out || partial);
+    if limit_reached {
+        total = counted.max(match_lines);
+        total_exact = false;
+    }
+    // fancy는 한 번의 매치를 중단할 수 없어 하한만 알림
+    if limit_reached && !timed_out && matches!(matcher, SearchMatcher::Linear(_)) {
+        let (recounted, complete) = count_matches(spec, matcher, deadline, prepared.heavy_repeats)?;
+        total = total.max(recounted);
+        total_exact = complete;
+    }
+    // 매치 줄을 전부 보였으면 문맥 줄이 잘렸을 때만 잘림
+    let shows_all = total_exact && total == match_lines;
+    let limit_reached = limit_reached && (bytes_full || !shows_all);
+    let limit_note = limit_reached.then(|| {
+        let cut = if shows_all {
+            CutBy::Context
+        } else if match_lines >= spec.max_results {
+            CutBy::MaxResults
+        } else if single_file {
+            CutBy::FileBudget(spec.before.max(spec.after))
+        } else {
+            CutBy::TreeBudget(spec.before.max(spec.after))
+        };
+        describe_cut(match_lines, total, total_exact, cut)
+    });
 
     // 읽지 못한 파일(잠김 등)이 있어도 수집된 매치는 부분 결과로 살린다.
     let backend = &prepared.backend;
@@ -563,7 +661,10 @@ fn finish_search(prepared: &Prepared) -> Result<Option<SearchSession>, String> {
         pattern_note: prepared.pattern_note.clone(),
         skip_note: describe_skips(&skips, hints, found_none, gave_up),
         lines,
-        match_lines,
+        total,
+        total_exact,
+        single_file,
+        limit_note,
         backend,
         partial: partial || gave_up != (0, 0),
         timed_out,

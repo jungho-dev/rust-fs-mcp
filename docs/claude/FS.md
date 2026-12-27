@@ -103,14 +103,16 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `file-replace` matches case-sensitively unless `ignoreCase: true`, unlike the smart-case `fs-search`.
     - Preview before writing: `dryRun: true` on `file-edit`, `file-edit-lines`, or `file-replace` returns the unified diff and writes nothing.
 3. **Paths and directories**
-    - Copy, move, or remove: `path-copy`, `path-move`, `path-remove`; copying or removing a directory needs `recursive: true`, while `path-move` needs no `recursive` and replaces an existing destination only with `force: true`.
+    - Copy, move, or remove: `path-copy`, `path-move`, `path-remove`; copying or removing a directory needs `recursive: true`, while `path-move` needs no `recursive` and replaces an existing destination only with `force: true`, a non-empty directory never; `path-copy` with `force: true` onto an existing directory merges into it.
     - Directory list or create: `dir-list`, `dir-create`; `dir-list` shows a link as `name@` and does not enter it, and names a subfolder it cannot read in a closing `[not listed: ...]` line, with the rest still listed.
     - Name or metadata discovery (name regex or glob, extension, size, modification time, type): `path-find`; a `glob` name matches at any depth, and a `glob` with `/`, or a regex `pattern` that cannot match without `/`, matches the root-relative path.
 4. **Search**
     - Text or regex search, single or batched, including code identifiers: `fs-search`.
     - `fs-search` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and `\r` or `\r$` finds CRLF lines, but with `multiline: true` write `\r\n` instead of `\r$`; a pattern that needs `\n` is an error without it.
     - `fs-search` skips junction directories; search the real path instead, and pass `followLinks: true` to `path-find` when the tree sits behind a junction or symlink.
-    - `fs-search` `totalCount` counts matched lines only, excluding file headings and context lines; with `limitReached: true` it counts the returned match lines, a lower bound.
+    - `afterLines` and `beforeLines` of an `fs-search` item set the context of one side, like `rg -A` and `rg -B`, so a function body comes with its match and needs no second read.
+    - `root` names one absolute folder for a call of the read, search, edit, write, and `path-stat` tools, `file-replace` excepted; the relative paths of its items are joined to it, so a long folder path is sent once.
+    - `fs-search` `totalCount` counts matched lines only, excluding file headings and context lines; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
     - A bracketed line above the `fs-search` matches names what was not searched and the option that includes it; read it before you conclude that a text is absent.
     - When a code graph or `LSP` is available, structural questions (symbols, callers, dependencies) go there first, and `fs-search` serves text checks.
     - Structural rewrite by syntax pattern (`$VAR`, `$$$ARGS`): `file-replace` `mode: "ast"`, previewed with `dryRun: true`.
@@ -217,7 +219,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Image results stay subject to `MAX_MCP_OUTPUT_TOKENS`.
 2. **Tool search**
     - Claude Code defers MCP tool definitions by default and loads them on demand through `ToolSearch`.
-    - The server marks `file-read`, `file-read-line-range`, `fs-search`, `path-find`, `file-edit`, `file-edit-lines`, `file-write`, `dir-list`, `dir-create`, `path-stat`, `path-copy`, `path-remove`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, and `proc-list` (Windows only) with `_meta` `anthropic/alwaysLoad: true`, so those 21 tools (20 off Windows) load upfront; `defer` under `[tools]` in the server's config.toml takes names out of that set, and a deferred tool stays callable.
+    - The server marks `file-read`, `file-read-line-range`, `fs-search`, `path-find`, `file-edit`, `file-edit-lines`, `file-write`, `dir-list`, `path-stat`, `path-remove`, `file-diff`, `git-status`, `git-diff`, `git-show`, `web-search`, `web-fetch`, `web-extract`, `download-to-file`, and `proc-list` (Windows only) with `_meta` `anthropic/alwaysLoad: true`, so those 19 tools (18 off Windows) load upfront; `defer` under `[tools]` in the server's config.toml takes names out of that set, and a deferred tool stays callable.
 3. **Permissions**
     - An allow rule `mcp__rust-fs-mcp__*` (or `mcp__rust-fs-mcp`) in `permissions.allow` approves every tool from this server.
     - One tool takes its full name, such as `mcp__rust-fs-mcp__file-read`.

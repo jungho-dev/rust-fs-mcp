@@ -6,6 +6,8 @@
 //! Marks the fixed always-load tool set with _meta {"anthropic/alwaysLoad": true} so
 //! schema-deferring hosts expose those tools upfront; config.toml `[tools] defer` takes names out of that set.
 //! Lists a shorter schema than the one that checks calls: rarely sent keys stay accepted without being listed.
+//! A description says what the tool replaces, how to batch, what fails, and which neighbor fits better;
+//! a parameter carries a note only where its name and type mislead.
 //! Declares _meta {"anthropic/maxResultSizeChars"} from the server output budget so the host
 //! keeps results inline instead of saving them to a file.
 //!
@@ -20,6 +22,7 @@ use std::sync::OnceLock;
 static FULL_TOOL_CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 static WIRE_TOOLS_JSON: OnceLock<String> = OnceLock::new();
 static INPUT_SCHEMAS: OnceLock<HashMap<String, Value>> = OnceLock::new();
+const ROOT_NOTE: &str = "Absolute base of relative paths";
 // Claude Code 허용 상한
 const MAX_RESULT_SIZE_CHARS: usize = 500_000;
 const ALWAYS_LOAD: &[&str] = &[
@@ -35,8 +38,6 @@ const ALWAYS_LOAD: &[&str] = &[
     "path-stat",
     "git-show",
     "file-write",
-    "dir-create",
-    "path-copy",
     "path-remove",
     "file-diff",
     "web-search",
@@ -63,10 +64,15 @@ const UNLISTED_KEYS: &[&str] = &[
     "messageOffset",
     "messageLength",
 ];
-// 최상위에 같은 옵션이 있는 항목 키, 전용 도구가 있는 옵션
+// 최상위에 같은 옵션이 있거나 실사용이 거의 없는 항목 키 (호출 2만 7천 건 기준), 전용 도구가 있는 옵션
 const UNLISTED_ITEM_KEYS: &[(&str, &[&str])] = &[
     ("file-read", &["isUrl", "allowMissing"]),
     ("file-read-line-range", &["allowMissing"]),
+    (
+        "fs-search",
+        &["encoding", "pattern_path", "timeout_ms", "wordMatch"],
+    ),
+    ("path-find", &["empty", "minDepth", "timeout_ms"]),
     (
         "web-search",
         &["engine", "lang", "fetchTop", "fetchChars", "timeoutMs"],
@@ -76,6 +82,26 @@ const UNLISTED_ITEM_KEYS: &[(&str, &[&str])] = &[
         &["timeoutMs", "maxBytes", "userAgent", "fallback"],
     ),
     ("download-to-file", &["maxBytes", "timeoutMs"]),
+];
+// 실사용이 거의 없거나 다른 키로 되는 최상위 키
+const UNLISTED_TOP_KEYS: &[(&str, &[&str])] = &[
+    ("web-search", &["items", "query", "lang", "timeoutMs"]),
+    // 되풀이되는 폴더 경로가 적은 도구
+    ("fs-search", &["root"]),
+    ("path-find", &["root"]),
+    ("path-stat", &["root"]),
+    ("file-write", &["root"]),
+    ("file-edit-lines", &["root"]),
+    (
+        "web-fetch",
+        &[
+            "fallback",
+            "maxBytes",
+            "maxRedirects",
+            "timeoutMs",
+            "userAgent",
+        ],
+    ),
 ];
 
 // 1. Tool catalog -------------------------------------------------------------
@@ -122,7 +148,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-read",
             "Read Files",
-            "Read whole files: text (UTF-8, UTF-16, EUC-KR), images, and PDF text. Put every file of one step in paths[]; one call replaces a chain of shell cat commands. A cut item ends with next: offset=N to continue.",
+            r#"Read whole files: text (UTF-8, UTF-16, EUC-KR), images, and PDF text; use instead of cat. Put every file of one step in paths[], such as {"root":"C:/repo","paths":["a.rs","b.rs"]}. For a part of a large file use file-read-line-range, for the text of an HTML file web-extract. A cut item names the next offset; continue there instead of rereading."#,
             read_schema(),
             true,
             None,
@@ -131,7 +157,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-read-line-range",
             "Read Line Ranges",
-            "Read line ranges or the last lines of files, each line numbered. items[] takes many ranges and many files in one call, so it replaces chained shell sed -n, head, and tail.",
+            r#"Read line ranges of text files with line numbers; use instead of sed -n, head, and tail. Put every range and file of one step in items[], such as {"root":"C:/repo","items":[{"path":"a.rs","start_line":40,"line_count":60},{"path":"b.log","tail_lines":30}]}. Without line_count it reads to the end of the file. A cut item names the next start_line."#,
             line_range_schema(),
             true,
             None,
@@ -140,7 +166,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-write",
             "Write Files",
-            "Create, overwrite, or append to files. No prior read, no shell quoting or heredoc; content_path takes a long body from a file.",
+            "Create, overwrite, or append to text files; use instead of a heredoc or echo. No prior read is needed, and missing parent folders are created. The default mode rewrite replaces the whole file without asking. To change a part of a file, use file-edit.",
             write_schema(),
             false,
             Some(true),
@@ -149,7 +175,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "dir-create",
             "Create Directories",
-            "Create directories, parents included.",
+            "Create directories, missing parents included, like mkdir -p; an existing one is no error. Not needed before file-write, path-copy, or path-move, which create parents themselves.",
             dir_create_schema(),
             false,
             Some(false),
@@ -158,7 +184,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "dir-list",
             "List Directories",
-            "List directory trees to a chosen depth, like ls or tree. Skips node_modules, target, and .git.",
+            "List directory trees to a chosen depth, like ls or tree; items[] takes several roots. Depth 1 shows direct children only. Dot files are shown; node_modules, target, and .git are skipped. To filter by name, size, or time, or to sort, use path-find.",
             dir_list_schema(),
             true,
             None,
@@ -167,7 +193,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-copy",
             "Copy Paths",
-            "Copy files or directories.",
+            "Copy files or directories, like cp. destination is the exact new path, not a folder to copy into; missing parents are created. A directory needs recursive:true, an existing destination force:true; a directory copied onto a directory merges into it.",
             copy_schema(),
             false,
             Some(false),
@@ -176,7 +202,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-move",
             "Move Paths",
-            "Move or rename files or directories.",
+            "Move or rename files or directories, like mv. destination is the exact new path; missing parents are created, and a directory needs no recursive. An existing destination needs force:true, which still refuses to replace a non-empty directory.",
             move_schema(),
             false,
             Some(true),
@@ -185,7 +211,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-remove",
             "Remove Paths",
-            "Delete files or directories.",
+            "Delete files or directories for good, like rm; there is no trash. Put all of them in paths[]. A directory needs recursive:true. A missing path is an error unless force is true. Of a link, only the link is removed.",
             remove_schema(),
             false,
             Some(true),
@@ -194,7 +220,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "fs-search",
             "Search File Contents",
-            "Search file contents with ripgrep regex; hidden, gitignored, node_modules, and target files are skipped by default. items[] runs many patterns and folders in one call with numbered context lines, replacing chained rg and grep.",
+            r#"Search file contents by regex; use instead of rg or grep. Put every pattern and folder of one step in items[], such as {"items":[{"path":"src","pattern":"fn main|struct App","filePattern":"*.rs"},{"path":"app.log","pattern":"ERROR","afterLines":3}]}; path is a folder or one file. Matches carry line numbers for file-read-line-range. Hidden, gitignored, node_modules, and target files are skipped; when only they hold a match, the reply names them and the option that opens them, so leave those options out at first. .git is skipped without a word. For file names, use path-find."#,
             search_regex_schema(),
             true,
             None,
@@ -203,7 +229,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-find",
             "Find Paths",
-            "Find files and folders by name, glob, type, size, or mtime, like fd: hidden, gitignored, node_modules, target, and .git entries are skipped by default (includeHidden, respectGitignore, noDefaultExcludes). lines and details add metadata.",
+            r#"Find files and folders by name, extension, size, time, or type; use instead of find, fd, or ls -t. All filters of an item must hold, such as {"items":[{"path":"src","extension":"rs|toml","size":"+10k,-1m","sortBy":"modified","maxResults":20,"details":true}]}. Hidden, gitignored, node_modules, target, and .git entries are skipped; when only they match, the reply names the option that opens them, so leave those options out at first. For text inside files, use fs-search."#,
             path_find_schema(),
             true,
             None,
@@ -212,7 +238,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "path-stat",
             "Path Metadata",
-            "Check that paths exist and get size, time, line count, line endings, encoding, or SHA-256, like ls -l, wc -l, and sha256sum. allowMissing makes a missing path no error.",
+            "Check whether paths exist and get size and time, many in one call; use instead of ls -l, stat, or test -e. With allowMissing:true a missing path is reported, not an error. lines:true adds line count, line endings, and encoding, like wc -l and file; hash adds the SHA-256.",
             infos_schema(),
             true,
             None,
@@ -221,7 +247,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-edit",
             "Replace Text Blocks",
-            "Replace exact text blocks in files; items[] applies many edits in one call. An item whose old_string does not match the expected count changes nothing, but the other items are still applied.",
+            "Replace exact text blocks in existing files; use instead of sed -i. Put all edits of one step, for one or many files, in items[]; no prior read is required. old_string is copied from the file with its indentation, without line numbers, and must match exactly once: add surrounding lines, or set replace_all. An empty new_string deletes the block. Items on one file apply in order; a failed item changes nothing, the others still apply. For a pattern, use file-replace.",
             edit_schema(),
             false,
             Some(true),
@@ -230,7 +256,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-edit-lines",
             "Edit File Lines",
-            "Replace, insert, or delete lines by line number. Items on one file apply in order, each to the result of the one before, so list them bottom-up.",
+            "Replace, insert, or delete lines by the numbers that file-read-line-range and fs-search show. replacement takes the place of start_line to end_line and is always required; an empty one deletes the lines. after:true inserts below end_line and removes nothing. Items on one file apply in order, each to the already changed file, so list them bottom-up. When the numbers may be stale, use file-edit.",
             edit_lines_schema(),
             false,
             Some(true),
@@ -239,7 +265,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-replace",
             "Replace by Pattern",
-            "Find and replace in many files by regex, literal, or syntax pattern, like sed or sd, with a match-count guard and dryRun diff. A failed item check writes nothing; a failed disk write can leave earlier files written.",
+            "Find and replace by regex, literal text, or syntax pattern in files, like sed -i or sd; one file per item, all files of one step in items[]. dryRun:true writes nothing and returns the diff with the number of replacements; when you do not know that number, leave out expectedReplacements. Case-sensitive unless ignoreCase is true. A regex replacement takes $1 and ${name}; before a letter write ${1}. If one item fails its check, no file is written; a pattern without a match fails only when expectedReplacements is set. For one known text block, use file-edit.",
             replace_schema(),
             false,
             Some(true),
@@ -248,7 +274,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "file-diff",
             "Compare Files",
-            "Compare two files, or a file with given text, as a unified diff.",
+            "Compare two files, or a file with given text, as a unified diff, like diff -u; no git needed. An item takes path as the old side and exactly one of otherPath, content, or content_path as the new side. For changes in a repository, use git-diff.",
             file_diff_schema(),
             true,
             None,
@@ -257,7 +283,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-add",
             "Stage Git Files",
-            "Stage changes. Without paths[], every change below path is staged, untracked files included; name the files in paths[] to stage only those.",
+            "Stage changes, like git add. Name the files in paths[], relative to path; without paths, everything below path is staged, untracked files included. To add an ignored file, name it in paths[] with force:true; force without paths stages every ignored file, secrets included.",
             git_add_schema(),
             false,
             Some(true),
@@ -266,7 +292,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-amend",
             "Amend Git Commit",
-            "Amend the last commit; without a message the old one stays.",
+            r#"Amend the last commit: message, author, or content. What is staged goes in; filesToStage adds only those files instead. Without a message the old one stays; a new one needs a Conventional Commit header such as "fix: short summary"."#,
             git_amend_schema(),
             false,
             Some(true),
@@ -275,7 +301,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-commit",
             "Create Git Commit",
-            "Create a commit; filesToStage commits only those files.",
+            r#"Create a commit from what is staged. The message must start with a Conventional Commit header such as "fix: short summary", or the call is refused. filesToStage commits only those files, new ones included, relative to path, and leaves other staged entries staged."#,
             git_commit_schema(),
             false,
             Some(true),
@@ -284,7 +310,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-diff",
             "Show Git Diff",
-            "Show working tree, staged, or revision diffs.",
+            "Show changes as a diff: working tree against index by default, index against HEAD with staged:true, one revision (source) against the working tree, or two (source, target). path only locates the repository: the diff covers all of it unless paths[] names files, relative to path. On a large change start with stat or nameOnly. Untracked files do not appear.",
             git_diff_schema(),
             true,
             None,
@@ -293,7 +319,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-show",
             "Show Git Objects",
-            "Show commits or file content at a revision; stat returns a summary.",
+            "Show commits, or with filePath a file as it was at a revision, like git show. object is one revision (HEAD when omitted), objects[] several; stat returns a summary of the changed files. filePath is relative to path.",
             git_show_schema(),
             true,
             None,
@@ -302,7 +328,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "git-status",
             "Show Git Status",
-            "Show working tree status, staging, and conflicts.",
+            "Show the branch and the staged, changed, untracked, and conflicted files of the repository that holds path, like git status --porcelain --branch.",
             git_status_schema(),
             true,
             None,
@@ -311,7 +337,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "web-search",
             "Search the Web",
-            "Search the web and return title, URL, and snippet. queries[] runs several searches at once; fetchTop also returns the text of the top hits.",
+            "Search the web and return title, URL, and snippet. Put all queries of one step in queries[]. fetchTop:3 also returns the text of the top hits, which saves a web-fetch round. Operators such as site:, quotes, and -word work in the query.",
             web_search_schema(),
             true,
             None,
@@ -320,7 +346,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "web-fetch",
             "Fetch URLs",
-            "Fetch web pages as markdown, text, links, or HTML; a headless browser runs only as a fallback, when config.toml sets [web] browser = true. A cut body ends with next offset=N to continue.",
+            "Fetch web pages, JSON, or PDF text by URL; use instead of curl to read. Put several URLs in items[]. dump readability keeps only the article, links only the links, html the raw source. Limit long pages with maxChars; a cut body names the next offset. A refused page is tried by other routes, such as the Wayback Machine. Private network addresses are refused; localhost works. To save a file, use download-to-file.",
             web_fetch_schema(),
             true,
             None,
@@ -329,7 +355,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "web-extract",
             "Extract HTML Content",
-            "Convert HTML already at hand (text or local file) into markdown, text, or links, without network.",
+            "Turn a local HTML file (path) or HTML text (html) into markdown, text, links, or only the article, without network; far shorter than reading the raw markup with file-read. Give exactly one of path and html per item. For a URL, use web-fetch.",
             web_extract_schema(),
             true,
             None,
@@ -338,7 +364,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "download-to-file",
             "Download Files",
-            "Download URLs to local files; a partial download never reaches the destination.",
+            "Download URLs to local files, like curl -o; several in one items[] call. path is the full target file, and missing parent folders are created. An existing file needs overwrite:true. Only a complete download is saved. To read a page, use web-fetch.",
             download_schema(),
             false,
             Some(true),
@@ -349,7 +375,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tools.push(tool(
             "proc-list",
             "List Processes",
-            "List running Windows processes with PID and memory, filtered by name glob or PID, like tasklist.",
+            "List running Windows processes with PID and memory; use instead of tasklist. name is a glob on the whole image name: node finds node.exe, *node* every name that contains it. Command lines are not shown.",
             proc_list_schema(),
             true,
             None,
@@ -359,7 +385,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
     tools.push(tool(
         "sqlite-query",
         "Run SQLite SQL",
-        "Run SQL on a local SQLite file, rows as JSON lines. Writes apply at once; readOnly opens it read-only, transaction rolls everything back on an error.",
+        "Run SQL on a local SQLite file, or on :memory:, and return rows as JSON lines; use instead of sqlite3. path and sql (or sql_path) are required. sql may hold several statements separated by semicolons, so a schema, inserts, and the final SELECT fit in one call. Writes apply at once: set readOnly:true to read, create:true for a new file in an existing folder, transaction:true to undo everything on an error. The tables are in sqlite_schema; dot-commands do not work.",
         sqlite_query_schema(),
         false,
         Some(true),
@@ -369,7 +395,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tools.push(tool(
             "mysql-query",
             "Query MySQL",
-            "Run one read-only SQL statement on the configured MySQL server.",
+            "Run one read-only SQL statement (SELECT, SHOW, DESCRIBE, EXPLAIN, or WITH) on the configured MySQL server. Look up the columns with DESCRIBE first, and put a small LIMIT on every SELECT. Values go into the SQL text; there are no parameters. EXPLAIN ANALYZE, locking reads, and functions such as SLEEP are refused.",
             mysql_query_schema(),
             true,
             None,
@@ -380,7 +406,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tools.push(tool(
             "redis-command",
             "Run Redis Commands",
-            "Run Redis commands, given as argv arrays, on a server from config.toml. Writes apply at once; scanAll repeats SCAN up to maxItems, so a returned cursor other than 0 means more keys remain.",
+            r#"Run Redis commands on a server from config.toml, up to 100 in one call, each as an array, such as {"commands":[["GET","a"],["HGETALL","b"]]}. Writes apply at once. To list keys, use ["SCAN","0","MATCH","user:*"] with scanAll:true, not KEYS; a returned cursor other than 0 means more keys remain. Choose the database with db, not SELECT. Scripts, SUBSCRIBE, and commands such as CONFIG SET and SHUTDOWN are refused, but FLUSHDB, FLUSHALL, and CLIENT KILL do run. Outside MULTI, the first error stops the commands after it."#,
             redis_command_schema(),
             false,
             Some(true),
@@ -407,11 +433,16 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
 fn publish_catalog(mut tools: Vec<Value>, deferred: &[String]) -> Vec<Value> {
     for tool in &mut tools {
         let name = tool["name"].as_str().unwrap_or_default().to_string();
-        let item_keys = UNLISTED_ITEM_KEYS
-            .iter()
-            .find(|(tool_name, _)| *tool_name == name)
-            .map_or(&[][..], |(_, keys)| *keys);
+        let hidden_keys = |table: &'static [(&str, &[&str])]| {
+            let row = table.iter().find(|(tool_name, _)| *tool_name == name);
+            row.map_or(&[][..], |(_, keys)| *keys)
+        };
+        let item_keys = hidden_keys(UNLISTED_ITEM_KEYS);
+        let top_keys = hidden_keys(UNLISTED_TOP_KEYS);
         let schema = &mut tool["inputSchema"];
+        if let Some(rules) = schema["properties"].as_object_mut() {
+            rules.retain(|key, _| !top_keys.contains(&key.as_str()));
+        }
         let item_rules = schema.pointer_mut("/properties/items/items/properties");
         if let Some(rules) = item_rules.and_then(Value::as_object_mut) {
             rules.retain(|key, _| !item_keys.contains(&key.as_str()));
@@ -550,15 +581,23 @@ fn enum_str(values: &[&str], default: Option<&str>) -> Value {
     }
     Value::Object(schema)
 }
+// 이름과 형식만으로 뜻을 알 수 없는 키의 설명
+fn noted(mut rule: Value, note: &str) -> Value {
+    rule["description"] = json!(note);
+    rule
+}
 // 4. Public schemas -----------------------------------------------------------
 fn read_item_schema() -> Value {
     item_object(
         prop(vec![
             ("path", string()),
             ("isUrl", boolean_default(false)),
-            ("offset", integer_default(0)),
-            ("length", integer()),
-            ("pages", string()),
+            (
+                "offset",
+                noted(integer_default(0), "In characters, not lines"),
+            ),
+            ("length", noted(integer(), "In characters")),
+            ("pages", noted(string(), r#"PDF only: "3" or "2-5""#)),
             ("allowMissing", boolean()),
         ]),
         vec!["path"],
@@ -567,6 +606,7 @@ fn read_item_schema() -> Value {
 fn read_schema() -> Value {
     object_schema(
         prop(vec![
+            ("root", noted(string(), ROOT_NOTE)),
             ("allowMissing", boolean_default(false)),
             ("paths", string_array_min()),
             ("items", array_of(read_item_schema())),
@@ -583,7 +623,7 @@ fn line_range_item_schema() -> Value {
                 json!({"type": "integer", "minimum": 1, "default": 1}),
             ),
             ("line_count", integer_min(1)),
-            ("tail_lines", integer_min(1)),
+            ("tail_lines", noted(integer_min(1), "The last N lines")),
             ("allowMissing", boolean()),
         ]),
         vec!["path"],
@@ -592,6 +632,7 @@ fn line_range_item_schema() -> Value {
 fn line_range_schema() -> Value {
     object_schema(
         prop(vec![
+            ("root", noted(string(), ROOT_NOTE)),
             ("allowMissing", boolean_default(false)),
             ("paths", string_array_min()),
             ("items", array_of(line_range_item_schema())),
@@ -603,7 +644,10 @@ fn write_item_schema() -> Value {
     item_object(
         prop(vec![
             ("path", string()),
-            ("content_path", string()),
+            (
+                "content_path",
+                noted(string(), "File that holds the content, instead of content"),
+            ),
             ("content", string()),
             ("content_offset", integer_default(0)),
             ("content_length", integer()),
@@ -613,7 +657,13 @@ fn write_item_schema() -> Value {
     )
 }
 fn write_schema() -> Value {
-    object_schema(prop(vec![("items", array_of(write_item_schema()))]), vec![])
+    object_schema(
+        prop(vec![
+            ("root", noted(string(), ROOT_NOTE)),
+            ("items", array_of(write_item_schema())),
+        ]),
+        vec![],
+    )
 }
 fn dir_create_schema() -> Value {
     object_schema(prop(vec![("paths", string_array_min())]), vec![])
@@ -623,10 +673,19 @@ fn dir_item_schema() -> Value {
         prop(vec![
             ("path", string()),
             ("depth", integer_default(2)),
-            ("maxEntries", integer_min(1)),
+            (
+                "maxEntries",
+                noted(
+                    integer_min(1),
+                    "Omit for all; a cut list says truncated:true",
+                ),
+            ),
             (
                 "excludePatterns",
-                json!({"type": "array", "items": {"type": "string"}, "default": []}),
+                noted(
+                    json!({"type": "array", "items": {"type": "string"}, "default": []}),
+                    "Names with * and ?",
+                ),
             ),
             ("includeFiles", boolean_default(true)),
             ("noDefaultExcludes", boolean_default(false)),
@@ -702,29 +761,64 @@ fn search_regex_item_schema() -> Value {
     item_object(
         prop(vec![
             ("path", string()),
-            ("pattern", string()),
+            (
+                "pattern",
+                noted(string(), "Rust regex; literal:true for plain text"),
+            ),
             ("pattern_path", string()),
             ("pattern_offset", integer_default(0)),
             ("pattern_length", integer()),
-            ("filePattern", string()),
+            (
+                "filePattern",
+                noted(string(), "Globs joined by |, such as *.rs|*.toml"),
+            ),
             (
                 "excludePatterns",
-                json!({"type": "array", "items": {"type": "string"}, "default": []}),
+                noted(
+                    json!({"type": "array", "items": {"type": "string"}, "default": []}),
+                    r#"Globs, such as ["**/tests/**"]"#,
+                ),
             ),
-            ("ignoreCase", boolean()),
+            (
+                "ignoreCase",
+                noted(
+                    boolean(),
+                    "Omit for smart case: a pattern without capitals ignores case",
+                ),
+            ),
             ("respectGitignore", boolean_default(true)),
             (
                 "maxColumns",
-                json!({"type": "integer", "minimum": 0, "default": 500}),
+                noted(
+                    json!({"type": "integer", "minimum": 0, "default": 500}),
+                    "Longest line shown; 0 for no limit",
+                ),
             ),
-            ("encoding", string()),
+            (
+                "encoding",
+                noted(string(), "Such as euc-kr; omit to detect"),
+            ),
             ("literal", boolean_default(false)),
             ("wordMatch", boolean_default(false)),
-            ("multiline", boolean_default(false)),
+            (
+                "multiline",
+                noted(
+                    boolean_default(false),
+                    "Needed for a pattern that spans lines",
+                ),
+            ),
             ("maxResults", integer_min(1)),
             ("includeHidden", boolean_default(false)),
             ("noDefaultExcludes", boolean_default(false)),
-            ("contextLines", integer_default(2)),
+            (
+                "contextLines",
+                noted(
+                    integer_default(2),
+                    "Lines before and after a match; 0 for matches only",
+                ),
+            ),
+            ("beforeLines", integer_min(0)),
+            ("afterLines", integer_min(0)),
             ("timeout_ms", number_default(25000)),
         ]),
         vec!["path"],
@@ -732,13 +826,17 @@ fn search_regex_item_schema() -> Value {
 }
 fn search_regex_schema() -> Value {
     object_schema(
-        prop(vec![("items", array_of(search_regex_item_schema()))]),
+        prop(vec![
+            ("root", noted(string(), ROOT_NOTE)),
+            ("items", array_of(search_regex_item_schema())),
+        ]),
         vec![],
     )
 }
 fn infos_schema() -> Value {
     object_schema(
         prop(vec![
+            ("root", noted(string(), ROOT_NOTE)),
             ("allowMissing", boolean_default(false)),
             ("paths", string_array_min()),
             ("lines", boolean_default(false)),
@@ -764,51 +862,62 @@ fn proc_list_schema() -> Value {
     )
 }
 fn edit_lines_schema() -> Value {
+    let item = item_object(
+        prop(vec![
+            ("file_path", string()),
+            ("start_line", integer_min(1)),
+            (
+                "end_line",
+                noted(integer_min(1), "Inclusive; omit for start_line only"),
+            ),
+            ("replacement", string()),
+            ("replacement_path", string()),
+            ("replacement_offset", integer_default(0)),
+            ("replacement_length", integer()),
+            ("after", boolean_default(false)),
+            (
+                "expected_lines",
+                noted(
+                    integer(),
+                    "Guard: line count of the range or of the whole file",
+                ),
+            ),
+            ("dryRun", boolean_default(false)),
+        ]),
+        vec!["file_path", "start_line"],
+    );
     object_schema(
-        prop(vec![(
-            "items",
-            array_of(item_object(
-                prop(vec![
-                    ("file_path", string()),
-                    ("start_line", integer_min(1)),
-                    ("end_line", integer_min(1)),
-                    ("replacement", string()),
-                    ("replacement_path", string()),
-                    ("replacement_offset", integer_default(0)),
-                    ("replacement_length", integer()),
-                    ("after", boolean_default(false)),
-                    ("expected_lines", integer()),
-                    ("dryRun", boolean_default(false)),
-                ]),
-                vec!["file_path", "start_line"],
-            )),
-        )]),
+        prop(vec![
+            ("root", noted(string(), ROOT_NOTE)),
+            ("items", array_of(item)),
+        ]),
         vec![],
     )
 }
 fn edit_schema() -> Value {
     let expected = json!({"type": "integer", "minimum": 1, "default": 1});
+    let item = item_object(
+        prop(vec![
+            ("file_path", string()),
+            ("old_string", string()),
+            ("old_string_path", string()),
+            ("old_string_offset", integer_default(0)),
+            ("old_string_length", integer()),
+            ("new_string", string()),
+            ("new_string_path", string()),
+            ("new_string_offset", integer_default(0)),
+            ("new_string_length", integer()),
+            ("expected_replacements", expected),
+            ("replace_all", boolean_default(false)),
+            ("dryRun", boolean_default(false)),
+        ]),
+        vec!["file_path"],
+    );
     object_schema(
-        prop(vec![(
-            "items",
-            array_of(item_object(
-                prop(vec![
-                    ("file_path", string()),
-                    ("old_string", string()),
-                    ("old_string_path", string()),
-                    ("old_string_offset", integer_default(0)),
-                    ("old_string_length", integer()),
-                    ("new_string", string()),
-                    ("new_string_path", string()),
-                    ("new_string_offset", integer_default(0)),
-                    ("new_string_length", integer()),
-                    ("expected_replacements", expected),
-                    ("replace_all", boolean_default(false)),
-                    ("dryRun", boolean_default(false)),
-                ]),
-                vec!["file_path"],
-            )),
-        )]),
+        prop(vec![
+            ("root", noted(string(), ROOT_NOTE)),
+            ("items", array_of(item)),
+        ]),
         vec![],
     )
 }
@@ -818,7 +927,7 @@ fn replace_schema() -> Value {
             "items",
             array_of(item_object(
                 prop(vec![
-                    ("file_path", string()),
+                    ("file_path", noted(string(), "One file, not a folder")),
                     ("pattern", string()),
                     ("pattern_path", string()),
                     ("pattern_offset", integer_default(0)),
@@ -829,17 +938,35 @@ fn replace_schema() -> Value {
                     ("replacement_length", integer()),
                     (
                         "mode",
-                        enum_str(&["regex", "literal", "ast"], Some("regex")),
+                        noted(
+                            enum_str(&["regex", "literal", "ast"], Some("regex")),
+                            "ast: ast-grep pattern such as foo($A)",
+                        ),
                     ),
                     ("ignoreCase", boolean_default(false)),
-                    ("dotAll", boolean_default(false)),
+                    (
+                        "dotAll",
+                        noted(boolean_default(false), ". also matches a newline"),
+                    ),
                     ("wordMatch", boolean_default(false)),
                     (
                         "maxReplacements",
-                        json!({"type": "integer", "minimum": 0, "default": 0}),
+                        noted(
+                            json!({"type": "integer", "minimum": 0, "default": 0}),
+                            "0 for all",
+                        ),
                     ),
-                    ("expectedReplacements", integer_min(0)),
-                    ("lang", string()),
+                    (
+                        "expectedReplacements",
+                        noted(
+                            integer_min(0),
+                            "Guard: exact number of matches, not of lines",
+                        ),
+                    ),
+                    (
+                        "lang",
+                        noted(string(), "ast only; omit to take it from the extension"),
+                    ),
                     ("timeout_ms", number_default(25000)),
                     ("dryRun", boolean_default(false)),
                 ]),
@@ -878,47 +1005,81 @@ fn file_diff_schema() -> Value {
     )
 }
 fn path_find_schema() -> Value {
+    let item = item_object(
+        prop(vec![
+            ("path", string()),
+            ("pattern", noted(string(), "Regex on the name")),
+            (
+                "glob",
+                noted(
+                    string(),
+                    "On the name, or with / on the path below the root; | joins several",
+                ),
+            ),
+            (
+                "fullPath",
+                noted(boolean_default(false), "Match on the path below the root"),
+            ),
+            (
+                "ignoreCase",
+                noted(
+                    boolean(),
+                    "Omit for smart case: a pattern without capitals ignores case",
+                ),
+            ),
+            (
+                "type",
+                enum_str(&["any", "file", "directory", "symlink"], Some("any")),
+            ),
+            ("extension", noted(string(), "rs or rs|toml")),
+            (
+                "size",
+                noted(string(), "+10k at least, -1m at most, +10k,-1m between"),
+            ),
+            (
+                "changedWithin",
+                noted(
+                    string(),
+                    "Age such as 2h or 7d, or a date such as 2026-11-01",
+                ),
+            ),
+            (
+                "changedBefore",
+                noted(string(), "Same forms as changedWithin"),
+            ),
+            ("empty", boolean_default(false)),
+            ("minDepth", integer_min(0)),
+            ("maxDepth", integer_min(0)),
+            ("includeHidden", boolean_default(false)),
+            ("respectGitignore", boolean_default(true)),
+            ("noDefaultExcludes", boolean_default(false)),
+            (
+                "excludePatterns",
+                json!({"type": "array", "items": {"type": "string"}, "default": []}),
+            ),
+            ("followLinks", boolean_default(false)),
+            (
+                "sortBy",
+                noted(
+                    enum_str(&["path", "modified", "size", "lines"], Some("path")),
+                    "modified: newest first; size and lines: largest first",
+                ),
+            ),
+            ("lines", noted(boolean_default(false), "Adds line counts")),
+            (
+                "details",
+                noted(boolean_default(false), "Adds size and time"),
+            ),
+            ("maxResults", integer_min(1)),
+            ("timeout_ms", number_default(25000)),
+        ]),
+        vec!["path"],
+    );
     object_schema(
-        prop(vec![(
-            "items",
-            array_of(item_object(
-                prop(vec![
-                    ("path", string()),
-                    ("pattern", string()),
-                    ("glob", string()),
-                    ("fullPath", boolean_default(false)),
-                    ("ignoreCase", boolean()),
-                    (
-                        "type",
-                        enum_str(&["any", "file", "directory", "symlink"], Some("any")),
-                    ),
-                    ("extension", string()),
-                    ("size", string()),
-                    ("changedWithin", string()),
-                    ("changedBefore", string()),
-                    ("empty", boolean_default(false)),
-                    ("minDepth", integer_min(0)),
-                    ("maxDepth", integer_min(0)),
-                    ("includeHidden", boolean_default(false)),
-                    ("respectGitignore", boolean_default(true)),
-                    ("noDefaultExcludes", boolean_default(false)),
-                    (
-                        "excludePatterns",
-                        json!({"type": "array", "items": {"type": "string"}, "default": []}),
-                    ),
-                    ("followLinks", boolean_default(false)),
-                    (
-                        "sortBy",
-                        enum_str(&["path", "modified", "size", "lines"], Some("path")),
-                    ),
-                    ("lines", boolean_default(false)),
-                    ("details", boolean_default(false)),
-                    ("maxResults", integer_min(1)),
-                    ("timeout_ms", number_default(25000)),
-                ]),
-                vec!["path"],
-            )),
-        )]),
+        prop(vec![
+            ("root", noted(string(), ROOT_NOTE)),
+            ("items", array_of(item)),
+        ]),
         vec![],
     )
 }
@@ -928,7 +1089,7 @@ fn git_add_schema() -> Value {
             ("path", string()),
             ("paths", string_array()),
             ("all", boolean()),
-            ("update", boolean()),
+            ("update", noted(boolean(), "Tracked files only")),
             ("force", boolean()),
         ]),
         vec!["path"],
@@ -990,13 +1151,19 @@ fn git_diff_schema() -> Value {
     object_schema(
         prop(vec![
             ("path", string()),
-            ("target", string()),
-            ("source", string()),
+            ("target", noted(string(), "Second revision")),
+            (
+                "source",
+                noted(string(), "Revision, or a range such as main..HEAD"),
+            ),
             ("paths", string_array()),
             ("staged", boolean()),
             ("nameOnly", boolean()),
             ("stat", boolean()),
-            ("check", boolean()),
+            (
+                "check",
+                noted(boolean(), "Only whitespace errors and conflict markers"),
+            ),
             ("contextLines", integer_min(0)),
         ]),
         vec!["path"],
@@ -1117,7 +1284,7 @@ fn web_extract_schema() -> Value {
                             Some("markdown"),
                         ),
                     ),
-                    ("baseUrl", string()),
+                    ("baseUrl", noted(string(), "Resolves relative links")),
                 ]),
                 vec![],
             )),
@@ -1163,7 +1330,13 @@ fn mysql_query_schema() -> Value {
 fn redis_command_schema() -> Value {
     object_schema(
         prop(vec![
-            ("target", string()),
+            (
+                "target",
+                noted(
+                    string(),
+                    "Server name in config.toml; needed only when several are set",
+                ),
+            ),
             (
                 "commands",
                 json!({"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "array", "minItems": 1, "items": {"type": "string"}}}),
@@ -1179,11 +1352,23 @@ fn redis_command_schema() -> Value {
 fn sqlite_query_schema() -> Value {
     object_schema(
         prop(vec![
-            ("path", string()),
+            ("path", noted(string(), "Database file or :memory:")),
             ("sql", string()),
             ("sql_path", string()),
-            ("params", json!({"type": "array"})),
-            ("namedParams", json!({"type": "object"})),
+            (
+                "params",
+                noted(
+                    json!({"type": "array"}),
+                    "Values for ?; every statement starts again at the first value, so insert many rows with one VALUES (?,?),(?,?)",
+                ),
+            ),
+            (
+                "namedParams",
+                noted(
+                    json!({"type": "object"}),
+                    r#"Values for :name, such as {"name":1}"#,
+                ),
+            ),
             ("readOnly", boolean_default(false)),
             ("create", boolean_default(false)),
             ("transaction", boolean_default(false)),
@@ -1297,6 +1482,10 @@ mod tests {
             let checked = input_schema(name).unwrap();
             let listed = &tool["inputSchema"];
             for part in ["", "/properties/items/items"] {
+                // 목록에서 items 를 통째로 띀 도구는 항목 모양이 없음
+                if !part.is_empty() && listed.pointer("/properties/items").is_none() {
+                    continue;
+                }
                 let keys = |schema: &Value| -> Vec<String> {
                     let rules = schema.pointer(&format!("{part}/properties"));
                     let rules = rules.and_then(Value::as_object).into_iter().flatten();
@@ -1305,9 +1494,15 @@ mod tests {
                 let (shown, accepted) = (keys(listed), keys(checked));
                 assert!(shown.iter().all(|key| accepted.contains(key)), "{name}");
                 for key in accepted.iter().filter(|key| !shown.contains(key)) {
-                    let item_keys = UNLISTED_ITEM_KEYS.iter().find(|(tool, _)| *tool == name);
-                    let named = !part.is_empty()
-                        && item_keys.is_some_and(|(_, keys)| keys.contains(&key.as_str()));
+                    let table = if part.is_empty() {
+                        UNLISTED_TOP_KEYS
+                    } else {
+                        UNLISTED_ITEM_KEYS
+                    };
+                    let row = table.iter().find(|(tool, _)| *tool == name);
+                    let is_whole = !part.is_empty() && shown.is_empty();
+                    let named =
+                        is_whole || row.is_some_and(|(_, keys)| keys.contains(&key.as_str()));
                     assert!(
                         named || UNLISTED_KEYS.contains(&key.as_str()),
                         "{name} {key}"
@@ -1318,13 +1513,7 @@ mod tests {
                 assert_eq!(required(listed), required(checked), "{name}");
             }
             let text = listed.to_string();
-            for gone in [
-                "args_",
-                "_offset\"",
-                "_length\"",
-                "additionalProperties",
-                "description",
-            ] {
+            for gone in ["args_", "_offset\"", "_length\"", "additionalProperties"] {
                 assert!(!text.contains(gone), "{name} {gone}");
             }
             assert!(checked["properties"]["args_path"].is_object(), "{name}");
@@ -1340,15 +1529,20 @@ mod tests {
         assert_eq!(rules["contextLines"]["default"], 2);
         assert!(rules["literal"]["default"].is_null());
     }
-    // 설명 없는 도구는 클라이언트 모델이 셸로 대신함
+    // 설명 없는 도구는 클라이언트 모델이 셸로 대신함, 바로 싣는 글은 모든 세션과 하위 에이전트가 부담
     #[test]
-    fn every_tool_carries_a_short_description() {
+    fn descriptions_stay_within_the_context_budget() {
         let tools = publish_catalog(build_tool_catalog(true, true), &[]);
+        let mut upfront = 0;
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();
             let length = tool["description"].as_str().map_or(0, str::len);
-            assert!((10..=260).contains(&length), "{name} {length}");
+            assert!((100..=700).contains(&length), "{name} {length}");
+            if tool["_meta"]["anthropic/alwaysLoad"] == json!(true) {
+                upfront += length + tool["inputSchema"].to_string().len();
+            }
         }
+        assert!(upfront <= 16_000, "{upfront}");
     }
     #[test]
     fn deferred_names_leave_the_upfront_set_only() {
@@ -1381,9 +1575,7 @@ mod tests {
             "file-read",
             "file-read-line-range",
             "file-write",
-            "dir-create",
             "dir-list",
-            "path-copy",
             "path-remove",
             "fs-search",
             "path-find",

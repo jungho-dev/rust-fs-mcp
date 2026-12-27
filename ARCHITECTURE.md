@@ -16,7 +16,7 @@ rust-fs-mcp/
 │   │   │   └── stdio_tests.rs : exit after stdin closes, array calls, and memory of large lines
 │   │   └── catalog/
 │   │       ├── mod.rs : tool catalog gateway
-│   │       └── tools.rs : tool names, titles, one short description per tool, input schemas, published schemas without rarely sent keys, annotations, always-load set minus [tools] defer, proc-list on Windows only, sqlite-query always listed, mysql-query and redis-command listed only when configured
+│   │       └── tools.rs : tool names, titles, one description per tool, input schemas with notes on the parameters whose names mislead, published schemas without rarely sent keys, annotations, always-load set minus [tools] defer, proc-list on Windows only, sqlite-query always listed, mysql-query and redis-command listed only when configured
 │   ├── tools/
 │   │   ├── mod.rs : tool-name dispatcher, legacy module aliases
 │   │   ├── args/

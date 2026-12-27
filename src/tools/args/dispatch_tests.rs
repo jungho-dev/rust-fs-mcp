@@ -348,7 +348,97 @@ fn line_windows_accept_the_recorded_shapes() {
     assert!(read.contains("one") && !read.contains("three"), "{read}");
 }
 
-// 4. Whole catalog ------------------------------------------------------------
+// 4. Lone list entries and database keys --------------------------------------
+#[test]
+fn certain_shapes_run_and_two_values_are_refused() {
+    let sandbox = Sandbox::open("certain");
+    let path = sandbox.path("a.txt");
+    // 1. 목록 자리의 글 하나 = 한 항목, 오늘 되는 redis db는 그대로
+    let calls = [
+        (
+            "path-stat",
+            json!({ "paths": "C:/a b" }),
+            json!({ "paths": ["C:/a b"] }),
+        ),
+        (
+            "dir-list",
+            json!({ "paths": "C:/a" }),
+            json!({ "items": [{ "path": "C:/a" }] }),
+        ),
+        (
+            "web-search",
+            json!({ "queries": "a, b" }),
+            json!({ "queries": ["a, b"] }),
+        ),
+        (
+            "git-commit",
+            json!({ "path": "C:/r", "message": "m", "filesToStage": "a.rs" }),
+            json!({ "path": "C:/r", "message": "m", "filesToStage": ["a.rs"] }),
+        ),
+        (
+            "git-show",
+            json!({ "path": "C:/r", "objects": "HEAD" }),
+            json!({ "path": "C:/r", "objects": ["HEAD"] }),
+        ),
+        (
+            "redis-command",
+            json!({ "commands": [["PING"]], "db": 1 }),
+            json!({ "commands": [["PING"]], "db": 1 }),
+        ),
+    ];
+    for (tool, call, expected) in calls {
+        let shaped = absorb_arg_shape(tool, call.clone());
+        assert_eq!(shaped, Ok(expected), "{tool} {call}");
+    }
+    let quoted = json!({ "paths": ["C:/a"], "hash": "\"sha256\"" });
+    let shaped = absorb_arg_shape("path-stat", quoted).unwrap();
+    assert_eq!(shaped["hash"], "sha256");
+    refused(
+        "path-stat",
+        json!({ "paths": path, "hash": "\"md5\"" }),
+        &["hash"],
+    );
+    let read = accepted("file-read", json!({ "paths": path }));
+    assert!(read.contains("three"), "{read}");
+    refused(
+        "path-stat",
+        json!({ "paths": "" }),
+        &["paths must be an array"],
+    );
+
+    // 여러 경로를 이은 글은 없는 경로 하나로 넘기지 않음
+    for joined in ["C:/a.txt, C:/b.txt", "C:/a.txt\nC:/b.txt", "one,two"] {
+        for tool in ["path-remove", "path-stat", "dir-create"] {
+            refused(
+                tool,
+                json!({ "paths": joined }),
+                &["paths must be an array"],
+            );
+        }
+    }
+
+    // 2. sqlite-query의 파일 키
+    for key in ["database", "db", "file", "db_path"] {
+        let mut call = json!({ "sql": "SELECT 7 AS n" });
+        call[key] = json!(":memory:");
+        let rows = accepted("sqlite-query", call);
+        assert!(rows.contains('7'), "{key}: {rows}");
+    }
+
+    // 3. 값이 다른 두 키는 거부
+    refused(
+        "sqlite-query",
+        json!({ "path": ":memory:", "db": path, "sql": "SELECT 1" }),
+        &["db was sent twice"],
+    );
+    refused(
+        "file-read",
+        json!({ "path": sandbox.path("b.txt"), "paths": path }),
+        &["path differs"],
+    );
+}
+
+// 5. Whole catalog ------------------------------------------------------------
 #[test]
 fn every_tool_refuses_what_its_schema_does_not_accept() {
     let listed = tool_catalog();
@@ -446,4 +536,157 @@ fn with_key(minimal: &Value, level: Option<&str>, key: &str, value: Value) -> Va
     };
     target[key] = value;
     call
+}
+
+// 6. Base folder and one-sided context ----------------------------------------
+#[test]
+fn root_joins_relative_paths_only() {
+    // 1. (도구, 호출, 정리된 호출)
+    let found = json!({ "items": [{ "path": "/repo", "pattern": "x" }] });
+    let calls = [
+        (
+            "file-read",
+            json!({ "root": "/repo/", "paths": ["a.rs", "./b/c.rs"] }),
+            json!({ "paths": ["/repo/a.rs", "/repo/b/c.rs"] }),
+        ),
+        (
+            "file-read-line-range",
+            json!({ "cwd": "/repo", "items": [{ "path": "a.rs", "start_line": 2 }] }),
+            json!({ "items": [{ "path": "/repo/a.rs", "start_line": 2 }] }),
+        ),
+        (
+            "path-stat",
+            json!({ "baseDir": "/repo", "paths": ["a", "/abs/b", "~/c", "/c/d", "'/e'"] }),
+            json!({ "paths": ["/repo/a", "/abs/b", "~/c", "/c/d", "'/e'"] }),
+        ),
+        (
+            "file-read",
+            json!({ "base": "~/r", "items": [{ "path": "https://a.test/x", "isUrl": true }] }),
+            json!({ "items": [{ "path": "https://a.test/x", "isUrl": true }] }),
+        ),
+        (
+            "fs-search",
+            json!({ "root": "/repo", "pattern": "x" }),
+            found.clone(),
+        ),
+        (
+            "fs-search",
+            json!({ "items": [{ "base_dir": "/repo", "path": ".", "pattern": "x" }] }),
+            found,
+        ),
+        (
+            "path-find",
+            json!({ "root": "/repo", "items": [{ "glob": "*.rs" }, { "path": "src" }] }),
+            json!({ "items": [{ "glob": "*.rs", "path": "/repo" }, { "path": "/repo/src" }] }),
+        ),
+        // 항목에 든 root 는 그 항목만
+        (
+            "file-write",
+            json!({ "items": [{ "root": "/a", "path": "1", "content": "x" }, { "path": "2", "content": "y" }] }),
+            json!({ "items": [{ "path": "/a/1", "content": "x" }, { "path": "2", "content": "y" }] }),
+        ),
+        (
+            "file-edit",
+            json!({ "items": [{ "path": "1", "old_string": "x", "new_string": "y" }, { "cwd": "/b", "path": "2", "old_string": "x", "new_string": "y" }] }),
+            json!({ "items": [{ "file_path": "1", "old_string": "x", "new_string": "y" }, { "file_path": "/b/2", "old_string": "x", "new_string": "y" }] }),
+        ),
+        (
+            "file-read",
+            json!({ "items": [{ "root": "/a", "path": "1" }, { "root": "/b", "path": "2" }] }),
+            json!({ "items": [{ "path": "/a/1" }, { "path": "/b/2" }] }),
+        ),
+        (
+            "path-stat",
+            json!({ "items": [{ "root": "/a", "path": "1" }, { "path": "2" }] }),
+            json!({ "paths": ["/a/1", "2"] }),
+        ),
+        (
+            "file-write",
+            json!({ "root": "/repo", "path": "a", "content_path": "b" }),
+            json!({ "items": [{ "path": "/repo/a", "content_path": "/repo/b" }] }),
+        ),
+        (
+            "file-edit",
+            json!({ "root": "/repo", "file_path": "a", "old_string_path": "o", "new_string_path": "/n" }),
+            json!({ "items": [{ "file_path": "/repo/a", "old_string_path": "/repo/o", "new_string_path": "/n" }] }),
+        ),
+        (
+            "file-edit-lines",
+            json!({ "root": "", "path": "a", "start_line": 1, "replacement_path": "b" }),
+            json!({ "items": [{ "file_path": "a", "start_line": 1, "replacement_path": "b" }] }),
+        ),
+        (
+            "fs-search",
+            json!({ "path": "/r", "pattern": "x", "-A": 2, "-B": "1", "-C": 3 }),
+            json!({ "items": [{ "path": "/r", "pattern": "x", "afterLines": 2, "beforeLines": 1, "contextLines": 3 }] }),
+        ),
+        (
+            "fs-search",
+            json!({ "items": [{ "path": "/r", "pattern": "x" }], "after_context": 2, "before_context": 1 }),
+            json!({ "items": [{ "path": "/r", "pattern": "x", "afterLines": 2, "beforeLines": 1 }] }),
+        ),
+    ];
+    for (tool, call, expected) in calls {
+        let shaped = absorb_arg_shape(tool, call.clone());
+        assert_eq!(shaped, Ok(expected), "{tool} {call}");
+    }
+
+    // 지금 폴더 = 붙일 것 없음
+    let here = json!({ "root": ".", "path": "src", "pattern": "x" });
+    assert_eq!(
+        absorb_arg_shape("fs-search", here).unwrap()["items"][0]["path"],
+        "src"
+    );
+
+    // 2. 거부
+    for root in ["src", "./src", "..", "C:src"] {
+        let call = json!({ "root": root, "paths": ["a"] });
+        refused("file-read", call, &["is relative", "absolute folder"]);
+        let call = json!({ "items": [{ "root": root, "path": "a" }] });
+        refused("file-read", call, &["is relative", "absolute folder"]);
+    }
+    refused(
+        "file-read",
+        json!({ "root": "/a", "items": [{ "root": "/b", "path": "a" }] }),
+        &["root differs from the top-level root"],
+    );
+    refused("fs-search", json!({ "pattern": "x" }), &["path is missing"]);
+    refused(
+        "dir-list",
+        json!({ "root": "/repo", "path": "a" }),
+        &["root is not a dir-list option"],
+    );
+}
+#[test]
+fn root_writes_and_reads_below_the_named_folder() {
+    let sandbox = Sandbox::open("root");
+    let root = sandbox.path("");
+    accepted(
+        "file-write",
+        json!({ "root": root, "items": [{ "path": "new/c.txt", "content_path": "body.txt" }] }),
+    );
+    assert_eq!(sandbox.text("new/c.txt"), "TWO\n");
+    accepted(
+        "file-edit",
+        json!({ "root": root, "file_path": "a.txt", "old_string": "two", "new_string_path": "body.txt" }),
+    );
+    assert!(sandbox.text("a.txt").contains("TWO"));
+    accepted(
+        "file-edit-lines",
+        json!({ "root": root, "file_path": "b.txt", "start_line": 1, "replacement": "1" }),
+    );
+    assert!(sandbox.text("b.txt").starts_with('1'));
+    let found = accepted("fs-search", json!({ "root": root, "pattern": "TWO" }));
+    assert!(
+        found.contains("c.txt") && found.contains("a.txt"),
+        "{found}"
+    );
+    let stat = accepted("path-stat", json!({ "root": root, "paths": ["new/c.txt"] }));
+    assert!(stat.contains("c.txt"), "{stat}");
+    refused(
+        "file-write",
+        json!({ "root": "target", "path": "never.txt", "content": "x" }),
+        &["is relative"],
+    );
+    assert!(!PathBuf::from("target/never.txt").exists());
 }

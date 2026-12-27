@@ -131,11 +131,13 @@ fn max_results_caps_match_and_context_lines() {
     }));
     assert!(!result.is_error, "{result:?}");
     let structured = result.structured.clone().unwrap();
-    // totalCount: 매치 줄만 (헤딩 제외)
+    // totalCount: 보인 수가 아닌 전체 매치 줄 (헤딩 제외)
     assert_eq!(
-        structured["results"][0]["data"]["totalCount"], 5,
+        structured["results"][0]["data"]["totalCount"], 50,
         "{structured}"
     );
+    let text = result.content[0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("5 of 50 matching lines shown"), "{text}");
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -174,18 +176,18 @@ fn max_results_counts_matches_and_keeps_their_context() {
     let first = ["2-l2", "3-l3", "4:needle", "5-l5", "6-l6"];
     assert_eq!(
         search(&dir, 1, 2),
-        (first.map(str::to_string).to_vec(), json!(1), true)
+        (first.map(str::to_string).to_vec(), json!(4), true)
     );
     // 파일 경계 절단과 단일 파일 절단이 같은 줄
     let head = ["1:needle 1", "2-b2", "3-b3"];
     let (rows, total, limited) = search(&dir, 2, 2);
     assert_eq!(rows, [&first[..], &head[..]].concat());
-    assert_eq!((total, limited), (json!(2), true));
+    assert_eq!((total, limited), (json!(4), true));
     assert_eq!(search(&dir.join("b.txt"), 1, 2).0, head);
     // 상한 다음 매치에서 뒤쪽 컨텍스트 종료
     let (rows, total, _) = search(&dir.join("b.txt"), 2, 1);
     assert_eq!(rows, ["1:needle 1", "2-b2", "4-b4", "5:needle 5"]);
-    assert_eq!(total, 2);
+    assert_eq!(total, 3);
     assert_eq!(
         search(&dir, 3, 1).0,
         [
@@ -201,6 +203,87 @@ fn max_results_counts_matches_and_keeps_their_context() {
     assert!(!search(&dir, 5, 1).2);
     assert_eq!(search(&dir, 0, 2), (Vec::new(), json!(0), true));
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn before_and_after_lines_set_one_side_each() {
+    let dir = temp_dir("rust-fs-mcp-sided-context");
+    std::fs::write(dir.join("a.txt"), "l1\nl2\nl3\nneedle\nl5\nl6\nl7\n").unwrap();
+    std::fs::write(
+        dir.join("b.txt"),
+        "needle 1\nb2\nb3\nb4\nneedle 5\nneedle 6\nb7\n",
+    )
+    .unwrap();
+    let search = |name: &str, options: Value| {
+        let mut item = options;
+        item["path"] = json!(dir.join(name).display().to_string());
+        item["pattern"] = json!("needle");
+        let result = regex_item(&item);
+        let text = result.content[0]["text"].as_str().unwrap_or_default();
+        let rows: Vec<String> = text
+            .lines()
+            .filter(|line| line.starts_with(|first: char| first.is_ascii_digit()))
+            .map(str::to_string)
+            .collect();
+        (
+            rows,
+            result.structured.clone().unwrap()["totalCount"].clone(),
+        )
+    };
+
+    // 1. 한쪽만, contextLines 와 함께
+    let sides = [
+        (json!({ "afterLines": 1 }), &["4:needle", "5-l5"][..]),
+        (
+            json!({ "beforeLines": 2 }),
+            &["2-l2", "3-l3", "4:needle"][..],
+        ),
+        (
+            json!({ "afterLines": 2, "contextLines": 1 }),
+            &["3-l3", "4:needle", "5-l5", "6-l6"][..],
+        ),
+        (
+            json!({ "beforeLines": 0, "contextLines": 1 }),
+            &["4:needle", "5-l5"][..],
+        ),
+    ];
+    for (options, expected) in sides {
+        assert_eq!(search("a.txt", options.clone()).0, expected, "{options}");
+    }
+
+    // 2. 상한: 뒤쪽 문맥은 다음 매치 앞에서 끝, 전체 수 유지
+    let trail = ["1:needle 1", "2-b2", "3-b3", "4-b4"];
+    let capped = search("b.txt", json!({ "afterLines": 9, "maxResults": 1 }));
+    assert_eq!(capped, (trail.map(str::to_string).to_vec(), json!(3)));
+    let both = search("", json!({ "afterLines": 3, "maxResults": 2 }));
+    let first = ["4:needle", "5-l5", "6-l6", "7-l7"];
+    assert_eq!(both.0, [first, trail].concat());
+    assert_eq!(both.1, 4);
+    // 겹치는 매치는 한 번씩
+    let (rows, total) = search("b.txt", json!({ "afterLines": 3 }));
+    assert_eq!(rows.len(), 7, "{rows:?}");
+    assert_eq!(total, 3);
+
+    // 3. 격리 워커의 같은 결과
+    let item = json!({
+        "path": dir.join("b.txt").display().to_string(),
+        "pattern": "needle(?= 5)",
+        "afterLines": 1
+    });
+    let reply = run_isolated_search(&json!({ "item": item, "byteBudget": 10_000 })).unwrap();
+    let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.ends_with("\n5:needle 5\n6-needle 6"), "{text}");
+
+    // 4. 예산에 잘린 뒤쪽 문맥
+    let path = dir.join("a.txt").display().to_string();
+    // 경로 줄, 매치 줄, 문맥 한 줄까지의 예산
+    let budget = path.len() + 1 + "4:needle\n".len() + "5-l5\n".len();
+    let item = json!({ "path": path, "pattern": "needle", "afterLines": 3 });
+    let cut = search_item(&item, budget, false);
+    let text = cut.content[0]["text"].as_str().unwrap_or_default();
+    let note = "[1 of 1 matching lines shown, but the output budget cut context lines";
+    assert!(text.starts_with(note), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -468,6 +551,30 @@ fn smart_case_applies_only_without_explicit_ignore_case() {
 }
 
 #[test]
+fn dropped_context_is_flagged_when_every_match_is_shown() {
+    let dir = temp_dir("rust-fs-mcp-context-cut");
+    let tail = "x".repeat(2_000);
+    let body: String = (1..=80).map(|index| format!("{index} {tail}\n")).collect();
+    std::fs::write(dir.join("one.txt"), format!("needle\n{body}")).unwrap();
+    let search = |context: u64| {
+        let item = json!({ "path": dir.display().to_string(), "pattern": "needle", "contextLines": context, "maxColumns": 0 });
+        regex_item(&item)
+    };
+    let cut = search(60);
+    let text = cut.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("[1 of 1 matching lines shown, but the output budget cut context lines"),
+        "{}",
+        &text[..100]
+    );
+    assert_eq!(cut.structured.unwrap()["limitReached"], true);
+    let whole = search(2);
+    assert!(whole.structured.unwrap()["limitReached"].is_null());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn output_budget_stops_collection_and_flags_limit_reached() {
     let dir = temp_dir("rust-fs-mcp-budget-stop");
     let body: String = (1..=20_000)
@@ -481,13 +588,54 @@ fn output_budget_stops_collection_and_flags_limit_reached() {
     assert!(!result.is_error, "{result:?}");
     let data = &result.structured.as_ref().unwrap()["results"][0]["data"];
     assert_eq!(data["limitReached"], true, "{data}");
-    assert!(data["totalCount"].as_u64().unwrap() < 20_000, "{data}");
+    assert_eq!(data["totalCount"], 20_000, "{data}");
     let text = result.content[0]["text"].as_str().unwrap_or_default();
+    let note = text
+        .lines()
+        .find(|line| line.starts_with('['))
+        .unwrap_or_default();
     assert!(
-        text.contains("[stopped at maxResults or the output budget"),
-        "{}",
-        &text[text.len().saturating_sub(300)..]
+        note.contains("of 20000 matching lines shown")
+            && note.contains("the output budget is full"),
+        "{note}"
     );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn max_results_cut_reports_the_total_and_fits_the_advice() {
+    let dir = temp_dir("rust-fs-mcp-cut-total");
+    let file = dir.join("server.log");
+    std::fs::write(&file, "ERROR a\n".repeat(13)).unwrap();
+    for path in [&file, &dir] {
+        let result = handle_fs_search(&json!({
+            "items": [{ "path": path.display().to_string(), "pattern": "ERROR", "maxResults": 5 }]
+        }));
+        let data = &result.structured.as_ref().unwrap()["results"][0]["data"];
+        assert_eq!(data["totalCount"], 13, "{data}");
+        assert_eq!(data["limitReached"], true, "{data}");
+        assert!(data["totalAtLeast"].is_null(), "{data}");
+        let text = result.content[0]["text"].as_str().unwrap_or_default();
+        let note = "[5 of 13 matching lines shown; raise maxResults to see more]";
+        assert!(text.contains(note), "{text}");
+    }
+
+    // 기한이 지난 재집계는 하한
+    let item = json!({ "path": file.display().to_string(), "pattern": "ERROR" });
+    let prepared = prepare_search(&item, usize::MAX).unwrap().unwrap();
+    let past = Some(Instant::now());
+    let (_, complete) = count_matches(&prepared.spec, &prepared.matcher, past, false).unwrap();
+    assert!(!complete);
+    assert_eq!(
+        describe_cut(5, 12, false, CutBy::MaxResults),
+        "[5 of at least 12 matching lines shown; raise maxResults to see more]"
+    );
+    // 큰 문맥이 예산을 채운 폴더 검색
+    let wide = describe_cut(0, 2, true, CutBy::TreeBudget(350));
+    let usual = describe_cut(0, 2, true, CutBy::TreeBudget(2));
+    assert!(wide.contains("fewer context lines"), "{wide}");
+    assert!(!usual.contains("context"), "{usual}");
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -986,7 +1134,15 @@ fn file_root_output_equals_directory_walk_output() {
             walk_item["filePattern"] = json!(name);
             let direct = regex_item(&file_item);
             let walked = regex_item(&walk_item);
-            assert_eq!(direct.content, walked.content, "{name} {variant}");
+            // 단일 파일 오류는 path, filePattern 조언 제외
+            let cause = |result: &RawResult| {
+                let text = result.content[0]["text"].as_str().unwrap_or_default();
+                text.split("; narrow ")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            assert_eq!(cause(&direct), cause(&walked), "{name} {variant}");
             assert_eq!(direct.structured, walked.structured, "{name} {variant}");
             assert_eq!(direct.is_error, walked.is_error, "{name} {variant}");
             assert_eq!(direct.meta, walked.meta, "{name} {variant}");
@@ -1136,7 +1292,7 @@ fn capped_tree_search_keeps_the_first_matches_in_path_order() {
         let all = text_of(&whole(&item, usize::MAX));
         let capped = text_of(&first);
         let (note, body) = capped.split_once('\n').unwrap();
-        assert!(note.starts_with("[stopped at maxResults"), "{note}");
+        assert!(note.contains(" matching lines shown"), "{note}");
         assert!(all.starts_with(body), "{item}");
     }
 
@@ -1867,7 +2023,7 @@ fn multiline_match_keeps_its_trailing_blank_lines() {
 }
 
 #[test]
-fn batch_items_share_the_budget_and_count_visible_rows() {
+fn batch_items_share_the_budget_and_report_totals() {
     let dir = temp_dir("rust-fs-mcp-note-batch");
     write_tree(
         &dir,
@@ -1892,10 +2048,18 @@ fn batch_items_share_the_budget_and_count_visible_rows() {
     let text = result.content[0]["text"].as_str().unwrap_or_default();
     let shown = text.lines().filter(|line| line.contains(":needle")).count();
     let rows = result.structured.as_ref().unwrap()["results"].clone();
-    let total: u64 = (0..3)
-        .map(|index| rows[index]["data"]["totalCount"].as_u64().unwrap())
+    let totals = [0, 1, 2].map(|index| rows[index]["data"]["totalCount"].as_u64().unwrap());
+    assert_eq!(totals, [20_000, 1, 20_000]);
+    // 안내의 보인 수는 실제 행 수
+    let noted: usize = text
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix('[')?;
+            let (count, _) = rest.split_once(" of 20000 matching lines shown")?;
+            count.parse::<usize>().ok()
+        })
         .sum();
-    assert_eq!(total, shown as u64);
+    assert_eq!(noted + 1, shown, "{}", &text[..300]);
     assert!(text.contains("1:needle only"));
     assert_eq!(rows[0]["data"]["limitReached"], true);
     assert!(rows[1]["data"]["limitReached"].is_null());

@@ -167,6 +167,8 @@ rust-fs-mcp/
 │   ├── copilot/FS.md : GitHub Copilot routing guide
 │   ├── gemini/FS.md : Gemini CLI routing guide
 │   ├── opencode/FS.md : OpenCode routing guide
+│   ├── reference.md : tools, parameters, responses, configuration, network use, limitations (Korean: reference-ko.md)
+│   ├── development.md : build, checks, tests (Korean: development-ko.md)
 │   └── config.example.toml : annotated config.toml template with every key
 ├── .github/workflows/
 │   ├── ci.yml : fmt, clippy, build, test per target, no-default-features check, MSRV 1.98 check
@@ -181,7 +183,8 @@ rust-fs-mcp/
 ├── assets/icon/ : app icon (rust-fs-mcp.webp and -small.webp masters, build_icon.py, generated rust-fs-mcp.ico)
 ├── build.rs : Windows icon, VERSIONINFO and manifest, static C++ runtime for gnullvm so the exe needs no extra DLL
 ├── Cargo.toml : package metadata, dependencies, features (default web-wreq: wreq with stream, wreq-util, tokio, futures-util), release profile that unwinds on a panic
-├── README.md : usage guide (Korean: README-ko.md)
+├── README.md : short start page (Korean: README-ko.md)
+├── CHANGELOG.md : recent versions and changes since 0.4.x (Korean: CHANGELOG-ko.md)
 ├── ARCHITECTURE.md : source tree (Korean: ARCHITECTURE-ko.md)
 └── LICENSE.md : Apache-2.0
 ```

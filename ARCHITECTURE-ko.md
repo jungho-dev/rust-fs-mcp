@@ -167,6 +167,8 @@ rust-fs-mcp/
 │   ├── copilot/FS.md : GitHub Copilot 라우팅 가이드
 │   ├── gemini/FS.md : Gemini CLI 라우팅 가이드
 │   ├── opencode/FS.md : OpenCode 라우팅 가이드
+│   ├── reference-ko.md : 도구, 파라미터, 응답, 설정, 네트워크 사용, 한계(영어: reference.md)
+│   ├── development-ko.md : 빌드, 검사, 테스트(영어: development.md)
 │   └── config.example.toml : 모든 키에 설명을 단 config.toml 예시
 ├── .github/workflows/
 │   ├── ci.yml : 타깃별 fmt, clippy, build, test, no-default-features 검사, MSRV 1.98 검사
@@ -181,7 +183,8 @@ rust-fs-mcp/
 ├── assets/icon/ : 앱 아이콘 (rust-fs-mcp.webp·-small.webp 원본, build_icon.py, 생성된 rust-fs-mcp.ico)
 ├── build.rs : Windows 아이콘·VERSIONINFO·manifest 삽입, gnullvm 타깃의 C++ 런타임 정적 링크로 추가 DLL 불필요
 ├── Cargo.toml : 패키지 메타데이터, 의존성, 기능(기본 web-wreq: stream 기능을 켠 wreq, wreq-util, tokio, futures-util), panic 때 unwind하는 release 프로필
-├── README-ko.md : 사용 안내(영어: README.md)
+├── README-ko.md : 짧은 시작 문서(영어: README.md)
+├── CHANGELOG-ko.md : 최근 버전과 0.4.x 이후 변경(영어: CHANGELOG.md)
 ├── ARCHITECTURE-ko.md : 소스 트리(영어: ARCHITECTURE.md)
 └── LICENSE.md : Apache-2.0
 ```

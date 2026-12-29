@@ -56,6 +56,8 @@ pub(super) struct SearchSpec {
     pub(super) hands_over: bool,
     // 행을 쌓지 않고 매치 줄만 집계
     pub(super) count_only: bool,
+    // 헤딩 구분자를 / 로 (요청 경로에 \ 가 없는 Windows)
+    pub(super) slash_headings: bool,
 }
 pub(super) struct NativeOutcome {
     pub(super) lines: Vec<String>,
@@ -115,10 +117,10 @@ pub(super) enum WalkWorkload {
 const WALK_PROBE_ENTRIES: usize = 256;
 const WALK_PROBE_LIMIT_MS: u64 = 2;
 // 내용 스캔 중간 구간: 실측(2026-11, Windows) 90파일 12.6→8.8ms, 200파일 25.6→14.0ms(1→4스레드),
-// 10~32파일은 단일 스레드가 최선. 이름 스캔(path-find)은 4스레드 이득이 없다(6.40 대 6.59ms).
+// 10~32파일은 단일 스레드가 최선. 이름 스캔(find-paths-by-attributes)은 4스레드 이득이 없다(6.40 대 6.59ms).
 const WALK_MID_ENTRIES: usize = 48;
 const WALK_MID_THREADS: usize = 4;
-// fs-search 단독 구간: 흔한 패턴의 상한 검색은 이 안에 끝나 프로브·스레드 기동이 없다.
+// search-file-contents 단독 구간: 흔한 패턴의 상한 검색은 이 안에 끝나 프로브·스레드 기동이 없다.
 const SOLO_LIMIT_US: u64 = 1_000;
 const SOLO_FILE_BYTES: u64 = 1024 * 1024;
 // 줄 하나(multiline은 파일)의 메모리 상한과 격리 전환 길이
@@ -129,7 +131,7 @@ const LOOK_LIMIT_MS: u64 = 50;
 const LOOK_MATCHES: usize = 50;
 // 상한 뒤 재집계 시간 (테스트는 부하에 흔들리지 않게 넉넉히)
 const COUNT_LIMIT_MS: u64 = if cfg!(test) { 10_000 } else { 50 };
-// path-find 순회 규칙 (fs-search 목록 판정의 기준)
+// find-paths-by-attributes 순회 규칙 (search-file-contents 목록 판정의 기준)
 pub(super) fn ignore_walk_builder(
     root: &Path,
     include_hidden: bool,
@@ -481,7 +483,8 @@ struct HitRow {
     text: String,
 }
 struct FileHit {
-    path: PathBuf,
+    // 루트 기준 ./ 경로, 루트가 파일이면 없음
+    heading: Option<String>,
     rows: Vec<HitRow>,
     match_lines: usize,
     // 헤딩·줄바꿈 포함
@@ -853,15 +856,25 @@ impl<'a> SearchRun<'a> {
             is_dir: false,
         }));
 
-        // 3. 중단 전 수집분 반영
-        if !sink.rows.is_empty() {
-            finished.hit = Some(FileHit {
-                bytes: path.as_os_str().len() + 1 + sink.bytes,
-                rows: sink.rows,
-                match_lines: sink.match_lines,
-                path,
-            });
+        // 3. 중단 전 수집분 없음
+        if sink.rows.is_empty() {
+            return finished;
         }
+
+        // 4. 헤딩 (파일 루트는 응답의 항목 줄이 파일 이름)
+        let below = path.strip_prefix(&spec.root).unwrap_or(&path);
+        let mut relative = below.display().to_string();
+        if spec.slash_headings {
+            relative = relative.replace('\\', "/");
+        }
+        let heading = (!relative.is_empty()).then(|| format!("./{relative}"));
+        let heading_bytes = heading.as_ref().map_or(0, |line| line.len() + 1);
+        finished.hit = Some(FileHit {
+            bytes: heading_bytes + sink.bytes,
+            rows: sink.rows,
+            match_lines: sink.match_lines,
+            heading,
+        });
         finished
     }
     // 작업 전부 실행: 단독 구간 뒤 남은 작업만 병렬 (threads 0은 트리 크기로 결정)
@@ -971,7 +984,7 @@ pub(super) fn run_native_search(
     for hit in queue.hits.into_values() {
         bytes_full = hit.bytes >= byte_room;
         limit_reached = hit.match_lines >= match_room || bytes_full;
-        let mut used = hit.path.as_os_str().len() + 1;
+        let mut used = hit.heading.as_ref().map_or(0, |line| line.len() + 1);
         let mut kept = 0;
         let mut matched = 0;
         let mut last_match = 0;
@@ -988,9 +1001,9 @@ pub(super) fn run_native_search(
             }
             kept += 1;
         }
-        // Emit the file path once per file run (rg --heading style).
+        // Emit the heading once per file run (rg --heading style).
         if matched > 0 {
-            lines.push(hit.path.display().to_string());
+            lines.extend(hit.heading);
             lines.extend(hit.rows.into_iter().take(kept).map(|row| row.text));
         }
         match_lines += matched;
@@ -1705,6 +1718,7 @@ mod tests {
             korean: false,
             hands_over: false,
             count_only: false,
+            slash_headings: false,
         }));
         let overrides: &'static Override = Box::leak(Box::new(Override::empty()));
         let node = DirNode {

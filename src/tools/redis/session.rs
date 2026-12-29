@@ -1,7 +1,7 @@
 //! session.rs
 //! tools::redis::session
 //!
-//! Serialized redis-command runs: one global lock, one idle connection per target kept for 60 s,
+//! Serialized run-redis-command runs: one global lock, one idle connection per target kept for 60 s,
 //! a PING before reuse with one reconnect, and a reaper thread that closes expired connections.
 //! A connection is dropped after an I/O, protocol, timeout, or discard-limit failure, a cancel, or MULTI or WATCH.
 //! One call budget covers the wait for the turn, the connect, and every reply; a user command is never retried.

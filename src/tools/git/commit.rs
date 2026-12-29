@@ -1,7 +1,7 @@
 //! commit.rs
 //! tools::git::commit
 //!
-//! git-commit and git-amend handlers with Conventional Commit checks and identity resolution.
+//! commit-git-staged and amend-git-commit handlers with Conventional Commit checks and identity resolution.
 //! filesToStage commits through `commit --only` so already staged entries stay staged.
 //! A refused, failed, or cancelled commit leaves the index as it was, and a commit that exists is reported even when git did not finish.
 //! Git writes the index only after the branch moved and its hooks ran, so a run cut in between is completed here.
@@ -43,7 +43,7 @@ const ENDED_STATES: [(&str, &[&str]); 3] = [
 ];
 
 // 1. Commit tools -------------------------------------------------------------
-pub fn handle_git_commit(args: &Value) -> RawResult {
+pub fn handle_commit_git_staged(args: &Value) -> RawResult {
     let scope = match open_scope(args) {
         Ok(scope) => scope,
         Err(error) => return RawResult::error(error),
@@ -107,7 +107,7 @@ pub fn handle_git_commit(args: &Value) -> RawResult {
     )
 }
 // Amend the existing HEAD commit. A new message replaces the header; otherwise --no-edit reuses it.
-pub fn handle_git_amend(args: &Value) -> RawResult {
+pub fn handle_amend_git_commit(args: &Value) -> RawResult {
     let scope = match open_scope(args) {
         Ok(scope) => scope,
         Err(error) => return RawResult::error(error),
@@ -848,7 +848,7 @@ fn first_line(value: &str) -> &str {
 }
 #[cfg(test)]
 mod tests {
-    use super::super::handle_git_show;
+    use super::super::handle_show_git_revision;
     use super::super::repo::temp_repo;
     use super::super::scope::temp_repo_with_subfolder;
     use super::*;
@@ -954,7 +954,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("a.txt"), "x").unwrap();
-        let commit = handle_git_commit(&json!({
+        let commit = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: config identity",
             "filesToStage": [dir.join("a.txt").display().to_string()]
@@ -972,7 +972,7 @@ mod tests {
 
         // author 인자를 주면 author 와 committer 가 모두 그 신원이 된다.
         std::fs::write(dir.join("a.txt"), "y").unwrap();
-        let authored = handle_git_commit(&json!({
+        let authored = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: author arg identity",
             "filesToStage": [dir.join("a.txt").display().to_string()],
@@ -1020,9 +1020,9 @@ mod tests {
                 args["filesToStage"] = json!([file]);
             }
             let handler = if amend {
-                handle_git_amend
+                handle_amend_git_commit
             } else {
-                handle_git_commit
+                handle_commit_git_staged
             };
             let before = starts();
             let landed = handler(&args);
@@ -1124,7 +1124,8 @@ mod tests {
     #[ignore = "child process of a_commit_without_an_identity_runs_its_hook_once_in_every_state"]
     fn commit_state_child_run() {
         let path = std::env::var("RFM_GIT_CHILD_PATH").unwrap();
-        let landed = handle_git_commit(&json!({ "path": path, "message": "test: resolved" }));
+        let landed =
+            handle_commit_git_staged(&json!({ "path": path, "message": "test: resolved" }));
         assert!(!landed.is_error, "{landed:?}");
     }
     #[test]
@@ -1137,7 +1138,7 @@ mod tests {
             "messagePath": dir.join("message.txt").display().to_string(),
             "allowEmpty": true
         });
-        for handler in [handle_git_commit, handle_git_amend] {
+        for handler in [handle_commit_git_staged, handle_amend_git_commit] {
             let landed = handler(&args);
             assert!(!landed.is_error, "{landed:?}");
             let raw = run_git(&dir, &git_args(&["cat-file", "commit", "HEAD"])).unwrap();
@@ -1159,7 +1160,7 @@ mod tests {
         std::fs::write(dir.join("staged.txt"), "staged").unwrap();
         run_git(&dir, &git_args(&["add", "--", "staged.txt"])).unwrap();
         std::fs::write(dir.join("target.txt"), "target").unwrap();
-        let commit = handle_git_commit(&json!({
+        let commit = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: isolated commit",
             "filesToStage": ["target.txt"]
@@ -1185,7 +1186,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("base.txt"), "base").unwrap();
-        let base = handle_git_commit(&json!({
+        let base = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: base commit",
             "filesToStage": ["base.txt"]
@@ -1194,7 +1195,7 @@ mod tests {
         std::fs::write(dir.join("staged.txt"), "staged").unwrap();
         run_git(&dir, &git_args(&["add", "--", "staged.txt"])).unwrap();
         std::fs::write(dir.join("base.txt"), "amended").unwrap();
-        let amend = handle_git_amend(&json!({
+        let amend = handle_amend_git_commit(&json!({
             "path": dir.display().to_string(),
             "filesToStage": ["base.txt"]
         }));
@@ -1232,7 +1233,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        let amend = handle_git_amend(&json!({ "path": dir.display().to_string() }));
+        let amend = handle_amend_git_commit(&json!({ "path": dir.display().to_string() }));
         assert!(!amend.is_error, "{amend:?}");
         let dated = run_git(
             &dir,
@@ -1241,7 +1242,7 @@ mod tests {
         .unwrap();
         assert!(!dated.trim().starts_with("2000-01-01"), "{dated}");
 
-        // git-commit 의 amend 플래그 경로도 같은 시간 갱신 계약을 지켜야 한다.
+        // commit-git-staged 의 amend 플래그 경로도 같은 시간 갱신 계약을 지켜야 한다.
         run_git(
             &dir,
             &git_args(&[
@@ -1252,7 +1253,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        let commit = handle_git_commit(&json!({
+        let commit = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: amend via commit flag",
             "amend": true
@@ -1278,7 +1279,7 @@ mod tests {
     fn head_oid_subject_reads_oid_and_subject_in_one_show() {
         // rev-parse + show 이중 스폰을 show 1회로 합친 경로: oid 와 subject 모두 채워짐.
         let dir = temp_repo("rust-fs-mcp-headprobe");
-        let commit = handle_git_commit(&json!({
+        let commit = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: head probe subject",
             "allowEmpty": true
@@ -1335,7 +1336,9 @@ mod tests {
             (oid.clone(), "test: base".to_string())
         );
         assert!(head_commit_is_new(&dir, 0, false));
-        let show = handle_git_show(&json!({ "path": dir.display().to_string(), "object": "HEAD" }));
+        let show = handle_show_git_revision(
+            &json!({ "path": dir.display().to_string(), "object": "HEAD" }),
+        );
         let text = show.content[0]["text"].as_str().unwrap();
         assert!(text.starts_with(&format!("commit {oid}\nAuthor")), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1351,7 +1354,7 @@ mod tests {
             json!({ "path": path, "filesToStage": ["missing.txt"] }),
         ];
         for args in &cases {
-            let result = handle_git_amend(args);
+            let result = handle_amend_git_commit(args);
             assert!(result.is_error, "{args}");
             let text = result.content[0]["text"].as_str().unwrap_or_default();
             assert!(text.contains("no commits yet"), "{args}: {text}");
@@ -1366,7 +1369,7 @@ mod tests {
         }
         let sub = dir.join("s").display().to_string();
         let commit = |name: &str| {
-            handle_git_commit(
+            handle_commit_git_staged(
                 &json!({ "path": sub, "message": "test: sub", "filesToStage": [name] }),
             )
         };
@@ -1378,7 +1381,8 @@ mod tests {
 
         // amend 도 같은 기준
         std::fs::write(dir.join("s/a.txt"), "two\n").unwrap();
-        let amend = |name: &str| handle_git_amend(&json!({ "path": sub, "filesToStage": [name] }));
+        let amend =
+            |name: &str| handle_amend_git_commit(&json!({ "path": sub, "filesToStage": [name] }));
         assert!(amend("base.txt").is_error);
         assert!(!amend("a.txt").is_error);
         assert_eq!(committed_names(&dir), ["s/a.txt", "s/both.txt"]);
@@ -1419,10 +1423,10 @@ mod tests {
             let result = if amend {
                 let empty = git_args(&["commit", "-q", "--allow-empty", "-m", "test: top"]);
                 run_git(&dir, &empty).unwrap();
-                handle_git_amend(&args)
+                handle_amend_git_commit(&args)
             } else {
                 args["message"] = json!("test: whole");
-                handle_git_commit(&args)
+                handle_commit_git_staged(&args)
             };
             assert!(!result.is_error, "{turn}: {result:?}");
             assert_eq!(committed_names(&dir), files, "{turn}");
@@ -1435,7 +1439,7 @@ mod tests {
         for name in ["i.tsx", "[id].tsx"] {
             std::fs::write(dir.join(name), "x\n").unwrap();
         }
-        let commit = handle_git_commit(&json!({
+        let commit = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: route",
             "filesToStage": ["[id].tsx"]
@@ -1462,26 +1466,26 @@ mod tests {
         // 1. 메시지 거부
         for message in ["bad header", "nope: "] {
             let args = json!({ "path": path, "message": message, "filesToStage": files });
-            assert!(handle_git_commit(&args).is_error);
-            assert!(handle_git_amend(&args).is_error);
+            assert!(handle_commit_git_staged(&args).is_error);
+            assert!(handle_amend_git_commit(&args).is_error);
             assert_eq!(status(), before, "{message}");
         }
         // 2. 없는 파일
         let args =
             json!({ "path": path, "message": "test: x", "filesToStage": ["new.txt", "none.txt"] });
-        assert!(handle_git_commit(&args).is_error);
+        assert!(handle_commit_git_staged(&args).is_error);
         assert_eq!(status(), before);
 
         // 3. 훅 거부
         write_hook(&dir, "pre-commit", "exit 1");
         let mut args = json!({ "path": path, "message": "test: x", "filesToStage": files });
-        assert!(handle_git_commit(&args).is_error);
-        assert!(handle_git_amend(&args).is_error);
+        assert!(handle_commit_git_staged(&args).is_error);
+        assert!(handle_amend_git_commit(&args).is_error);
         assert_eq!(status(), before);
 
         // 4. 같은 목록의 정상 커밋
         args["noVerify"] = json!(true);
-        let commit = handle_git_commit(&args);
+        let commit = handle_commit_git_staged(&args);
         assert!(!commit.is_error, "{commit:?}");
         assert_eq!(
             committed_names(&dir),
@@ -1514,13 +1518,13 @@ mod tests {
         let mut args = json!({ "path": path, "message": "test: x", "filesToStage": ["."] });
         for renames in ["true", "copies"] {
             run_git(&dir, &git_args(&["config", "diff.renames", renames])).unwrap();
-            assert!(handle_git_commit(&args).is_error);
+            assert!(handle_commit_git_staged(&args).is_error);
             assert_eq!(index(), before, "commit {renames}");
-            assert!(handle_git_amend(&args).is_error);
+            assert!(handle_amend_git_commit(&args).is_error);
             assert_eq!(index(), before, "amend {renames}");
         }
         args["noVerify"] = json!(true);
-        let commit = handle_git_commit(&args);
+        let commit = handle_commit_git_staged(&args);
         assert!(!commit.is_error, "{commit:?}");
         assert_eq!(index().1, "");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1538,9 +1542,9 @@ mod tests {
             }
             let args = json!({ "path": path, "message": "test: many", "filesToStage": names });
             let result = if text == "one" {
-                handle_git_commit(&args)
+                handle_commit_git_staged(&args)
             } else {
-                handle_git_amend(&args)
+                handle_amend_git_commit(&args)
             };
             assert!(!result.is_error, "{result:?}");
             assert_eq!(committed_names(&dir).len(), 1500);
@@ -1556,7 +1560,7 @@ mod tests {
         let args = json!({
             "path": root, "messagePath": message.display().to_string(), "allowEmpty": true
         });
-        for handler in [handle_git_commit, handle_git_amend] {
+        for handler in [handle_commit_git_staged, handle_amend_git_commit] {
             let result = handler(&args);
             assert!(!result.is_error, "{result:?}");
             let subject = run_git(&dir, &git_args(&["show", "-s", "--format=%s", "HEAD"])).unwrap();
@@ -1580,7 +1584,7 @@ mod tests {
         let dir = temp_repo_with_subfolder("rust-fs-mcp-commit-hook");
         write_hook(&dir, "post-commit", "sleep 15 &");
         let started = std::time::Instant::now();
-        let commit = handle_git_commit(&json!({
+        let commit = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: hook",
             "allowEmpty": true
@@ -1624,7 +1628,7 @@ mod tests {
         // git 이 커밋을 기록한 뒤 인덱스 잠금 파일이 사라진 상태
         let script = "[ \"$1\" = committed ] && rm -f .git/index.lock\nexit 0";
         write_hook(&dir, "reference-transaction", script);
-        let commit = handle_git_commit(&json!({
+        let commit = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: index lost",
             "filesToStage": ["base.txt"]
@@ -1651,7 +1655,7 @@ mod tests {
         let script =
             "[ -f .git/moved ] && exit 1\n[ \"$1\" = committed ] && : > .git/moved\nexit 0";
         write_hook(&dir, "reference-transaction", script);
-        let commit = handle_git_commit(&json!({
+        let commit = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: late hook",
             "filesToStage": ["base.txt", "new.txt"]
@@ -1742,7 +1746,7 @@ mod tests {
         std::fs::write(dir.join("base.txt"), "two\n").unwrap();
         let script = "echo 'the repository has been updated elsewhere' >&2\nexit 1";
         write_hook(&dir, "pre-commit", script);
-        let commit = handle_git_commit(&json!({
+        let commit = handle_commit_git_staged(&json!({
             "path": dir.display().to_string(),
             "message": "test: refused",
             "filesToStage": ["base.txt"]

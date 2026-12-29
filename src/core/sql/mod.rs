@@ -1,7 +1,7 @@
 //! mod.rs
 //! core::sql::mod
 //!
-//! SQL database layer behind the mysql-query tool: password resolution and the MySQL wire client.
+//! SQL database layer behind the query-mysql-readonly tool: password resolution and the MySQL wire client.
 //! The client is split by domain; its public items stay reachable as core::sql::<item> through the re-exports.
 //!
 

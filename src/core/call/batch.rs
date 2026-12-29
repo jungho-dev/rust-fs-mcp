@@ -539,7 +539,7 @@ fn batch_response_within(
                     }
                     // 절단 안내문 계산용 값
                     if mode == CompressMode::Lossless
-                        && tool_name == "file-read"
+                        && tool_name == "read-whole-files"
                         && let Some(fields) = data.as_object_mut()
                     {
                         fields.remove("startLine");
@@ -626,15 +626,15 @@ const MIN_REASON_BYTES: usize = 64;
 const NOT_SHOWN: &str = " (not shown)";
 // 재실행 금지 대상
 const CHANGE_TOOLS: &[&str] = &[
-    "file-write",
-    "file-edit",
-    "file-edit-lines",
-    "file-replace",
-    "dir-create",
-    "path-copy",
-    "path-move",
-    "path-remove",
-    "download-to-file",
+    "write-file",
+    "replace-text-block",
+    "edit-lines-by-number",
+    "replace-pattern-in-files",
+    "create-folder",
+    "copy-path",
+    "move-path",
+    "delete-path-permanently",
+    "download-url-to-file",
 ];
 fn fit_crowded_batch(
     tool_name: &str,
@@ -934,12 +934,12 @@ fn shorten_success(tool_name: &str, item: &mut BatchItem, mode: CompressMode) {
 // None = 본문 유지
 fn success_note(tool_name: &str, data: &Value, text: &str) -> Option<String> {
     let mut note = match tool_name {
-        "file-edit" => match data["replacements"].as_u64()? {
+        "replace-text-block" => match data["replacements"].as_u64()? {
             1 => String::new(),
             count => format!("{count} replacements"),
         },
         // 이어지는 줄 편집의 기준
-        "file-edit-lines" => {
+        "edit-lines-by-number" => {
             let (start, end) = (data["start_line"].as_u64()?, data["end_line"].as_u64()?);
             let lines = if start == end {
                 format!("line {start}")
@@ -949,12 +949,12 @@ fn success_note(tool_name: &str, data: &Value, text: &str) -> Option<String> {
             let (action, total) = (data["action"].as_str()?, data["total_lines"].as_u64()?);
             format!("{action} {lines}, file now {total} lines")
         }
-        "file-write" => format!("{} bytes", data["bytes"].as_u64()?),
-        "path-remove" if data["removed"] == false => "already absent".to_string(),
-        "path-copy" if !data["skippedLinks"].is_null() => return None,
-        "dir-create" | "path-copy" | "path-move" | "path-remove" => String::new(),
-        "path-stat" if data["missing"] == true => "missing".to_string(),
-        "path-stat" => {
+        "write-file" => format!("{} bytes", data["bytes"].as_u64()?),
+        "delete-path-permanently" if data["removed"] == false => "already absent".to_string(),
+        "copy-path" if !data["skippedLinks"].is_null() => return None,
+        "create-folder" | "copy-path" | "move-path" | "delete-path-permanently" => String::new(),
+        "get-path-info" if data["missing"] == true => "missing".to_string(),
+        "get-path-info" => {
             let head = format!("{}: ", data["path"].as_str()?);
             return text.strip_prefix(&head).map(str::to_string);
         }
@@ -1051,7 +1051,7 @@ fn summarize_input(input: &Value) -> String {
         return pid.to_string();
     }
     // Truncate at 80 chars; the sink stops the serializer once the label is covered, so a
-    // large inline input (web-extract html) is never serialized in full.
+    // large inline input (convert-html-to-text html) is never serialized in full.
     const MAX_SUMMARY: usize = 80;
     let mut sink = LabelSink {
         bytes: Vec::with_capacity(LABEL_SINK_BYTES),
@@ -1100,9 +1100,9 @@ mod tests {
                 "\"\\\n".repeat(6_000)
             ))
         });
-        let response = create_batch_response("file-read", entries, true);
+        let response = create_batch_response("read-whole-files", entries, true);
         let envelope = crate::core::response::normalize_tool_result(
-            "file-read",
+            "read-whole-files",
             response,
             std::time::Duration::ZERO,
         );
@@ -1132,9 +1132,9 @@ mod tests {
             };
             RawResult::text(format!("{label}:\n{}", "x".repeat(size)))
         });
-        let response = create_batch_response("file-read", entries, true);
+        let response = create_batch_response("read-whole-files", entries, true);
         let envelope = crate::core::response::normalize_tool_result(
-            "file-read",
+            "read-whole-files",
             response,
             std::time::Duration::ZERO,
         );
@@ -1168,9 +1168,9 @@ mod tests {
                 json!({ "path": path, "bytes": body.len(), "lineCount": 9, "offset": offset }),
             )
         });
-        let response = batch_response_within("file-read", entries, true, budget, mode);
+        let response = batch_response_within("read-whole-files", entries, true, budget, mode);
         let envelope = normalize_within(
-            "file-read",
+            "read-whole-files",
             response,
             std::time::Duration::ZERO,
             budget,
@@ -1225,8 +1225,8 @@ mod tests {
                 json!({ "file_path": path, "replacements": 1, "bytes": 12_345, "eolMode": "lf" }),
             )
         });
-        let response = batch_response_within("file-edit", entries, false, 20_000, mode);
-        reply_text("file-edit", response, 20_000, mode)
+        let response = batch_response_within("replace-text-block", entries, false, 20_000, mode);
+        reply_text("replace-text-block", response, 20_000, mode)
     }
     // 예산 확인을 거친 배치 본문
     fn reply_text(tool: &str, response: RawResult, budget: usize, mode: CompressMode) -> String {
@@ -1282,7 +1282,10 @@ mod tests {
             for count in [70, 120, 1_000] {
                 for failed in [1, count / 2, count] {
                     let text = edit_reply(count, &[failed], mode);
-                    let summary = format!("file-edit: {}/{count} succeeded, 1 failed\n", count - 1);
+                    let summary = format!(
+                        "replace-text-block: {}/{count} succeeded, 1 failed\n",
+                        count - 1
+                    );
                     assert!(text.starts_with(&summary), "{text}");
                     let line = format!(
                         "- [{failed}] ERROR C:/work/project/src/file-{failed}.rs: Error: old_string was not found in C:\\work\\project\\src\\file-{failed}.rs\n"
@@ -1310,7 +1313,7 @@ mod tests {
         ] {
             let failed: Vec<usize> = (1..=count).collect();
             let text = edit_reply(count, &failed, mode);
-            let summary = format!("file-edit: 0/{count} succeeded, {count} failed\n");
+            let summary = format!("replace-text-block: 0/{count} succeeded, {count} failed\n");
             assert!(text.starts_with(&summary), "{text}");
             assert!(text.contains("old_string was not found"), "{text}");
             for index in failed {
@@ -1347,7 +1350,7 @@ mod tests {
             .collect();
         for mode in [CompressMode::Lossless, CompressMode::Off] {
             let (text, cut) = read_files(&files, &[0; 30], 20_000, mode);
-            assert!(cut && text.starts_with("file-read: 30/30 succeeded\n"));
+            assert!(cut && text.starts_with("read-whole-files: 30/30 succeeded\n"));
             // off는 봉투와 이스케이프 몫 제외
             let least = if mode == CompressMode::Off {
                 15_000
@@ -1376,11 +1379,11 @@ mod tests {
     fn change_tools_match_the_catalog() {
         // 배치 응답을 쓰지 않는 변경 도구
         let single = [
-            "git-add",
-            "git-commit",
-            "git-amend",
-            "redis-command",
-            "sqlite-query",
+            "stage-git-changes",
+            "commit-git-staged",
+            "amend-git-commit",
+            "run-redis-command",
+            "run-sqlite-sql",
         ];
         let catalog = crate::protocol::catalog::tool_catalog();
         let mut changing: Vec<&str> = catalog
@@ -1412,10 +1415,10 @@ mod tests {
             "x",
         ];
         let tools = [
-            "file-read",
-            "file-read-line-range",
-            "file-edit",
-            "fs-search",
+            "read-whole-files",
+            "read-file-lines",
+            "replace-text-block",
+            "search-file-contents",
         ];
         for round in 0..150 {
             let mode = [CompressMode::Lossless, CompressMode::Off][pick(2)];
@@ -1652,7 +1655,7 @@ mod tests {
     fn header_matching_summary_is_not_repeated() {
         let inputs = vec![json!({ "path": "C:/tmp/a.txt" })];
         let entries = run_batch(&inputs, |_| RawResult::text("C:\\tmp\\a.txt:\nbody"));
-        let response = create_batch_response("file-read", entries, true);
+        let response = create_batch_response("read-whole-files", entries, true);
         let text = response.content[0]["text"].as_str().unwrap();
         assert!(text.contains("- [1] OK\nC:\\tmp\\a.txt:\nbody"), "{text}");
     }
@@ -1666,7 +1669,7 @@ mod tests {
                 RawResult::text("success marker")
             }
         });
-        let response = create_batch_response("file-read", entries, true);
+        let response = create_batch_response("read-whole-files", entries, true);
         assert!(!response.is_error);
         let text = response.content[0]["text"].as_str().unwrap();
         assert!(text.bytes().filter(|byte| *byte == b'e').count() > 12_000);
@@ -1680,7 +1683,7 @@ mod tests {
             true
         );
         let envelope = crate::core::response::normalize_tool_result(
-            "file-read",
+            "read-whole-files",
             response,
             std::time::Duration::ZERO,
         );
@@ -1785,10 +1788,11 @@ mod tests {
                     json!({ "file_path": input["file_path"], "replacements": count, "bytes": 9, "eolMode": "raw" }),
                 )
             });
-            let response = batch_response_within("file-edit", entries, false, 20_000, mode);
-            reply_text("file-edit", response, 20_000, mode)
+            let response =
+                batch_response_within("replace-text-block", entries, false, 20_000, mode);
+            reply_text("replace-text-block", response, 20_000, mode)
         };
-        let expected = "file-edit: 5/6 succeeded, 1 failed\n\n- [1-3] OK C:/w/a.rs\n- [4] OK C:/w/b.rs: 3 replacements\n- [5] ERROR C:/w/a.rs: Error: old_string was not found closest text is line 7\n- [6] OK C:/w/a.rs";
+        let expected = "replace-text-block: 5/6 succeeded, 1 failed\n\n- [1-3] OK C:/w/a.rs\n- [4] OK C:/w/b.rs: 3 replacements\n- [5] ERROR C:/w/a.rs: Error: old_string was not found closest text is line 7\n- [6] OK C:/w/a.rs";
         for mode in [CompressMode::Lossless, CompressMode::Off] {
             assert_eq!(run(mode), expected, "{mode:?}");
         }
@@ -1796,57 +1800,61 @@ mod tests {
     #[test]
     fn success_notes_keep_what_the_caller_did_not_send() {
         let cases = [
-            ("file-edit", json!({ "replacements": 1 }), Some("")),
+            ("replace-text-block", json!({ "replacements": 1 }), Some("")),
             (
-                "file-edit",
+                "replace-text-block",
                 json!({ "replacements": 1, "encoding": "EUC-KR" }),
                 Some("EUC-KR"),
             ),
             (
-                "file-edit-lines",
+                "edit-lines-by-number",
                 json!({ "action": "replace", "start_line": 3, "end_line": 5, "total_lines": 40 }),
                 Some("replace lines 3-5, file now 40 lines"),
             ),
             (
-                "file-edit-lines",
+                "edit-lines-by-number",
                 json!({ "action": "delete", "start_line": 3, "end_line": 3, "total_lines": 2 }),
                 Some("delete line 3, file now 2 lines"),
             ),
             (
-                "file-write",
+                "write-file",
                 json!({ "bytes": 12, "mode": "rewrite" }),
                 Some("12 bytes"),
             ),
             (
-                "file-write",
+                "write-file",
                 json!({ "bytes": 8, "converted": "EUC-KR -> UTF-8, CRLF -> LF" }),
                 Some("8 bytes, EUC-KR -> UTF-8, CRLF -> LF"),
             ),
-            ("path-remove", json!({ "removed": true }), Some("")),
             (
-                "path-remove",
+                "delete-path-permanently",
+                json!({ "removed": true }),
+                Some(""),
+            ),
+            (
+                "delete-path-permanently",
                 json!({ "removed": false }),
                 Some("already absent"),
             ),
-            ("path-copy", json!({ "source": "a" }), Some("")),
+            ("copy-path", json!({ "source": "a" }), Some("")),
             (
-                "path-copy",
+                "copy-path",
                 json!({ "source": "a", "skippedLinks": 2 }),
                 None,
             ),
             (
-                "path-stat",
+                "get-path-info",
                 json!({ "path": "C:/a", "len": 5 }),
                 Some("5 bytes sha256=ab"),
             ),
             (
-                "path-stat",
+                "get-path-info",
                 json!({ "path": "C:/a", "missing": true }),
                 Some("missing"),
             ),
-            ("file-read", json!({ "bytes": 12 }), None),
+            ("read-whole-files", json!({ "bytes": 12 }), None),
             // 모르는 모양은 본문 유지
-            ("file-edit", json!({ "bytes": 12 }), None),
+            ("replace-text-block", json!({ "bytes": 12 }), None),
         ];
         for (tool, data, expected) in cases {
             let note = success_note(tool, &data, "C:/a: 5 bytes sha256=ab");
@@ -1872,13 +1880,17 @@ mod tests {
         let absent = json!({ "path": place, "removed": false });
         // (도구, 응답 필드, 짧은 문구)
         let singles = [
-            ("file-write", &written, "1 bytes"),
-            ("file-edit", &edited, ""),
-            ("file-edit-lines", &lines, "delete line 3, file now 2 lines"),
-            ("dir-create", &known, ""),
-            ("path-remove", &known, ""),
-            ("path-remove", &absent, "already absent"),
-            ("path-stat", &known, "8 bytes"),
+            ("write-file", &written, "1 bytes"),
+            ("replace-text-block", &edited, ""),
+            (
+                "edit-lines-by-number",
+                &lines,
+                "delete line 3, file now 2 lines",
+            ),
+            ("create-folder", &known, ""),
+            ("delete-path-permanently", &known, ""),
+            ("delete-path-permanently", &absent, "already absent"),
+            ("get-path-info", &known, "8 bytes"),
         ];
         for (tool, data, note) in singles {
             let key = if data["path"].is_null() {
@@ -1902,7 +1914,7 @@ mod tests {
 
         // 복사와 이동은 한쪽만 상대여도 양쪽 표시
         let moved = json!({ "source": "C:\\main\\a.txt", "destination": "C:\\main\\b.txt" });
-        for tool in ["path-copy", "path-move"] {
+        for tool in ["copy-path", "move-path"] {
             for (from, to) in [("a.txt", "b.txt"), ("C:/main/a.txt", "b.txt")] {
                 let input = json!({ "source": from, "destination": to });
                 let line = reply(tool, &input, &moved, CompressMode::Lossless);
@@ -1917,7 +1929,7 @@ mod tests {
 
         // off는 구조화 필드가 위치를 실음
         let input = json!({ "path": "fx/rel.txt" });
-        let line = reply("file-write", &input, &written, CompressMode::Off);
+        let line = reply("write-file", &input, &written, CompressMode::Off);
         assert_eq!(line, "- [1] OK fx/rel.txt: 1 bytes");
     }
     #[test]
@@ -1931,8 +1943,8 @@ mod tests {
                 )
             });
             let mode = CompressMode::Lossless;
-            let response = batch_response_within("file-read", entries, true, 4_096, mode);
-            reply_text("file-read", response, 4_096, mode)
+            let response = batch_response_within("read-whole-files", entries, true, 4_096, mode);
+            reply_text("read-whole-files", response, 4_096, mode)
         };
         assert!(read("한글\nx", 8).ends_with("한글\nx"));
         assert!(
@@ -1949,7 +1961,7 @@ mod tests {
         // compact 요약은 1항목 1라인이므로 본문 개행이 공백으로 접혀야 함.
         let items = vec![json!({ "path": "C:/tmp/a.txt" })];
         let results = run_batch(&items, |_| RawResult::text("first\nsecond\nthird"));
-        let response = create_batch_response("file-read", results, false);
+        let response = create_batch_response("read-whole-files", results, false);
         let text = response.content[0]["text"].as_str().unwrap();
         assert!(text.ends_with("C:/tmp/a.txt: first second third"), "{text}");
         assert_eq!(text.lines().count(), 3, "{text}");

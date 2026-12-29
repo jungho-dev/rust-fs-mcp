@@ -15,6 +15,6 @@ mod scope;
 mod snapshot;
 mod worktree;
 
-pub use commit::{handle_git_amend, handle_git_commit};
-pub use inspect::{handle_git_diff, handle_git_show};
-pub use worktree::{handle_git_add, handle_git_status};
+pub use commit::{handle_amend_git_commit, handle_commit_git_staged};
+pub use inspect::{handle_show_git_diff, handle_show_git_revision};
+pub use worktree::{handle_show_git_status, handle_stage_git_changes};

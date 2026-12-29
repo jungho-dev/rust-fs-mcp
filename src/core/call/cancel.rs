@@ -105,8 +105,8 @@ mod tests {
 
     #[test]
     fn cancel_flips_only_the_matching_request() {
-        let first = register_request(&json!(9_001), "fs-search");
-        let second = register_request(&json!("9001"), "fs-search");
+        let first = register_request(&json!(9_001), "search-file-contents");
+        let second = register_request(&json!("9001"), "search-file-contents");
         cancel_request(&json!(9_001));
         assert!(first.is_cancelled());
         assert!(!second.is_cancelled());
@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn finished_request_ignores_late_cancel() {
-        let registration = register_request(&json!("late-cancel"), "fs-search");
+        let registration = register_request(&json!("late-cancel"), "search-file-contents");
         let flag = registration.flag();
         drop(registration);
         cancel_request(&json!("late-cancel"));

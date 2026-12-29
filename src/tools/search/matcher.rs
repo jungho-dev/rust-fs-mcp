@@ -919,7 +919,7 @@ mod tests {
             (nested, "too deeply nested"),
         ] {
             let response = crate::tools::dispatch_tool_call(
-                "fs-search",
+                "search-file-contents",
                 Some(serde_json::json!({ "items": [{
                     "path": dir.display().to_string(),
                     "pattern": pattern

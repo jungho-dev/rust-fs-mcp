@@ -234,7 +234,7 @@ pub(super) fn open_scope(args: &Value) -> Result<GitScope, String> {
     let repository = locate_repo(args)?;
     if let Some(git_dir) = &repository.detached_git_dir {
         return Err(format!(
-            "Cannot open the git repository at {} for writing: its work tree {} does not lead back to {git_dir} (core.worktree or GIT_WORK_TREE points elsewhere); git-status, git-diff, and git-show can read it",
+            "Cannot open the git repository at {} for writing: its work tree {} does not lead back to {git_dir} (core.worktree or GIT_WORK_TREE points elsewhere); show-git-status, show-git-diff, and show-git-revision can read it",
             repository.folder.display(),
             repository.worktree.display()
         ));
@@ -427,7 +427,7 @@ fn name_tool_options(detail: &str) -> String {
         .filter(|line| !line.starts_with("hint: Disable this message with"))
         .map(|line| match line {
             "hint: Use -f if you really want to add them." => {
-                "hint: git-add with force: true adds them"
+                "hint: stage-git-changes with force: true adds them"
             }
             _ => line,
         })

@@ -1,7 +1,7 @@
 //! mod.rs
 //! core::redis::mod
 //!
-//! RESP2 client for redis-command: argv encoding, bounded reply parsing, and one TCP connection per configured target.
+//! RESP2 client for run-redis-command: argv encoding, bounded reply parsing, and one TCP connection per configured target.
 //!
 
 mod connection;

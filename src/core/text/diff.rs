@@ -1,7 +1,7 @@
 //! diff.rs
 //! core::text::diff
 //!
-//! Shared unified-diff engine (similar) behind file-diff, dryRun previews, and file-replace.
+//! Shared unified-diff engine (similar) behind compare-two-files, dryRun previews, and replace-pattern-in-files.
 //! Only LF ends a line; CRLF compares as LF so an EOL-only difference never floods every hunk, and eolChanged reports it instead.
 //! The context radius is clamped to MAX_DIFF_CONTEXT so similar's hunk grouping cannot overflow.
 //!
@@ -244,7 +244,7 @@ fn render_changes(
     }
     (summary, gaps_match)
 }
-// 2b. Span-driven diff (file-replace large files) -----------------------------
+// 2b. Span-driven diff (replace-pattern-in-files large files) -----------------
 // Edits are sorted non-overlapping spans mapping old bytes to replacement bytes in new.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DiffEditSpan {

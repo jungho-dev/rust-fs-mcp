@@ -1,7 +1,7 @@
 //! read.rs
 //! tools::fs::read
 //!
-//! file-read handler: text windows, legacy encodings, directories, images, binaries, and isUrl reads.
+//! read-whole-files handler: text windows, legacy encodings, directories, images, binaries, and isUrl reads.
 //! An isUrl PDF gives the text of its pages (tools::web::pdf); a response without readable text
 //! (non-2xx, challenge, other binary, empty) is an error.
 //!
@@ -52,7 +52,7 @@ enum SliceRead {
     NonAscii,
 }
 // 1. File read tool -----------------------------------------------------------
-pub fn handle_file_read(args: &Value) -> RawResult {
+pub fn handle_read_whole_files(args: &Value) -> RawResult {
     let allow_missing = bool_field(args, "allowMissing", false);
     let items = read_items(args);
     if items.is_empty() {
@@ -64,7 +64,7 @@ pub fn handle_file_read(args: &Value) -> RawResult {
         read_item(item, allow_missing)
     });
     fit_image_budget(&mut results);
-    create_batch_response("file-read", results, true)
+    create_batch_response("read-whole-files", results, true)
 }
 // 이미지 합계가 상한을 넘으면 큰 이미지부터 2000px WebP 로 줄인다 (한 줄 초과 시 클라이언트가 연결을 끊음)
 fn fit_image_budget(results: &mut [BatchItem]) {
@@ -606,11 +606,11 @@ fn url_page_problem(page: &FetchedPage) -> Option<String> {
         }
         text.push_str(match (page.status, page.challenge) {
             (_, Some(_)) => {
-                "\nHint: retry with web-fetch, which also tries alternate sources."
+                "\nHint: retry with fetch-page-text, which also tries alternate sources."
             }
             (401, None) => "\nHint: the resource requires authentication.",
             (403 | 429 | 503, None) => {
-                "\nHint: likely a bot filter or rate limit; retry with web-fetch, which also tries alternate sources."
+                "\nHint: likely a bot filter or rate limit; retry with fetch-page-text, which also tries alternate sources."
             }
             _ => "",
         });
@@ -636,13 +636,13 @@ fn url_page_problem(page: &FetchedPage) -> Option<String> {
     }
     if let Some(kind) = binary {
         return Some(format!(
-            "{origin} is {kind} ({} bytes, {}), not text; save it with download-to-file, then open it with file-read",
+            "{origin} is {kind} ({} bytes, {}), not text; save it with download-url-to-file, then open it with read-whole-files",
             page.body.len(),
             page.content_type
         ));
     }
     page.body_text().trim().is_empty().then(|| {
-        format!("{origin} has nothing to read: the body is empty; check the URL, or retry with web-fetch and another userAgent")
+        format!("{origin} has nothing to read: the body is empty; check the URL, or retry with fetch-page-text and another userAgent")
     })
 }
 fn read_directory(path: &Path) -> RawResult {
@@ -1043,7 +1043,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("rust-fs-mcp-missing-probe.txt");
-        let result = handle_file_read(&json!({
+        let result = handle_read_whole_files(&json!({
             "items": [{ "path": missing.display().to_string(), "allowMissing": true }]
         }));
         assert!(!result.is_error, "{result:?}");
@@ -1055,7 +1055,7 @@ mod tests {
         });
 
         // isUrl 항목 경로 (SSRF guard 포함)
-        let result = handle_file_read(&json!({ "items": [{ "path": url, "isUrl": true }] }));
+        let result = handle_read_whole_files(&json!({ "items": [{ "path": url, "isUrl": true }] }));
         server.join().unwrap();
         assert!(!result.is_error, "{result:?}");
         let text = serde_json::to_string(&result.content).unwrap();
@@ -1087,7 +1087,7 @@ mod tests {
                 "503 Service Unavailable",
                 "text/plain",
                 "busy",
-                &["HTTP 503", "web-fetch", "busy"],
+                &["HTTP 503", "fetch-page-text", "busy"],
             ),
             (
                 "401 Unauthorized",
@@ -1108,20 +1108,20 @@ mod tests {
                 &[
                     "HTTP 200",
                     &pdf_size,
-                    "save it with download-to-file, then open it with file-read (text not read here: ",
+                    "save it with download-url-to-file, then open it with read-whole-files (text not read here: ",
                 ],
             ),
             (
                 "200 OK",
                 "application/octet-stream",
                 "MZ\0\u{1}\0",
-                &["is binary data (5 bytes", "download-to-file"],
+                &["is binary data (5 bytes", "download-url-to-file"],
             ),
             (
                 "200 OK",
                 "text/html",
                 " \n",
-                &["HTTP 200", "the body is empty", "web-fetch"],
+                &["HTTP 200", "the body is empty", "fetch-page-text"],
             ),
         ];
         for (status, content_type, body, expected) in cases {
@@ -1206,7 +1206,7 @@ mod tests {
         let text = result.content[0]["text"].as_str().unwrap();
         assert!(result.is_error, "{text}");
         assert!(
-            text.contains("Blocked by: ") && text.contains("web-fetch"),
+            text.contains("Blocked by: ") && text.contains("fetch-page-text"),
             "{text}"
         );
     }

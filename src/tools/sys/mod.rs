@@ -1,9 +1,9 @@
 //! mod.rs
 //! tools::sys::mod
 //!
-//! System tool domain: the proc-list handler over the in-process Windows process table.
+//! System tool domain: the list-processes handler over the in-process Windows process table.
 //!
 
 mod proc;
 
-pub use proc::handle_proc_list;
+pub use proc::handle_list_processes;

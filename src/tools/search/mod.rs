@@ -1,13 +1,15 @@
 //! mod.rs
 //! tools::search::mod
 //!
-//! Content regex search tool: fs-search.
+//! Content regex search tool: search-file-contents.
 //! In-process engine built on ripgrep's own libraries (grep-searcher + ignore rules,
 //! path-ordered parallel walk): removes the ~16ms per-search rg spawn and the PATH dependency while keeping
 //! the rg-compatible contract (default excludes, filePattern globs, context lines,
 //! maxResults match cap, timeout, literal fallback, "path / N:line" output shape).
+//! A heading is ./ plus the path below the searched folder, in the separator style of the request;
+//! a searched file has none, because the reply's item line already names it.
 //! Submodules: matcher (regex engines, smart-case), walk (parallel walk, sinks, budgets),
-//! find (path-find, fd-style name and metadata filters), passed (what a path-find walk skipped), ast (ast-grep CLI rewrite edits for file-replace mode "ast").
+//! find (find-paths-by-attributes, fd-style name and metadata filters), passed (what a find-paths-by-attributes walk skipped), ast (ast-grep CLI rewrite edits for replace-pattern-in-files mode "ast").
 //! A fancy-regex item runs whole in a kill-able worker process (core::isolate), killed at timeout_ms + 1 s;
 //! a counted-repetition item moves there when it meets a line past 256 KB.
 //! Whatever a call leaves out or reads differently is named in one line above the matches.
@@ -23,7 +25,7 @@ mod tests;
 mod walk;
 
 pub(crate) use ast::{AstEdit, AstRewriteSpec, collect_ast_edits};
-pub use find::handle_path_find;
+pub use find::handle_find_paths_by_attributes;
 
 use crate::core::batch::{BatchItem, SEARCH_PLAN, create_batch_response, run_batch_parallel};
 use crate::core::config::describe_nearby;
@@ -88,7 +90,7 @@ struct SearchSession {
 }
 
 // 1. Search tool --------------------------------------------------------------
-pub fn handle_fs_search(args: &Value) -> RawResult {
+pub fn handle_search_file_contents(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -97,7 +99,7 @@ pub fn handle_fs_search(args: &Value) -> RawResult {
 
     let mut results = run_batch_parallel(items, SEARCH_PLAN, regex_item);
     share_output(&mut results, max_output_bytes() * 4 / 5);
-    create_batch_response("fs-search", results, true)
+    create_batch_response("search-file-contents", results, true)
 }
 // 묶음 예산 분배: 작은 항목은 온전히, 큰 항목은 균등 절단 뒤 안내 교체
 fn share_output(results: &mut [BatchItem], budget: usize) {
@@ -240,7 +242,7 @@ fn search_item(item: &Value, byte_budget: usize, isolates: bool) -> RawResult {
     prepared.spec.hands_over = false;
     match finish_search(&prepared) {
         Ok(Some(search)) => render_session(search),
-        Ok(None) => RawResult::error("fs-search could not run in-process"),
+        Ok(None) => RawResult::error("search-file-contents could not run in-process"),
         Err(error) => RawResult::error(error),
     }
 }
@@ -455,6 +457,7 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
         encoding,
         root,
         count_only: false,
+        slash_headings: cfg!(windows) && !path.contains('\\'),
     };
     let mut parse_error = None;
     let (matcher, backend) = if opts.literal {
@@ -776,17 +779,17 @@ fn isolated_search(
     byte_budget: usize,
     timeout_ms: u64,
 ) -> Result<RawResult, WorkerError> {
-    let job = json!({ "op": "fs-search", "item": item, "byteBudget": byte_budget });
+    let job = json!({ "op": "search-file-contents", "item": item, "byteBudget": byte_budget });
     let kill_after = Duration::from_millis(timeout_ms.saturating_add(WORKER_GRACE_MS));
     let mut reply = run_in_worker(&job, kill_after)?;
     let Some(Value::Array(content)) = reply.get_mut("content").map(Value::take) else {
         return Err(WorkerError::Protocol(
-            "fs-search reply has no content array".to_string(),
+            "search-file-contents reply has no content array".to_string(),
         ));
     };
     let Some(is_error) = reply["isError"].as_bool() else {
         return Err(WorkerError::Protocol(
-            "fs-search reply has no isError flag".to_string(),
+            "search-file-contents reply has no isError flag".to_string(),
         ));
     };
     let mut structured = reply.get_mut("structured").map(Value::take);
@@ -807,10 +810,10 @@ fn isolated_search(
 fn describe_worker_error(error: &WorkerError, timeout_ms: u64, is_fancy: bool) -> String {
     match error {
         WorkerError::TimedOut(killed_after) if !is_fancy => format!(
-            "fs-search stopped: the counted repetition in the pattern was too slow on a very long line to stop at timeout_ms {timeout_ms} ms, so its isolated worker was killed after {} ms and no partial results exist; lower the repetition count or skip the file with excludePatterns",
+            "search-file-contents stopped: the counted repetition in the pattern was too slow on a very long line to stop at timeout_ms {timeout_ms} ms, so its isolated worker was killed after {} ms and no partial results exist; lower the repetition count or skip the file with excludePatterns",
             killed_after.as_millis()
         ),
-        other if !is_fancy => format!("fs-search failed: {other}"),
+        other if !is_fancy => format!("search-file-contents failed: {other}"),
         WorkerError::TimedOut(killed_after) => format!(
             "fancy-regex search stopped: the backtracking engine could not stop at timeout_ms {timeout_ms} ms, so its isolated worker was killed after {} ms and no partial results exist; simplify the look-around or narrow the path",
             killed_after.as_millis()
@@ -824,7 +827,7 @@ pub fn run_isolated_search(job: &Value) -> Result<Value, String> {
         .as_u64()
         .and_then(|budget| usize::try_from(budget).ok())
     else {
-        return Err("fs-search job needs a byteBudget".to_string());
+        return Err("search-file-contents job needs a byteBudget".to_string());
     };
     let result = search_item(&job["item"], byte_budget, false);
     Ok(json!({
@@ -852,7 +855,7 @@ fn read_pattern(item: &Value) -> Result<String, String> {
         && (item.get("start_line").is_some() || item.get("line_count").is_some())
     {
         return Err(
-            "pattern is required; fs-search matches regex content — for start_line/line_count reads use file-read-line-range"
+            "pattern is required; search-file-contents matches regex content — for start_line/line_count reads use read-file-lines"
                 .to_string(),
         );
     }
@@ -879,7 +882,7 @@ mod worker_tests {
     fn huge_timeout_ms_does_not_overflow_the_deadline() {
         let dir = fixture_dir("rust-fs-mcp-search-huge-timeout");
         for pattern in ["foo", "foo(?=bar)"] {
-            let result = handle_fs_search(&json!({ "items": [{
+            let result = handle_search_file_contents(&json!({ "items": [{
                 "path": dir.display().to_string(),
                 "pattern": pattern,
                 "timeout_ms": u64::MAX
@@ -945,7 +948,7 @@ mod worker_tests {
         for (pattern, line, position) in [(r"(?<=x)a)|(b", 1, 7), (r"(a)\1)|(b", 4, 5)] {
             for word_match in [false, true] {
                 let response = crate::tools::dispatch_tool_call(
-                    "fs-search",
+                    "search-file-contents",
                     Some(json!({ "items": [{
                         "path": path,
                         "pattern": pattern,

@@ -1,7 +1,7 @@
 //! passed.rs
 //! tools::search::passed
 //!
-//! The path-find walk filter and its record of the entries a walk passed over.
+//! The find-paths-by-attributes walk filter and its record of the entries a walk passed over.
 //! Hidden and default-excluded entries are judged here, before they are listed, so an empty result
 //! knows what was skipped and a second look can open only the recorded entries.
 //!

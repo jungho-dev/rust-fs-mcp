@@ -1,7 +1,7 @@
 //! proc.rs
 //! tools::sys::proc
 //!
-//! proc-list handler: reads the process table in-process through wtsapi32, with no child process.
+//! list-processes handler: reads the process table in-process through wtsapi32, with no child process.
 //! WTS names every process, session, and working set without opening them, elevated or not.
 //! Its working set is 32-bit, so each returned row is read again at full width where the OS permits.
 //! The first text line says how many of the matching processes are listed, and why some are not.
@@ -22,10 +22,10 @@ struct TaskRow {
 }
 
 // 1. Process list -------------------------------------------------------------
-pub fn handle_proc_list(args: &Value) -> RawResult {
+pub fn handle_list_processes(args: &Value) -> RawResult {
     // 1. Windows 전용
     if !cfg!(windows) {
-        return RawResult::error("proc-list is only available on Windows");
+        return RawResult::error("list-processes is only available on Windows");
     }
 
     // 2. 인자 검증
@@ -52,7 +52,7 @@ pub fn handle_proc_list(args: &Value) -> RawResult {
     // 3. 프로세스 표
     let rows = match process_table::list_processes() {
         Ok(rows) => rows,
-        Err(error) => return RawResult::error(format!("proc-list: {error}")),
+        Err(error) => return RawResult::error(format!("list-processes: {error}")),
     };
 
     // 4. 이름·PID 필터 (AND)
@@ -424,13 +424,13 @@ mod tests {
     #[test]
     fn max_results_out_of_range_is_rejected() {
         for limit in [0, 2001] {
-            let result = handle_proc_list(&json!({ "maxResults": limit }));
+            let result = handle_list_processes(&json!({ "maxResults": limit }));
             assert!(result.is_error);
             let text = result.content[0]["text"].as_str().unwrap();
             let expected = if cfg!(windows) {
                 "maxResults must be between 1 and 2000"
             } else {
-                "proc-list is only available on Windows"
+                "list-processes is only available on Windows"
             };
             assert!(text.contains(expected), "{text}");
         }
@@ -490,7 +490,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn reply_text_says_when_more_processes_match() {
-        let result = handle_proc_list(&json!({ "maxResults": 2 }));
+        let result = handle_list_processes(&json!({ "maxResults": 2 }));
         let text = result.content[0]["text"].as_str().unwrap().to_string();
         let structured = result.structured.unwrap();
         assert_eq!(structured["truncated"], true);
@@ -503,7 +503,7 @@ mod tests {
     fn process_table_finds_the_current_test_process() {
         let exe = std::env::current_exe().unwrap();
         let exe_name = exe.file_name().unwrap().to_string_lossy().into_owned();
-        let result = handle_proc_list(&json!({ "pids": [std::process::id()] }));
+        let result = handle_list_processes(&json!({ "pids": [std::process::id()] }));
         assert!(!result.is_error, "{:?}", result.content);
         let structured = result.structured.unwrap();
         assert_eq!(structured["count"], 1);
@@ -513,17 +513,17 @@ mod tests {
         assert!(structured["processes"][0]["memKb"].as_u64().unwrap() > 0);
         // 이름 글롭과 AND
         let stem = exe_name.strip_suffix(".exe").unwrap().to_uppercase();
-        let both = handle_proc_list(&json!({ "name": stem, "pids": [std::process::id()] }));
+        let both = handle_list_processes(&json!({ "name": stem, "pids": [std::process::id()] }));
         assert_eq!(both.structured.unwrap()["count"], 1);
-        let none = handle_proc_list(&json!({ "name": "node", "pids": [std::process::id()] }));
+        let none = handle_list_processes(&json!({ "name": "node", "pids": [std::process::id()] }));
         let none_text = none.content[0]["text"].as_str().unwrap().to_string();
         assert_eq!(none.structured.unwrap()["count"], 0);
         assert!(none_text.ends_with("0 processes"), "{none_text}");
         // 빈 이름과 이름 일부
-        let blank = handle_proc_list(&json!({ "name": "", "pids": [std::process::id()] }));
+        let blank = handle_list_processes(&json!({ "name": "", "pids": [std::process::id()] }));
         assert_eq!(blank.structured.unwrap()["count"], 1);
         let part = &exe_name[..exe_name.len() - 6];
-        let partial = handle_proc_list(&json!({ "name": part, "pids": [std::process::id()] }));
+        let partial = handle_list_processes(&json!({ "name": part, "pids": [std::process::id()] }));
         let hint = format!(
             "\n0 processes; name matches the whole image name, and these contain it: {exe_name} (send *{part}* for a part)"
         );
@@ -560,7 +560,7 @@ mod tests {
         ] {
             let last = errors[unread];
             PLANTED_ERRORS.set(errors);
-            let result = handle_proc_list(&json!({ "pids": [std::process::id()] }));
+            let result = handle_list_processes(&json!({ "pids": [std::process::id()] }));
             assert_eq!(PLANTED_ERRORS.take().len(), unread);
             assert_eq!(result.is_error, !answers, "{result:?}");
             let text = result.content[0]["text"].as_str().unwrap();
@@ -618,7 +618,7 @@ mod tests {
                     std::ptr::read_volatile(view.cast::<u8>().add(offset));
                 }
             }
-            let result = handle_proc_list(&json!({ "pids": [std::process::id()] }));
+            let result = handle_list_processes(&json!({ "pids": [std::process::id()] }));
             for view in &views {
                 UnmapViewOfFile(*view);
             }

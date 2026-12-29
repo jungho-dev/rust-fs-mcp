@@ -1,7 +1,7 @@
 //! mod.rs
 //! core::web::search::mod
 //!
-//! Search-engine backends for web-search. Auto asks Google Programmable Search, DuckDuckGo HTML,
+//! Search-engine backends for search-web. Auto asks Google Programmable Search, DuckDuckGo HTML,
 //! Yandex, and Seznam in turn until one has hits; none needs a key. Every request of one search
 //! shares one deadline, split evenly over the engines still to come.
 //! Auto rests an engine that refused and a Google whose every id failed (REFUSAL_PAUSE), unless each
@@ -84,6 +84,12 @@ pub struct SearchOutcome {
     pub hits: Vec<SearchHit>,
     // 결과를 못 낸 다른 엔진과 사유 (Auto)
     pub failures: Vec<String>,
+}
+#[derive(Debug)]
+pub struct SearchFailure {
+    pub failures: Vec<String>,
+    // 이번 검색이나 휴지 기록에서 연결하지 못한 다른 엔진
+    pub unreachable: Vec<&'static str>,
 }
 #[derive(Clone)]
 struct CseToken {
@@ -172,7 +178,8 @@ pub fn web_search(
     lang: &str,
     engine: SearchEngine,
     opts: &FetchOptions,
-) -> Result<SearchOutcome, Vec<String>> {
+) -> Result<SearchOutcome, SearchFailure> {
+    // 1. 요청 조건
     let backends = BACKENDS.get_or_init(|| SearchBackends {
         google_url: GOOGLE_CSE_URL.to_string(),
         duckduckgo_url: DUCKDUCKGO_URL.to_string(),
@@ -190,7 +197,16 @@ pub fn web_search(
         opts,
         deadline: Instant::now().checked_add(Duration::from_millis(opts.timeout_ms)),
     };
-    run_search(backends, engine, request)
+
+    // 2. 검색 (실패면 연결하지 못한 엔진을 함께)
+    let failures = match run_search(backends, engine, request) {
+        Ok(outcome) => return Ok(outcome),
+        Err(failures) => failures,
+    };
+    Err(SearchFailure {
+        unreachable: list_unreachable(backends, engine, &failures),
+        failures,
+    })
 }
 // Hits of the first engine that has any; "no results" only when an engine said so itself.
 fn run_search(
@@ -365,6 +381,39 @@ fn record_attempt(
     }
     let failure = failure.clone();
     pauses.insert(engine, EnginePause { until, failure });
+}
+
+// 이번 사유나 휴지 기록에서 연결하지 못한 엔진 (이름으로 부른 엔진은 제외)
+fn list_unreachable(
+    backends: &SearchBackends,
+    asked: SearchEngine,
+    failures: &[String],
+) -> Vec<&'static str> {
+    // 1. 휴지 기록
+    let now = Instant::now();
+    let pauses = backends
+        .pauses
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    // 2. 연결하지 못한 엔진
+    let mut labels = Vec::new();
+    for engine in AUTO_ORDER {
+        // 2-1. 이번 검색의 실패 사유
+        let label = engine.label();
+        let own_note = failures.iter().find(|note| note.starts_with(label));
+        let failed_now = own_note
+            .is_some_and(|note| EngineFailure::from(note.clone()).kind == FailureKind::Unreachable);
+
+        // 2-2. 기억 중인 연결 실패
+        let resting = pauses.get(&engine).is_some_and(|pause| {
+            pause.until > now && pause.failure.kind == FailureKind::Unreachable
+        });
+        if engine != asked && (failed_now || resting) {
+            labels.push(label);
+        }
+    }
+    labels
 }
 
 // 3. Shared helpers -----------------------------------------------------------
@@ -1058,6 +1107,24 @@ mod tests {
             "{:?}",
             outcome.failures
         );
+    }
+    // 2. 연결하지 못한 엔진 ---------------------------------------------------
+    #[test]
+    fn unreachable_engines_come_from_this_search_and_the_rest_memory() {
+        // 1. 기록 없음
+        let mut engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+        engines.disconnect(SearchEngine::DuckDuckGo);
+        assert!(list_unreachable(&engines.backends, SearchEngine::Google, &[]).is_empty());
+
+        // 2. 이번 검색의 사유 (거부한 엔진은 제외)
+        let failures = engines.search(SearchEngine::Auto).unwrap_err();
+        let listed = list_unreachable(&engines.backends, SearchEngine::Auto, &failures);
+        assert_eq!(listed, ["DuckDuckGo"]);
+
+        // 3. 다음 호출의 휴지 기록
+        let listed = list_unreachable(&engines.backends, SearchEngine::Google, &[]);
+        assert_eq!(listed, ["DuckDuckGo"]);
+        assert!(list_unreachable(&engines.backends, SearchEngine::DuckDuckGo, &[]).is_empty());
     }
     #[test]
     fn no_results_needs_an_engine_that_said_so() {

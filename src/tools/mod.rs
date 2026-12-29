@@ -25,21 +25,24 @@ use crate::core::args_ref::resolve_tool_args;
 use crate::core::response::{RawResult, normalize_tool_result};
 use crate::tools::args::arg_shape::absorb_arg_shape;
 use crate::tools::fs::{
-    handle_dir_create, handle_dir_list, handle_file_diff, handle_file_edit, handle_file_edit_lines,
-    handle_file_read, handle_file_read_line_range, handle_file_replace, handle_file_write,
-    handle_path_copy, handle_path_move, handle_path_remove, handle_path_stat,
+    handle_compare_two_files, handle_copy_path, handle_create_folder,
+    handle_delete_path_permanently, handle_edit_lines_by_number, handle_get_path_info,
+    handle_move_path, handle_read_file_lines, handle_read_whole_files,
+    handle_replace_pattern_in_files, handle_replace_text_block, handle_show_folder_tree,
+    handle_write_file,
 };
 use crate::tools::git::{
-    handle_git_add, handle_git_amend, handle_git_commit, handle_git_diff, handle_git_show,
-    handle_git_status,
+    handle_amend_git_commit, handle_commit_git_staged, handle_show_git_diff,
+    handle_show_git_revision, handle_show_git_status, handle_stage_git_changes,
 };
-use crate::tools::redis::handle_redis_command;
-use crate::tools::search::{handle_fs_search, handle_path_find};
-use crate::tools::sql::handle_mysql_query;
-use crate::tools::sqlite::handle_sqlite_query;
-use crate::tools::sys::handle_proc_list;
+use crate::tools::redis::handle_run_redis_command;
+use crate::tools::search::{handle_find_paths_by_attributes, handle_search_file_contents};
+use crate::tools::sql::handle_query_mysql_readonly;
+use crate::tools::sqlite::handle_run_sqlite_sql;
+use crate::tools::sys::handle_list_processes;
 use crate::tools::web::{
-    handle_download_to_file, handle_web_extract, handle_web_fetch, handle_web_search,
+    handle_convert_html_to_text, handle_download_url_to_file, handle_fetch_page_text,
+    handle_search_web,
 };
 use serde_json::Value;
 use std::time::Instant;
@@ -56,35 +59,35 @@ pub fn dispatch_tool_call(tool_name: &str, args: Option<Value>) -> Value {
 }
 fn dispatch_resolved(tool_name: &str, args: &Value) -> RawResult {
     match tool_name {
-        "file-read" => handle_file_read(args),
-        "file-read-line-range" => handle_file_read_line_range(args),
-        "file-write" => handle_file_write(args),
-        "dir-create" => handle_dir_create(args),
-        "dir-list" => handle_dir_list(args),
-        "path-copy" => handle_path_copy(args),
-        "path-move" => handle_path_move(args),
-        "path-remove" => handle_path_remove(args),
-        "fs-search" => handle_fs_search(args),
-        "path-find" => handle_path_find(args),
-        "path-stat" => handle_path_stat(args),
-        "file-edit" => handle_file_edit(args),
-        "file-edit-lines" => handle_file_edit_lines(args),
-        "file-replace" => handle_file_replace(args),
-        "file-diff" => handle_file_diff(args),
-        "git-add" => handle_git_add(args),
-        "git-amend" => handle_git_amend(args),
-        "git-commit" => handle_git_commit(args),
-        "git-diff" => handle_git_diff(args),
-        "git-show" => handle_git_show(args),
-        "git-status" => handle_git_status(args),
-        "web-search" => handle_web_search(args),
-        "web-fetch" => handle_web_fetch(args),
-        "web-extract" => handle_web_extract(args),
-        "download-to-file" => handle_download_to_file(args),
-        "mysql-query" => handle_mysql_query(args),
-        "redis-command" => handle_redis_command(args),
-        "sqlite-query" => handle_sqlite_query(args),
-        "proc-list" => handle_proc_list(args),
+        "read-whole-files" => handle_read_whole_files(args),
+        "read-file-lines" => handle_read_file_lines(args),
+        "write-file" => handle_write_file(args),
+        "create-folder" => handle_create_folder(args),
+        "show-folder-tree" => handle_show_folder_tree(args),
+        "copy-path" => handle_copy_path(args),
+        "move-path" => handle_move_path(args),
+        "delete-path-permanently" => handle_delete_path_permanently(args),
+        "search-file-contents" => handle_search_file_contents(args),
+        "find-paths-by-attributes" => handle_find_paths_by_attributes(args),
+        "get-path-info" => handle_get_path_info(args),
+        "replace-text-block" => handle_replace_text_block(args),
+        "edit-lines-by-number" => handle_edit_lines_by_number(args),
+        "replace-pattern-in-files" => handle_replace_pattern_in_files(args),
+        "compare-two-files" => handle_compare_two_files(args),
+        "stage-git-changes" => handle_stage_git_changes(args),
+        "amend-git-commit" => handle_amend_git_commit(args),
+        "commit-git-staged" => handle_commit_git_staged(args),
+        "show-git-diff" => handle_show_git_diff(args),
+        "show-git-revision" => handle_show_git_revision(args),
+        "show-git-status" => handle_show_git_status(args),
+        "search-web" => handle_search_web(args),
+        "fetch-page-text" => handle_fetch_page_text(args),
+        "convert-html-to-text" => handle_convert_html_to_text(args),
+        "download-url-to-file" => handle_download_url_to_file(args),
+        "query-mysql-readonly" => handle_query_mysql_readonly(args),
+        "run-redis-command" => handle_run_redis_command(args),
+        "run-sqlite-sql" => handle_run_sqlite_sql(args),
+        "list-processes" => handle_list_processes(args),
         _ => RawResult::error(format!("Unknown tool: {tool_name}")),
     }
 }

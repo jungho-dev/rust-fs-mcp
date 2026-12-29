@@ -1,8 +1,8 @@
 //! mod.rs
 //! tools::web::mod
 //!
-//! Web tier handlers: web-search (Google, DuckDuckGo, Yandex, Seznam), web-fetch (native HTTPS),
-//! web-extract (offline HTML -> text/markdown/links/readability), and download-to-file.
+//! Web tier handlers: search-web (Google, DuckDuckGo, Yandex, Seznam), fetch-page-text (native HTTPS),
+//! convert-html-to-text (offline HTML -> text/markdown/links/readability), and download-url-to-file.
 //! All URL paths go through the core::web SSRF boundary, body-size cap, and sandboxed writes.
 //!
 
@@ -12,13 +12,13 @@ mod fetch;
 mod pdf;
 mod search;
 
-pub use download::handle_download_to_file;
-pub use extract::handle_web_extract;
-pub use fetch::handle_web_fetch;
+pub use download::handle_download_url_to_file;
+pub use extract::handle_convert_html_to_text;
+pub use fetch::handle_fetch_page_text;
 #[cfg(test)]
 pub(crate) use pdf::two_page_pdf;
 pub(crate) use pdf::{is_pdf, read_pdf_pages};
-pub use search::handle_web_search;
+pub use search::handle_search_web;
 
 use crate::core::web::FetchOptions;
 use serde_json::Value;

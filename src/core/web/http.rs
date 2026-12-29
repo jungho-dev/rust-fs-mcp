@@ -1,7 +1,7 @@
 //! http.rs
 //! core::web::http
 //!
-//! Tokio-free HTTP tier plus sync HTML extraction shared by the web tools and file-read isUrl.
+//! Tokio-free HTTP tier plus sync HTML extraction shared by the web tools and read-whole-files isUrl.
 //! Owns the SSRF boundary (per-hop private-address rejection, loopback allowed) and the body-size cap.
 //! HTML converters live in core::html (dependency-free) and are re-exported here.
 //!
@@ -319,7 +319,7 @@ pub fn http_post_form(
     .run_buffered()
 }
 // Streaming variant: the body is copied straight into `writer` (bounded by max_bytes) instead
-// of buffering the whole payload in memory — download-to-file uses this with a temp file.
+// of buffering the whole payload in memory — download-url-to-file uses this with a temp file.
 pub fn http_fetch_to_writer(
     url: &str,
     opts: &FetchOptions,
@@ -382,7 +382,7 @@ impl FetchJob {
         let (events, inbox) = mpsc::sync_channel(4);
         let is_redial = is_redial_scope();
         thread::Builder::new()
-            .name("web-fetch".to_string())
+            .name("fetch-page-text".to_string())
             .spawn(move || {
                 let _redial = enter_redial_scope(is_redial);
                 if let Err(error) = self.exchange(worker_deadline, &events) {

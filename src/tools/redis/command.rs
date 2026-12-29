@@ -1,7 +1,7 @@
 //! command.rs
 //! tools::redis::command
 //!
-//! redis-command handler: argv batches against a target from the config.toml `[redis]` sections only.
+//! run-redis-command handler: argv batches against a target from the config.toml `[redis]` sections only.
 //! Order per call: configuration check, target and argument parsing, the gate over every command,
 //! limits capped by the target values, the serialized batch run, then one JSON line per command.
 //!
@@ -26,12 +26,12 @@ struct RedisCall<'a> {
 }
 
 // 1. Redis command tool -------------------------------------------------------
-pub fn handle_redis_command(args: &Value) -> RawResult {
+pub fn handle_run_redis_command(args: &Value) -> RawResult {
     // 1. 설정 확인
     let targets = &settings().redis;
     if targets.is_empty() {
         return RawResult::error(
-            "redis-command is not configured: add a [redis] or [redis.<name>] section with host (plus port, db, and password_env or password_dpapi) to the rust-fs-mcp config.toml, then restart the server",
+            "run-redis-command is not configured: add a [redis] or [redis.<name>] section with host (plus port, db, and password_env or password_dpapi) to the rust-fs-mcp config.toml, then restart the server",
         );
     }
 
@@ -232,10 +232,13 @@ mod tests {
     }
     #[test]
     fn reports_how_to_enable_without_config() {
-        let result = handle_redis_command(&json!({ "commands": [["PING"]] }));
+        let result = handle_run_redis_command(&json!({ "commands": [["PING"]] }));
         assert!(result.is_error);
         let text = result.content[0]["text"].as_str().unwrap();
-        assert!(text.contains("redis-command is not configured"), "{text}");
+        assert!(
+            text.contains("run-redis-command is not configured"),
+            "{text}"
+        );
         assert!(text.contains("[redis"), "{text}");
     }
     #[test]
@@ -326,7 +329,7 @@ mod tests {
                 failure: None,
             };
             let reply = build_batch_reply(&call, &run, 0);
-            let sent = probe_sent_reply("redis-command", reply, mode);
+            let sent = probe_sent_reply("run-redis-command", reply, mode);
             assert_eq!(sent, [is_cut; 2], "{line_count} {mode:?}");
         }
     }

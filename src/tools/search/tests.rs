@@ -1,10 +1,16 @@
 //! tests.rs
 //! tools::search::tests
 //!
-//! End-to-end fs-search handler tests over temp trees outside target/.
+//! End-to-end search-file-contents handler tests over temp trees outside target/.
 //!
 
 use super::*;
+
+// 요청 경로가 OS 표기일 때의 헤딩
+#[cfg(windows)]
+const NATIVE_HEADING: &str = "./sub\\a.txt";
+#[cfg(not(windows))]
+const NATIVE_HEADING: &str = "./sub/a.txt";
 
 fn temp_dir(prefix: &str) -> std::path::PathBuf {
     // target/ 아래를 피해야 default_excludes(=heavy dir 판정) 경로가 유지된다.
@@ -27,17 +33,18 @@ fn first_backend(result: &RawResult) -> String {
 
 #[test]
 fn missing_pattern_is_error() {
-    let result = handle_fs_search(&json!({ "items": [{ "path": "." }] }));
+    let result = handle_search_file_contents(&json!({ "items": [{ "path": "." }] }));
     assert!(result.is_error);
 }
 
 #[test]
 fn line_range_args_get_targeted_hint() {
-    let result =
-        handle_fs_search(&json!({ "items": [{ "path": ".", "start_line": 3, "line_count": 2 }] }));
+    let result = handle_search_file_contents(
+        &json!({ "items": [{ "path": ".", "start_line": 3, "line_count": 2 }] }),
+    );
     assert!(result.is_error);
     let text = result.content[0]["text"].as_str().unwrap_or_default();
-    assert!(text.contains("file-read-line-range"), "{text}");
+    assert!(text.contains("read-file-lines"), "{text}");
 }
 
 #[test]
@@ -46,7 +53,7 @@ fn invalid_regex_falls_back_to_literal() {
     let dir = temp_dir("rust-fs-mcp-litfb");
     std::fs::write(dir.join("sample.txt"), "call sendCancel( now\n").unwrap();
 
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "sendCancel(" }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -63,19 +70,33 @@ fn invalid_regex_falls_back_to_literal() {
 #[test]
 fn groups_lines_under_file_headings_with_context() {
     let dir = temp_dir("rust-fs-mcp-heading");
-    std::fs::write(dir.join("a.txt"), "ctx before\nneedle hit\nctx after\n").unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let file = dir.join("sub").join("a.txt");
+    std::fs::write(&file, "ctx before\nneedle hit\nctx after\n").unwrap();
+    let native = dir.display().to_string();
+    let slashed = native.replace('\\', "/");
 
-    let result = handle_fs_search(&json!({
-        "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 1 }]
+    // 1. 루트 아래 헤딩 (요청 경로의 구분자)
+    for (path, heading) in [(&slashed, "./sub/a.txt"), (&native, NATIVE_HEADING)] {
+        let found = regex_item(&json!({ "path": path, "pattern": "needle", "contextLines": 1 }));
+        let text = found.content[0]["text"].as_str().unwrap_or_default();
+        assert_eq!(
+            text,
+            format!("{heading}\n1-ctx before\n2:needle hit\n3-ctx after")
+        );
+    }
+
+    // 2. 파일 하나는 헤딩 없이, 항목 줄이 파일 이름
+    let path = file.display().to_string();
+    let result = handle_search_file_contents(&json!({
+        "items": [{ "path": path, "pattern": "needle", "contextLines": 1 }]
     }));
     assert!(!result.is_error, "{result:?}");
     let text = result.content[0]["text"].as_str().unwrap_or_default();
-    // rg --heading 형태: 파일 경로 1줄 + "1-ctx", "2:hit", "3-ctx".
-    assert!(text.contains("a.txt"), "{text}");
-    assert!(text.contains("1-ctx before"), "{text}");
-    assert!(text.contains("2:needle hit"), "{text}");
-    assert!(text.contains("3-ctx after"), "{text}");
-    // totalCount: 매치 줄만 (헤딩·컨텍스트 제외)
+    let expected = format!("- [1] OK {path}\n1-ctx before\n2:needle hit\n3-ctx after");
+    assert!(text.ends_with(&expected), "{text}");
+
+    // 3. totalCount: 매치 줄만 (헤딩·컨텍스트 제외)
     let structured = result.structured.clone().unwrap();
     assert_eq!(
         structured["results"][0]["data"]["totalCount"], 1,
@@ -99,7 +120,7 @@ fn default_excludes_skip_heavy_dirs() {
     std::fs::write(dir.join("target").join("out.txt"), "needle\n").unwrap();
     std::fs::write(dir.join("src").join("app.js"), "needle\n").unwrap();
 
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle" }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -109,7 +130,7 @@ fn default_excludes_skip_heavy_dirs() {
     assert!(!text.contains("out.txt"), "{text}");
 
     // noDefaultExcludes:true 면 산출물 디렉터리도 검색된다.
-    let all = handle_fs_search(&json!({
+    let all = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "noDefaultExcludes": true }]
     }));
     let text = all.content[0]["text"].as_str().unwrap_or_default();
@@ -126,7 +147,7 @@ fn max_results_caps_match_and_context_lines() {
         .collect();
     std::fs::write(dir.join("many.txt"), body).unwrap();
 
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "maxResults": 5, "contextLines": 0 }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -273,12 +294,12 @@ fn before_and_after_lines_set_one_side_each() {
     });
     let reply = run_isolated_search(&json!({ "item": item, "byteBudget": 10_000 })).unwrap();
     let text = reply["content"][0]["text"].as_str().unwrap_or_default();
-    assert!(text.ends_with("\n5:needle 5\n6-needle 6"), "{text}");
+    assert_eq!(text, "5:needle 5\n6-needle 6");
 
     // 4. 예산에 잘린 뒤쪽 문맥
     let path = dir.join("a.txt").display().to_string();
-    // 경로 줄, 매치 줄, 문맥 한 줄까지의 예산
-    let budget = path.len() + 1 + "4:needle\n".len() + "5-l5\n".len();
+    // 매치 줄, 문맥 한 줄까지의 예산
+    let budget = "4:needle\n".len() + "5-l5\n".len();
     let item = json!({ "path": path, "pattern": "needle", "afterLines": 3 });
     let cut = search_item(&item, budget, false);
     let text = cut.content[0]["text"].as_str().unwrap_or_default();
@@ -293,7 +314,7 @@ fn single_file_root_searches_that_file() {
     let file = dir.join("only.rs");
     std::fs::write(&file, "fn needle_here() {}\n").unwrap();
 
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": file.display().to_string(), "pattern": "needle_here" }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -309,7 +330,7 @@ fn file_pattern_narrows_targets() {
     std::fs::write(dir.join("a.rs"), "needle\n").unwrap();
     std::fs::write(dir.join("b.js"), "needle\n").unwrap();
 
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "filePattern": "*.rs" }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -330,7 +351,7 @@ fn lookaround_and_backreferences_match_via_fancy_engine() {
     .unwrap();
 
     // lookbehind: "foo "가 앞선 "bar"만 매치되고 접두 텍스트는 결과에 실리지 않는다.
-    let look = handle_fs_search(&json!({
+    let look = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "(?<=foo )bar", "contextLines": 0 }]
     }));
     assert!(!look.is_error, "{look:?}");
@@ -340,7 +361,7 @@ fn lookaround_and_backreferences_match_via_fancy_engine() {
     assert!(first_backend(&look).contains("fancy"), "{look:?}");
 
     // 부정형 lookbehind: "foo "가 앞서지 '않는' "bar"만 매치.
-    let neg = handle_fs_search(&json!({
+    let neg = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "(?<!foo )bar", "contextLines": 0 }]
     }));
     assert!(!neg.is_error, "{neg:?}");
@@ -349,7 +370,7 @@ fn lookaround_and_backreferences_match_via_fancy_engine() {
     assert!(!text.contains("1:foo bar"), "{text}");
 
     // backreference: 같은 단어가 반복된 줄만 매치.
-    let backref = handle_fs_search(&json!({
+    let backref = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": r"\b(\w+) \1\b", "contextLines": 0 }]
     }));
     assert!(!backref.is_error, "{backref:?}");
@@ -366,7 +387,7 @@ fn explicit_literal_matches_fixed_string_only() {
     // "foo.bar"는 유효한 regex이기도 해서 자동 폴백이 없다: literal:true만이 정확한 계약.
     std::fs::write(dir.join("a.txt"), "foo.bar\nfooXbar\n").unwrap();
 
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "foo.bar", "literal": true, "contextLines": 0 }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -387,7 +408,7 @@ fn word_match_bounds_ascii_and_korean_words() {
     )
     .unwrap();
 
-    let ascii = handle_fs_search(&json!({
+    let ascii = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "cat", "wordMatch": true, "contextLines": 0 }]
     }));
     assert!(!ascii.is_error, "{ascii:?}");
@@ -396,7 +417,7 @@ fn word_match_bounds_ascii_and_korean_words() {
     assert!(!text.contains("concatenate"), "{text}");
 
     // Rust regex의 \b는 Unicode-aware: 완성형 음절 경계도 단어 경계로 성립한다.
-    let korean = handle_fs_search(&json!({
+    let korean = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "가나", "wordMatch": true, "contextLines": 0 }]
     }));
     assert!(!korean.is_error, "{korean:?}");
@@ -417,14 +438,14 @@ fn multiline_lets_patterns_span_lines() {
     .unwrap();
 
     // 기본(라인 지향)에서는 `.`이 개행을 매치하지 않아 줄 경계를 넘는 매치가 없다.
-    let single = handle_fs_search(&json!({
+    let single = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": r"fn demo\(.*?\) -> bool", "contextLines": 0 }]
     }));
     assert!(!single.is_error, "{single:?}");
     let text = single.content[0]["text"].as_str().unwrap_or_default();
     assert!(!text.contains("fn demo"), "{text}");
 
-    let multi = handle_fs_search(&json!({
+    let multi = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": r"fn demo\(.*?\) -> bool", "multiline": true, "contextLines": 0 }]
     }));
     assert!(!multi.is_error, "{multi:?}");
@@ -443,7 +464,10 @@ fn missing_root_names_the_nearest_entries() {
     std::fs::create_dir_all(dir.join("render-tools")).unwrap();
     let missing = dir.join("render-tool").display().to_string();
     let item = json!({ "items": [{ "path": missing, "pattern": "x" }] });
-    for result in [handle_fs_search(&item), handle_path_find(&item)] {
+    for result in [
+        handle_search_file_contents(&item),
+        handle_find_paths_by_attributes(&item),
+    ] {
         let text = result.content[0]["text"].as_str().unwrap_or_default();
         assert!(
             text.contains(&format!("Path does not exist: {missing}; nearest existing"))
@@ -457,7 +481,7 @@ fn missing_root_names_the_nearest_entries() {
 #[test]
 fn missing_root_is_an_error_not_zero_matches() {
     let missing = std::env::temp_dir().join("rust-fs-mcp-definitely-missing-root");
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": missing.display().to_string(), "pattern": "x" }]
     }));
     assert!(result.is_error, "{result:?}");
@@ -479,14 +503,14 @@ fn gitignore_is_respected_inside_a_repo_by_default() {
     std::fs::write(dir.join("dist").join("bundle.js"), "needle\n").unwrap();
     std::fs::write(dir.join("app.js"), "needle\n").unwrap();
 
-    let default = handle_fs_search(&json!({
+    let default = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     let text = default.content[0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("app.js"), "{text}");
     assert!(!text.contains("bundle.js"), "{text}");
 
-    let all = handle_fs_search(&json!({
+    let all = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0, "respectGitignore": false }]
     }));
     let text = all.content[0]["text"].as_str().unwrap_or_default();
@@ -505,7 +529,7 @@ fn long_lines_are_clipped_around_the_match() {
     .unwrap();
     std::fs::write(dir.join("z.js"), "needle tail\n").unwrap();
 
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -528,7 +552,7 @@ fn smart_case_applies_only_without_explicit_ignore_case() {
         if let Some(flag) = ignore_case {
             item["ignoreCase"] = json!(flag);
         }
-        let result = handle_fs_search(&json!({ "items": [item] }));
+        let result = handle_search_file_contents(&json!({ "items": [item] }));
         result.content[0]["text"]
             .as_str()
             .unwrap_or_default()
@@ -582,7 +606,7 @@ fn output_budget_stops_collection_and_flags_limit_reached() {
         .collect();
     std::fs::write(dir.join("many.txt"), body).unwrap();
 
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -609,7 +633,7 @@ fn max_results_cut_reports_the_total_and_fits_the_advice() {
     let file = dir.join("server.log");
     std::fs::write(&file, "ERROR a\n".repeat(13)).unwrap();
     for path in [&file, &dir] {
-        let result = handle_fs_search(&json!({
+        let result = handle_search_file_contents(&json!({
             "items": [{ "path": path.display().to_string(), "pattern": "ERROR", "maxResults": 5 }]
         }));
         let data = &result.structured.as_ref().unwrap()["results"][0]["data"];
@@ -653,11 +677,11 @@ fn search_text(item: Value) -> String {
 fn zero_max_results_is_refused_like_path_find() {
     for (tool, item) in [
         (
-            "fs-search",
+            "search-file-contents",
             json!({ "path": ".", "pattern": "needle", "maxResults": 0 }),
         ),
         (
-            "path-find",
+            "find-paths-by-attributes",
             json!({ "path": ".", "glob": "*.rs", "maxResults": 0 }),
         ),
     ] {
@@ -755,7 +779,7 @@ fn results_are_sorted_by_path() {
     for name in ["c.txt", "a.txt", "b.txt"] {
         std::fs::write(dir.join(name), "needle\n").unwrap();
     }
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     let text = result.content[0]["text"].as_str().unwrap_or_default();
@@ -780,13 +804,13 @@ fn euc_kr_files_are_searchable_and_readable() {
     )
     .unwrap();
 
-    let ascii = handle_fs_search(&json!({
+    let ascii = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     let text = ascii.content[0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("1:한글 needle"), "{text}");
 
-    let korean = handle_fs_search(&json!({
+    let korean = handle_search_file_contents(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "한글", "contextLines": 0, "encoding": "euc-kr" }]
     }));
     assert!(!korean.is_error, "{korean:?}");
@@ -798,7 +822,7 @@ fn euc_kr_files_are_searchable_and_readable() {
 
 // 공개 dispatch 경유 단일 항목 검색
 fn dispatch_search(item: Value) -> Value {
-    crate::tools::dispatch_tool_call("fs-search", Some(json!({ "items": [item] })))
+    crate::tools::dispatch_tool_call("search-file-contents", Some(json!({ "items": [item] })))
 }
 fn dispatch_status(response: &Value) -> &str {
     response["_meta"]["fsMcpResult"]["status"]
@@ -1046,8 +1070,8 @@ fn crlf_anchors_match_line_edges_like_lf() {
         }));
         assert!(!result.is_error, "{name} {pattern}: {result:?}");
         let text = result.content[0]["text"].as_str().unwrap_or_default();
-        // 헤딩 제외 매치 줄
-        text.lines().skip(1).map(str::to_string).collect::<Vec<_>>()
+        // 파일 하나는 헤딩 없이 매치 줄만
+        text.lines().map(str::to_string).collect::<Vec<_>>()
     };
 
     for name in ["lf.txt", "crlf.txt"] {
@@ -1142,7 +1166,9 @@ fn file_root_output_equals_directory_walk_output() {
                     .unwrap_or_default()
                     .to_string()
             };
-            assert_eq!(cause(&direct), cause(&walked), "{name} {variant}");
+            // 헤딩은 폴더 검색에만 있음
+            let unheaded = cause(&walked).replace(&format!("./{name}\n"), "");
+            assert_eq!(cause(&direct), unheaded, "{name} {variant}");
             assert_eq!(direct.structured, walked.structured, "{name} {variant}");
             assert_eq!(direct.is_error, walked.is_error, "{name} {variant}");
             assert_eq!(direct.meta, walked.meta, "{name} {variant}");
@@ -1153,7 +1179,7 @@ fn file_root_output_equals_directory_walk_output() {
     assert!(matched >= 15, "{matched}");
 
     // 파일 루트에서도 filePattern 검증 유지
-    let invalid = handle_fs_search(&json!({ "items": [{
+    let invalid = handle_search_file_contents(&json!({ "items": [{
         "path": dir.join("plain.txt").display().to_string(),
         "pattern": "needle",
         "filePattern": "{"
@@ -1188,7 +1214,7 @@ fn default_excludes_skip_only_directories_by_exact_name() {
         item["path"] = json!(root.display().to_string());
         item["pattern"] = json!("needle");
         item["contextLines"] = json!(0);
-        let result = handle_fs_search(&json!({ "items": [item] }));
+        let result = handle_search_file_contents(&json!({ "items": [item] }));
         assert!(!result.is_error, "{result:?}");
         let text = result.content[0]["text"].as_str().unwrap_or_default();
         [
@@ -1403,7 +1429,7 @@ fn listed_files_equal_the_ignore_crate_walk() {
                     .lines
                     .iter()
                     .filter(|line| !line.starts_with(|first: char| first.is_ascii_digit()))
-                    .map(std::path::PathBuf::from)
+                    .map(|heading| spec.root.join(heading))
                     .collect();
                 assert_eq!(found, expected, "{item}");
                 listed += found.len();
@@ -1601,7 +1627,6 @@ fn symbol_and_hanja_lines_follow_the_file_encoding() {
             ("legacy.c", &encoding_rs::EUC_KR.encode(&source).0),
         ],
     );
-    let heading = dir.display().to_string().replace('\\', "/");
     let around = regex_item(&json!({
         "path": dir.display().to_string(), "pattern": "needle", "contextLines": 1
     }));
@@ -1609,7 +1634,7 @@ fn symbol_and_hanja_lines_follow_the_file_encoding() {
     assert_eq!(
         text.replace('\\', "/"),
         format!(
-            "{heading}/gap.c\n2-// 주문 목록\n3: needle\n4-{ruler}\n{heading}/latin.txt\n1:caf\u{FFFD}\u{FFFD} needle\n{heading}/legacy.c\n2-// 주문 목록 조회 화면\n3:// 大韓民國 needle\n4-{ruler}"
+            "./gap.c\n2-// 주문 목록\n3: needle\n4-{ruler}\n./latin.txt\n1:caf\u{FFFD}\u{FFFD} needle\n./legacy.c\n2-// 주문 목록 조회 화면\n3:// 大韓民國 needle\n4-{ruler}"
         )
     );
     // 화면에 보이는 기호와 한자로도 검색
@@ -1618,7 +1643,7 @@ fn symbol_and_hanja_lines_follow_the_file_encoding() {
         assert_eq!(
             note_search(&dir, item).1,
             format!(
-                "{heading}/gap.c\n1:{ruler}\n4:{ruler}\n{heading}/legacy.c\n1:{ruler}\n3:// 大韓民國 needle\n4:{ruler}"
+                "./gap.c\n1:{ruler}\n4:{ruler}\n./legacy.c\n1:{ruler}\n3:// 大韓民國 needle\n4:{ruler}"
             ),
             "{multiline}"
         );
@@ -1746,8 +1771,7 @@ fn matches_keep_one_line_for_what_was_not_searched() {
         .flat_map(u16::to_le_bytes)
         .collect();
     write_tree(&dir, &[("a.txt", b"needle\n"), ("wide.txt", &wide)]);
-    let heading = dir.display().to_string().replace('\\', "/");
-    let clean = format!("{heading}/a.txt\n1:needle\n{heading}/wide.txt\n1:needle wide");
+    let clean = "./a.txt\n1:needle\n./wide.txt\n1:needle wide";
     assert_eq!(note_search(&dir, json!({ "pattern": "needle" })).1, clean);
     // hidden 제외는 결과가 있으면 알리지 않음
     write_tree(&dir, &[(".env", b"needle\n")]);
@@ -1808,14 +1832,11 @@ fn text_after_a_nul_gap_is_searched_with_its_line_numbers() {
             ("wide.jsonl", &wide),
         ],
     );
-    let heading = dir.display().to_string().replace('\\', "/");
     for multiline in [false, true] {
         let item = json!({ "pattern": "needle", "multiline": multiline });
         assert_eq!(
             note_search(&dir, item).1,
-            format!(
-                "{heading}/early.log\n2: needle\n{heading}/euc.log\n2: needle 한글\n{heading}/late.jsonl\n701: needle 한글\n{heading}/long.jsonl\n2:needle\n{heading}/wide.jsonl\n701: needle"
-            ),
+            "./early.log\n2: needle\n./euc.log\n2: needle 한글\n./late.jsonl\n701: needle 한글\n./long.jsonl\n2:needle\n./wide.jsonl\n701: needle",
             "{multiline}"
         );
     }
@@ -1858,12 +1879,11 @@ fn a_late_nul_gap_in_euc_kr_text_is_found_by_its_raw_position() {
     let after = encoding_rs::EUC_KR.encode("찾을 줄 needle\n").0;
     let late = [&row.repeat(12_000), [0u8; 900].as_slice(), &after].concat();
     write_tree(&dir, &[("late.log", &late)]);
-    let heading = dir.display().to_string().replace('\\', "/");
     for (pattern, multiline) in [("needle", false), ("찾을 줄", false), ("찾을 줄", true)] {
         let item = json!({ "pattern": pattern, "multiline": multiline });
         assert_eq!(
             note_search(&dir, item).1,
-            format!("{heading}/late.log\n12001: 찾을 줄 needle"),
+            "./late.log\n12001: 찾을 줄 needle",
             "{pattern} {multiline}"
         );
     }
@@ -2042,7 +2062,7 @@ fn batch_items_share_the_budget_and_report_totals() {
             "contextLines": 0
         })
     };
-    let result = handle_fs_search(&json!({
+    let result = handle_search_file_contents(&json!({
         "items": [item("big.txt"), item("small.txt"), item("big.txt")]
     }));
     let text = result.content[0]["text"].as_str().unwrap_or_default();

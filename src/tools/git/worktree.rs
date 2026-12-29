@@ -1,7 +1,7 @@
 //! worktree.rs
 //! tools::git::worktree
 //!
-//! git-status and git-add handlers over the working tree and index.
+//! show-git-status and stage-git-changes handlers over the working tree and index.
 //!
 
 use super::repo::{git_args, open_repo, run_git, string_array};
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 // 1. Status and index tools ---------------------------------------------------
-pub fn handle_git_status(args: &Value) -> RawResult {
+pub fn handle_show_git_status(args: &Value) -> RawResult {
     let worktree = match open_repo(args) {
         Ok(worktree) => worktree,
         Err(error) => return RawResult::error(error),
@@ -37,7 +37,7 @@ fn status_text(worktree: &Path, include_untracked: bool) -> Result<String, Strin
     Ok(output.trim_end().to_string())
 }
 // Stage the named paths, or everything under the requested path when none are named.
-pub fn handle_git_add(args: &Value) -> RawResult {
+pub fn handle_stage_git_changes(args: &Value) -> RawResult {
     // 빈 목록이 전체 대상으로 넓어지지 않게 거절
     if args.get("paths") == Some(&json!([])) {
         return RawResult::error(
@@ -117,7 +117,7 @@ mod tests {
         let dir = temp_repo("rust-fs-mcp-quotepath");
         run_git(&dir, &git_args(&["config", "core.quotepath", "true"])).unwrap();
         std::fs::write(dir.join("한글파일.txt"), "x").unwrap();
-        let status = handle_git_status(&json!({ "path": dir.display().to_string() }));
+        let status = handle_show_git_status(&json!({ "path": dir.display().to_string() }));
         assert!(!status.is_error, "{status:?}");
         let text = status.content[0]["text"].as_str().unwrap_or_default();
         assert!(text.contains("한글파일.txt"), "{text}");
@@ -125,7 +125,7 @@ mod tests {
     }
     #[test]
     fn git_status_requires_path() {
-        let result = handle_git_status(&json!({}));
+        let result = handle_show_git_status(&json!({}));
         assert!(result.is_error, "{result:?}");
         assert_eq!(result.content[0]["text"], "Error: path is required");
     }
@@ -136,10 +136,11 @@ mod tests {
             std::fs::write(dir.join(name), "two\n").unwrap();
         }
         let sub = dir.join("s").display().to_string();
-        let refused = handle_git_add(&json!({ "path": sub, "paths": ["a.txt", "base.txt"] }));
+        let refused =
+            handle_stage_git_changes(&json!({ "path": sub, "paths": ["a.txt", "base.txt"] }));
         assert!(refused.is_error, "{refused:?}");
         assert!(staged_names(&dir).is_empty());
-        let added = handle_git_add(&json!({ "path": sub, "paths": ["both.txt"] }));
+        let added = handle_stage_git_changes(&json!({ "path": sub, "paths": ["both.txt"] }));
         assert!(!added.is_error, "{added:?}");
         assert_eq!(staged_names(&dir), ["s/both.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -151,7 +152,7 @@ mod tests {
             std::fs::write(dir.join(name), "x\n").unwrap();
         }
         let root = dir.display().to_string();
-        let added = handle_git_add(&json!({ "path": root, "paths": ["[id].tsx"] }));
+        let added = handle_stage_git_changes(&json!({ "path": root, "paths": ["[id].tsx"] }));
         assert!(!added.is_error, "{added:?}");
         assert_eq!(staged_names(&dir), ["[id].tsx"]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -164,7 +165,7 @@ mod tests {
         std::fs::remove_file(dir.join("s/a.txt")).unwrap();
         let args = json!({ "path": dir.display().to_string() });
         for expected in [3, 0] {
-            let added = handle_git_add(&args);
+            let added = handle_stage_git_changes(&args);
             assert!(!added.is_error, "{added:?}");
             let text = added.content[0]["text"].as_str().unwrap_or_default();
             assert!(
@@ -178,7 +179,7 @@ mod tests {
         std::fs::write(dir.join("base.txt"), "three\n").unwrap();
         std::fs::write(dir.join("both.txt"), "three\n").unwrap();
         let file = dir.join("both.txt").display().to_string();
-        let added = handle_git_add(&json!({ "path": file }));
+        let added = handle_stage_git_changes(&json!({ "path": file }));
         assert_eq!(added.structured.unwrap()["staged"], 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -192,13 +193,13 @@ mod tests {
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            let refused = handle_git_add(&args);
+            let refused = handle_stage_git_changes(&args);
             assert!(refused.is_error, "{refused:?}");
             let text = refused.content[0]["text"].as_str().unwrap();
             assert!(text.contains("paths is empty"), "{text}");
             assert!(staged_names(&dir).is_empty());
         }
-        let whole = handle_git_add(&json!({ "path": root }));
+        let whole = handle_stage_git_changes(&json!({ "path": root }));
         assert_eq!(whole.structured.unwrap()["staged"], 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -209,7 +210,7 @@ mod tests {
             std::fs::write(dir.join(name), text).unwrap();
         }
         let root = dir.display().to_string();
-        let added = handle_git_add(&json!({ "path": root, "paths": ["x.log", "z.txt"] }));
+        let added = handle_stage_git_changes(&json!({ "path": root, "paths": ["x.log", "z.txt"] }));
         assert!(added.is_error, "{added:?}");
         let text = added.content[0]["text"].as_str().unwrap_or_default();
         assert!(text.contains("x.log"), "{text}");
@@ -232,7 +233,7 @@ mod tests {
             for name in &names {
                 let args = json!({ "path": root, "paths": [name] });
                 threads.spawn(move || {
-                    let added = handle_git_add(&args);
+                    let added = handle_stage_git_changes(&args);
                     assert!(!added.is_error, "{added:?}");
                 });
             }
@@ -250,7 +251,7 @@ mod tests {
             std::fs::write(dir.join("s").join(name), "x").unwrap();
         }
         let sub = dir.join("s").display().to_string();
-        let added = handle_git_add(&json!({ "path": sub, "paths": names }));
+        let added = handle_stage_git_changes(&json!({ "path": sub, "paths": names }));
         assert!(!added.is_error, "{added:?}");
         assert_eq!(added.structured.unwrap()["staged"], 1500);
         assert_eq!(staged_names(&dir).len(), 1500);

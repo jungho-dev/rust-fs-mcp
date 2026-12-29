@@ -1,7 +1,7 @@
 //! find.rs
 //! tools::search::find
 //!
-//! path-find handler: fd-style name, type, extension, size, and mtime filters over the ignore walker.
+//! find-paths-by-attributes handler: fd-style name, type, extension, size, and mtime filters over the ignore walker.
 //! Each walk thread keeps a bounded top set in sort order (maxResults and output budget) and the sets
 //! merge after the walk, so a capped listing is the exact first page, not the first entries found.
 //! Offset-free dates resolve in the local zone like fd: a DST fold takes the later instant, a gap
@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FIND_BACKEND: &str = "native-walk";
-// fs-search 동일 기본 시간 예산
+// search-file-contents 동일 기본 시간 예산
 const FIND_TIMEOUT_MS: u64 = 25_000;
 const REGEX_ONLY_SYNTAX: [char; 6] = ['\\', '^', '$', '(', ')', '+'];
 // tier = pattern 단계 * GLOB_LEVELS + glob 단계
@@ -195,14 +195,14 @@ struct FindOutcome {
 }
 
 // 2. Path find tool -----------------------------------------------------------
-pub fn handle_path_find(args: &Value) -> RawResult {
+pub fn handle_find_paths_by_attributes(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
         );
     };
     let results = run_batch_parallel(items, SEARCH_PLAN, find_item);
-    create_batch_response("path-find", results, true)
+    create_batch_response("find-paths-by-attributes", results, true)
 }
 fn find_item(item: &Value) -> RawResult {
     let started = Instant::now();
@@ -257,7 +257,7 @@ fn find_item(item: &Value) -> RawResult {
     // 수집분 없는 타임아웃 오류
     if outcome.timed_out && outcome.entries.is_empty() {
         return RawResult::error(format!(
-            "path-find timed out after {}ms with no entries yet; narrow the path or the filters, or raise timeout_ms",
+            "find-paths-by-attributes timed out after {}ms with no entries yet; narrow the path or the filters, or raise timeout_ms",
             spec.timeout_ms
         ));
     }
@@ -560,7 +560,7 @@ fn read_find_spec(item: &Value) -> Result<FindSpec, String> {
     };
     if !root_meta.is_dir() {
         return Err(format!(
-            "path-find needs a directory root; {} is a file (use path-stat for one path's metadata)",
+            "find-paths-by-attributes needs a directory root; {} is a file (use get-path-info for one path's metadata)",
             root.display()
         ));
     }
@@ -1633,7 +1633,7 @@ fn merge_top_sets(sets: Vec<TopSet>, max_results: usize, byte_budget: usize) -> 
 fn format_rfc3339_utc(time: SystemTime) -> String {
     format!("{}Z", format_civil_seconds(unix_seconds(time)))
 }
-// SystemTime → 로컬 RFC 3339 초 단위 (path-stat, 시간대를 모르면 UTC)
+// SystemTime → 로컬 RFC 3339 초 단위 (get-path-info, 시간대를 모르면 UTC)
 pub(crate) fn format_rfc3339_local(time: SystemTime) -> String {
     let seconds = unix_seconds(time);
     let Some(offset) = local_zone::offset_at(seconds) else {
@@ -4017,14 +4017,14 @@ mod tests {
         let root = sample_tree("rfm-find-errors");
         let file_root = run_find(&root.join("Main.rs"), json!({}));
         assert!(file_root.is_error);
-        assert!(result_text(&file_root).contains("path-stat"));
+        assert!(result_text(&file_root).contains("get-path-info"));
         let none = run_find(&root, json!({ "glob": "*.zzz" }));
         assert_eq!(
             result_text(&none),
             format!("{}:\n(no matches)", root.display())
         );
         assert_eq!(none.structured.unwrap()["totalCount"], json!(0));
-        let batch = handle_path_find(&json!({ "path": root.display().to_string() }));
+        let batch = handle_find_paths_by_attributes(&json!({ "path": root.display().to_string() }));
         assert!(batch.is_error);
         fs::remove_dir_all(root).unwrap();
     }

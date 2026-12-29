@@ -266,7 +266,7 @@ fn cancelled_git_read_ends_its_descendants() {
     let repo = Repo::create("read");
     repo.set_slow_status();
     let mut server = Server::start();
-    server.call(1, "git-status", json!({ "path": repo.path() }));
+    server.call(1, "show-git-status", json!({ "path": repo.path() }));
     repo.wait_for_beats();
     server.cancel(1);
     repo.assert_silent(Stopwatch::start(), CANCEL_LIMIT);
@@ -279,7 +279,7 @@ fn git_descendants_end_with_a_closed_stdin() {
     let repo = Repo::create("eof");
     repo.set_slow_status();
     let mut server = Server::start();
-    server.call(1, "git-status", json!({ "path": repo.path() }));
+    server.call(1, "show-git-status", json!({ "path": repo.path() }));
     repo.wait_for_beats();
     server.exit_after_eof(EXIT_LIMIT);
     repo.assert_silent(Stopwatch::start(), CANCEL_LIMIT);
@@ -289,7 +289,7 @@ fn git_descendants_end_with_a_killed_server() {
     let repo = Repo::create("kill");
     repo.set_slow_status();
     let mut server = Server::start();
-    server.call(1, "git-status", json!({ "path": repo.path() }));
+    server.call(1, "show-git-status", json!({ "path": repo.path() }));
     repo.wait_for_beats();
     server.kill();
     repo.assert_silent(Stopwatch::start(), GONE_LIMIT);
@@ -303,7 +303,7 @@ fn cancelled_commit_in_a_hook_is_undone_without_locks() {
     repo.write("new.txt", "new\n");
     let before = repo.status();
     let mut server = Server::start();
-    server.call(1, "git-commit", repo.commit_arguments(&["new.txt"]));
+    server.call(1, "commit-git-staged", repo.commit_arguments(&["new.txt"]));
     repo.wait_for_beats();
     assert!(!repo.lock_files().is_empty());
     server.cancel(1);
@@ -314,7 +314,7 @@ fn cancelled_commit_in_a_hook_is_undone_without_locks() {
 
     // 같은 저장소의 다음 커밋
     std::fs::remove_file(repo.dir.join(".git/hooks/pre-commit")).unwrap();
-    server.call(2, "git-commit", repo.commit_arguments(&["new.txt"]));
+    server.call(2, "commit-git-staged", repo.commit_arguments(&["new.txt"]));
     let reply = server.reply(WAIT_LIMIT).unwrap();
     assert_eq!(reply["result"]["isError"], Value::Null, "{reply}");
     assert_eq!(repo.head_count(), "2");
@@ -325,7 +325,7 @@ fn cancelled_commit_after_it_landed_keeps_the_commit() {
     repo.write_slow_script("hooks/post-commit");
     repo.write("new.txt", "new\n");
     let mut server = Server::start();
-    server.call(1, "git-commit", repo.commit_arguments(&["new.txt"]));
+    server.call(1, "commit-git-staged", repo.commit_arguments(&["new.txt"]));
     repo.wait_for_beats();
     server.cancel(1);
     repo.assert_silent(Stopwatch::start(), CANCEL_LIMIT);
@@ -356,7 +356,7 @@ fn stop_after_the_branch_moved_leaves_a_complete_commit() {
             repo.write(".git/hooks/reference-transaction", hook);
 
             let mut server = Server::start();
-            server.call(1, "git-commit", arguments);
+            server.call(1, "commit-git-staged", arguments);
             repo.wait_for_beats();
             if ending == "eof" {
                 server.exit_after_eof(LANDED_EXIT_LIMIT);
@@ -403,7 +403,7 @@ fn a_name_staged_after_the_branch_moved_stays_and_the_rest_is_repaired() {
     let mut server = Server::start();
     server.call(
         1,
-        "git-commit",
+        "commit-git-staged",
         repo.commit_arguments(&["base.txt", "two.txt"]),
     );
     repo.wait_for_beats();
@@ -498,13 +498,13 @@ fn a_repaired_index_equals_that_of_an_uncut_commit() {
         };
 
         let mut server = Server::start();
-        server.call(1, "git-commit", arguments(&uncut));
+        server.call(1, "commit-git-staged", arguments(&uncut));
         let reply = server.reply(WAIT_LIMIT).unwrap();
         assert_eq!(reply["result"]["isError"], Value::Null, "{reply}");
         let expected = index(&uncut);
         assert!(expected.0.contains("100755 "), "{}", expected.0);
 
-        server.call(2, "git-commit", arguments(&cut));
+        server.call(2, "commit-git-staged", arguments(&cut));
         cut.wait_for_beats();
         server.cancel(2);
         cut.assert_silent(Stopwatch::start(), CANCEL_LIMIT);
@@ -518,11 +518,14 @@ fn a_repaired_index_equals_that_of_an_uncut_commit() {
 }
 #[test]
 fn cancel_in_a_clean_filter_never_stores_unfiltered_content() {
-    for (tool, label) in [("git-add", "add"), ("git-commit", "filter-commit")] {
+    for (tool, label) in [
+        ("stage-git-changes", "add"),
+        ("commit-git-staged", "filter-commit"),
+    ] {
         let repo = Repo::create(label);
         repo.set_slow_filter();
         let before = repo.status();
-        let arguments = if tool == "git-add" {
+        let arguments = if tool == "stage-git-changes" {
             json!({ "path": repo.path(), "paths": ["a.secret"] })
         } else {
             repo.commit_arguments(&["a.secret"])
@@ -542,9 +545,9 @@ fn cancel_in_a_clean_filter_never_stores_unfiltered_content() {
 }
 #[test]
 fn killed_server_leaves_neither_locks_nor_descendants() {
-    for tool in ["git-commit", "git-add"] {
+    for tool in ["commit-git-staged", "stage-git-changes"] {
         let repo = Repo::create(tool);
-        let before = if tool == "git-add" {
+        let before = if tool == "stage-git-changes" {
             repo.set_slow_filter();
             repo.status()
         } else {
@@ -553,7 +556,7 @@ fn killed_server_leaves_neither_locks_nor_descendants() {
             repo.status()
         };
         let heads = repo.head_count();
-        let arguments = if tool == "git-add" {
+        let arguments = if tool == "stage-git-changes" {
             json!({ "path": repo.path(), "paths": ["a.secret"] })
         } else {
             repo.commit_arguments(&["base.txt"])
@@ -575,7 +578,7 @@ fn foreign_lock_survives_a_cancelled_call() {
     repo.write("base.txt", "changed\n");
     let foreign = repo.dir.join(".git/refs/heads/other.lock");
     let mut server = Server::start();
-    server.call(1, "git-commit", repo.commit_arguments(&["base.txt"]));
+    server.call(1, "commit-git-staged", repo.commit_arguments(&["base.txt"]));
     repo.wait_for_beats();
     std::fs::write(&foreign, "").unwrap();
     server.cancel(1);
@@ -591,9 +594,17 @@ fn fill_server(repo: &Repo) -> (Server, TcpListener) {
     let url = format!("http://{}/", silent.local_addr().unwrap());
     let mut server = Server::start();
     for id in 1..MAX_INFLIGHT_CALLS {
-        server.call(id, "web-fetch", json!({ "url": url, "timeoutMs": 300_000 }));
+        server.call(
+            id,
+            "fetch-page-text",
+            json!({ "url": url, "timeoutMs": 300_000 }),
+        );
     }
-    server.call(SLOW_GIT_ID, "git-status", json!({ "path": repo.path() }));
+    server.call(
+        SLOW_GIT_ID,
+        "show-git-status",
+        json!({ "path": repo.path() }),
+    );
     repo.wait_for_beats();
     (server, silent)
 }
@@ -604,8 +615,8 @@ fn quick_query() -> Value {
 fn full_server_hears_a_cancel_and_serves_the_waiting_call() {
     let repo = Repo::create("full-cancel");
     let (mut server, _silent) = fill_server(&repo);
-    server.call(100, "sqlite-query", quick_query());
-    server.call(101, "sqlite-query", quick_query());
+    server.call(100, "run-sqlite-sql", quick_query());
+    server.call(101, "run-sqlite-sql", quick_query());
     assert!(server.reply(Duration::from_millis(300)).is_none());
     // 대기 중 취소된 호출은 실행되지 않음
     server.cancel(100);
@@ -626,7 +637,7 @@ fn full_server_exits_after_a_closed_stdin() {
     // 시작 전 쓰기 도구는 종료를 붙잡지 않음
     server.call(
         100,
-        "git-add",
+        "stage-git-changes",
         json!({ "path": repo.path(), "paths": ["base.txt"] }),
     );
     server.exit_after_eof(EXIT_LIMIT);
@@ -637,9 +648,9 @@ fn calls_past_the_waiting_queue_are_refused_at_once() {
     let repo = Repo::create("full-refuse");
     let (mut server, _silent) = fill_server(&repo);
     for id in 0..MAX_WAITING_CALLS {
-        server.call(1_000 + id, "sqlite-query", quick_query());
+        server.call(1_000 + id, "run-sqlite-sql", quick_query());
     }
-    server.call(5_000, "sqlite-query", quick_query());
+    server.call(5_000, "run-sqlite-sql", quick_query());
     let reply = server.reply(WAIT_LIMIT).unwrap();
     assert_eq!(reply["id"], 5_000, "{reply}");
     assert_eq!(reply["error"]["code"], -32000, "{reply}");
@@ -704,12 +715,16 @@ fn stopped_ast_grep_call_leaves_no_process() {
         }
         let mut server = Server::start_with(&[("RUST_FS_MCP_AST_GREP", image.as_path())]);
         // 버전 확인 실행을 먼저 끝냄
-        server.call(1, "file-replace", arguments("small.ts", 60_000));
+        server.call(1, "replace-pattern-in-files", arguments("small.ts", 60_000));
         assert_eq!(server.reply(WAIT_LIMIT).unwrap()["id"], 1);
         assert_gone(ending, GONE_LIMIT);
 
         let watch = Stopwatch::start();
-        server.call(2, "file-replace", arguments("slow.ts", timeout_ms));
+        server.call(
+            2,
+            "replace-pattern-in-files",
+            arguments("slow.ts", timeout_ms),
+        );
         let mut reply = None;
         while reply.is_none() && !is_running() {
             assert!(

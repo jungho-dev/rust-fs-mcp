@@ -1,8 +1,8 @@
 //! path_ops.rs
 //! tools::fs::path_ops
 //!
-//! path-copy / path-move / path-remove / path-stat handlers.
-//! path-move never replaces a destination without force, and across volumes it stages a full copy before the source goes.
+//! copy-path / move-path / delete-path-permanently / get-path-info handlers.
+//! move-path never replaces a destination without force, and across volumes it stages a full copy before the source goes.
 //! Links are handled as links: removing one keeps its target, and a skipped or refused link is always named.
 //! Shares and FAT volumes refuse to delete read-only entries, so a refusal is retried with read-only lifted.
 //!
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // 0-1. Content scan -----------------------------------------------------------
-// path-stat lines/hash: 64 KiB 청크 한 번 스트리밍
+// get-path-info lines/hash: 64 KiB 청크 한 번 스트리밍
 const SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
@@ -125,7 +125,7 @@ struct TreeListing {
 }
 
 // 1. Path tools ---------------------------------------------------------------
-pub fn handle_path_copy(args: &Value) -> RawResult {
+pub fn handle_copy_path(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -133,9 +133,9 @@ pub fn handle_path_copy(args: &Value) -> RawResult {
     };
 
     let results = run_batch_mutation(items, transfer_touched, copy_item);
-    create_batch_response("path-copy", results, false)
+    create_batch_response("copy-path", results, false)
 }
-pub fn handle_path_move(args: &Value) -> RawResult {
+pub fn handle_move_path(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -143,9 +143,9 @@ pub fn handle_path_move(args: &Value) -> RawResult {
     };
 
     let results = run_batch_mutation(items, transfer_touched, move_item);
-    create_batch_response("path-move", results, false)
+    create_batch_response("move-path", results, false)
 }
-pub fn handle_path_remove(args: &Value) -> RawResult {
+pub fn handle_delete_path_permanently(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -153,9 +153,9 @@ pub fn handle_path_remove(args: &Value) -> RawResult {
     };
 
     let results = run_batch_mutation(items, path_touched, remove_item);
-    create_batch_response("path-remove", results, false)
+    create_batch_response("delete-path-permanently", results, false)
 }
-pub fn handle_path_stat(args: &Value) -> RawResult {
+pub fn handle_get_path_info(args: &Value) -> RawResult {
     let allow_missing = bool_field(args, "allowMissing", false);
     let Some(paths) = args.get("paths").and_then(Value::as_array) else {
         return RawResult::error("paths must be an array (e.g. paths:[\"C:/absolute/path\"])");
@@ -178,7 +178,7 @@ pub fn handle_path_stat(args: &Value) -> RawResult {
     let results = run_batch_parallel(&items, STAT_PLAN, move |item| {
         info_item(item, allow_missing, probe)
     });
-    create_batch_response("path-stat", results, false)
+    create_batch_response("get-path-info", results, false)
 }
 fn copy_item(item: &Value) -> RawResult {
     let Some(source) = item.get("source").and_then(Value::as_str) else {
@@ -484,7 +484,7 @@ fn info_item(item: &Value, allow_missing: bool, probe: ContentProbe) -> RawResul
     }
     RawResult::structured(text, structured)
 }
-// path-find lines: 텍스트 파일 줄 수 (바이너리는 None)
+// find-paths-by-attributes lines: 텍스트 파일 줄 수 (바이너리는 None)
 pub(crate) fn text_line_count(path: &Path) -> std::io::Result<Option<u64>> {
     let probe = ContentProbe {
         lines: true,
@@ -495,7 +495,7 @@ pub(crate) fn text_line_count(path: &Path) -> std::io::Result<Option<u64>> {
         Err((_, error)) => Err(error),
     }
 }
-// path-stat 내용 스트리밍: 해시와 줄 통계를 한 번에 계산 (오류는 실패한 단계와 함께)
+// get-path-info 내용 스트리밍: 해시와 줄 통계를 한 번에 계산 (오류는 실패한 단계와 함께)
 fn scan_content(
     path: &Path,
     probe: ContentProbe,
@@ -1066,7 +1066,7 @@ mod tests {
         let stat = stat_one(&dir, both);
         assert!(stat.get("lineCount").is_none() && stat.get("sha256").is_none());
         let wrong =
-            handle_path_stat(&json!({ "paths": [dir.display().to_string()], "hash": "md5" }));
+            handle_get_path_info(&json!({ "paths": [dir.display().to_string()], "hash": "md5" }));
         assert!(wrong.is_error);
         std::fs::remove_dir_all(&dir).unwrap();
     }

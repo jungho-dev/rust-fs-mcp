@@ -24,81 +24,81 @@ fn every_catalog_tool_has_a_live_dispatch_path() {
     let mut tested = Vec::new();
 
     run_ok(
-        "dir-create",
+        "create-folder",
         json!({ "path": work.join("nested").display().to_string() }),
         &mut tested,
     );
     let file = work.join("nested").join("sample.txt");
     run_ok(
-        "file-write",
+        "write-file",
         json!({ "path": file.display().to_string(), "content": "alpha\nbeta\ngamma\n" }),
         &mut tested,
     );
     run_ok(
-        "file-read",
+        "read-whole-files",
         json!({ "path": file.display().to_string() }),
         &mut tested,
     );
     run_ok(
-        "file-read-line-range",
+        "read-file-lines",
         json!({ "path": file.display().to_string(), "start_line": 2, "line_count": 1 }),
         &mut tested,
     );
     run_ok(
-        "dir-list",
+        "show-folder-tree",
         json!({ "path": work.display().to_string(), "depth": 2, "includeFiles": true }),
         &mut tested,
     );
     run_ok(
-        "path-stat",
+        "get-path-info",
         json!({ "path": file.display().to_string() }),
         &mut tested,
     );
     run_ok(
-        "fs-search",
+        "search-file-contents",
         json!({ "path": work.display().to_string(), "pattern": "beta", "filePattern": "*.txt" }),
         &mut tested,
     );
     run_ok(
-        "file-edit",
+        "replace-text-block",
         json!({ "file_path": file.display().to_string(), "old_string": "beta", "new_string": "BETA" }),
         &mut tested,
     );
     run_ok(
-        "file-edit-lines",
+        "edit-lines-by-number",
         json!({ "file_path": file.display().to_string(), "start_line": 3, "replacement": "GAMMA\n" }),
         &mut tested,
     );
     run_ok(
-        "file-replace",
+        "replace-pattern-in-files",
         json!({ "file_path": file.display().to_string(), "pattern": "G(AM)MA", "replacement": "g${1}ma", "expectedReplacements": 1 }),
         &mut tested,
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), "alpha\nBETA\ngAMma\n");
     run_ok(
-        "file-diff",
+        "compare-two-files",
         json!({ "path": file.display().to_string(), "content": "alpha\nBETA\n" }),
         &mut tested,
     );
     run_ok(
-        "path-find",
+        "find-paths-by-attributes",
         json!({ "path": work.display().to_string(), "glob": "*.txt", "type": "file" }),
         &mut tested,
     );
     let copied = work.join("copy.txt");
     run_ok(
-        "path-copy",
+        "copy-path",
         json!({ "source": file.display().to_string(), "destination": copied.display().to_string() }),
         &mut tested,
     );
     let moved = work.join("moved.txt");
     run_ok(
-        "path-move",
+        "move-path",
         json!({ "source": copied.display().to_string(), "destination": moved.display().to_string() }),
         &mut tested,
     );
     run_ok(
-        "path-remove",
+        "delete-path-permanently",
         json!({ "path": moved.display().to_string() }),
         &mut tested,
     );
@@ -106,75 +106,75 @@ fn every_catalog_tool_has_a_live_dispatch_path() {
     init_repo(&repo);
     fs::write(repo.join("a.txt"), "one\n").unwrap();
     run_ok(
-        "git-status",
+        "show-git-status",
         json!({ "path": repo.display().to_string() }),
         &mut tested,
     );
     run_ok(
-        "git-add",
+        "stage-git-changes",
         json!({ "path": repo.display().to_string(), "paths": ["a.txt"] }),
         &mut tested,
     );
     run_ok(
-        "git-commit",
+        "commit-git-staged",
         json!({ "path": repo.display().to_string(), "message": "test: initial\n- add a" }),
         &mut tested,
     );
     fs::write(repo.join("a.txt"), "two\n").unwrap();
     run_ok(
-        "git-diff",
+        "show-git-diff",
         json!({ "path": repo.display().to_string(), "paths": ["a.txt"] }),
         &mut tested,
     );
     run_ok(
-        "git-show",
+        "show-git-revision",
         json!({ "path": repo.display().to_string(), "object": "HEAD", "stat": true }),
         &mut tested,
     );
     run_ok(
-        "git-add",
+        "stage-git-changes",
         json!({ "path": repo.display().to_string(), "paths": ["a.txt"] }),
         &mut tested,
     );
     run_ok(
-        "git-amend",
+        "amend-git-commit",
         json!({ "path": repo.display().to_string(), "message": "test: amended\n- update a" }),
         &mut tested,
     );
 
     let fetch = serve_once("matrix fetch");
     run_ok(
-        "web-fetch",
+        "fetch-page-text",
         json!({ "url": fetch.url, "dump": "text" }),
         &mut tested,
     );
     fetch.join.join().unwrap();
     run_ok(
-        "web-extract",
+        "convert-html-to-text",
         json!({ "html": "<h1>Title</h1><p>Body</p>", "dump": "text" }),
         &mut tested,
     );
-    // web-search needs a live search engine; an empty call proves the dispatch path offline.
-    let search = tools::dispatch_tool_call("web-search", Some(json!({})));
+    // search-web needs a live search engine; an empty call proves the dispatch path offline.
+    let search = tools::dispatch_tool_call("search-web", Some(json!({})));
     assert_eq!(search["isError"], true, "{search}");
     assert!(result_text(&search).contains("query"), "{search}");
-    tested.push("web-search".to_string());
+    tested.push("search-web".to_string());
     let download = serve_once("download body");
     run_ok(
-        "download-to-file",
+        "download-url-to-file",
         json!({ "items": [{ "url": download.url, "path": work.join("download.txt").display().to_string() }] }),
         &mut tested,
     );
     download.join.join().unwrap();
     if cfg!(windows) {
         run_ok(
-            "proc-list",
+            "list-processes",
             json!({ "pids": [std::process::id()] }),
             &mut tested,
         );
     }
     run_ok(
-        "sqlite-query",
+        "run-sqlite-sql",
         json!({ "path": work.join("matrix.db").display().to_string(), "create": true, "sql": "CREATE TABLE t(a); INSERT INTO t VALUES (1); SELECT a FROM t" }),
         &mut tested,
     );
@@ -199,7 +199,7 @@ fn oversized_batch_read_is_truncated_under_client_limit() {
         paths.push(path.display().to_string());
     }
 
-    let result = tools::dispatch_tool_call("file-read", Some(json!({ "paths": paths })));
+    let result = tools::dispatch_tool_call("read-whole-files", Some(json!({ "paths": paths })));
     assert!(result.get("isError").is_none(), "{}", result_text(&result));
     let standard = serde_json::to_string(&result["structuredContent"]).unwrap();
     assert!(
@@ -229,7 +229,7 @@ fn oversized_batch_read_is_truncated_under_client_limit() {
 
 #[test]
 fn path_remove_deletes_via_simple_paths_array() {
-    // path-stat/dir-create 처럼 단순 paths 배열로 삭제할 수 있어야 한다(과거 items 강제 → 스키마 오용 실패).
+    // get-path-info/create-folder 처럼 단순 paths 배열로 삭제할 수 있어야 한다(과거 items 강제 → 스키마 오용 실패).
     let root = temp_dir("rust-fs-mcp-remove-paths");
     fs::create_dir_all(&root).unwrap();
     let first = root.join("one.txt");
@@ -238,7 +238,7 @@ fn path_remove_deletes_via_simple_paths_array() {
     fs::write(&second, "2").unwrap();
 
     let result = tools::dispatch_tool_call(
-        "path-remove",
+        "delete-path-permanently",
         Some(json!({ "paths": [first.display().to_string(), second.display().to_string()] })),
     );
     assert!(result.get("isError").is_none(), "{}", result_text(&result));
@@ -251,7 +251,8 @@ fn path_remove_deletes_via_simple_paths_array() {
 #[test]
 fn mysql_query_without_config_reports_how_to_enable_it() {
     // cargo test는 RUST_FS_MCP_CONFIG=none ([mysql] 미설정)
-    let result = tools::dispatch_tool_call("mysql-query", Some(json!({ "sql": "SELECT 1" })));
+    let result =
+        tools::dispatch_tool_call("query-mysql-readonly", Some(json!({ "sql": "SELECT 1" })));
     assert_eq!(result["isError"], true);
     let reason = result["_meta"]["fsMcpResult"]["errorMessage"]
         .as_str()
@@ -264,7 +265,7 @@ fn mysql_query_without_config_reports_how_to_enable_it() {
 fn redis_command_without_config_reports_how_to_enable_it() {
     // cargo test는 RUST_FS_MCP_CONFIG=none ([redis] 미설정)
     let result =
-        tools::dispatch_tool_call("redis-command", Some(json!({ "commands": [["PING"]] })));
+        tools::dispatch_tool_call("run-redis-command", Some(json!({ "commands": [["PING"]] })));
     assert_eq!(result["isError"], true);
     let reason = result["_meta"]["fsMcpResult"]["errorMessage"]
         .as_str()
@@ -296,7 +297,7 @@ fn file_replace_ast_mode_rewrites_code_only() {
     };
 
     // 미리보기 (무기록)
-    let preview = tools::dispatch_tool_call("file-replace", Some(args(true)));
+    let preview = tools::dispatch_tool_call("replace-pattern-in-files", Some(args(true)));
     assert!(
         preview.get("isError").is_none(),
         "{}",
@@ -310,7 +311,7 @@ fn file_replace_ast_mode_rewrites_code_only() {
     assert_eq!(fs::read_to_string(&code).unwrap(), source);
 
     // 적용 (주석·문자열 유지)
-    let applied = tools::dispatch_tool_call("file-replace", Some(args(false)));
+    let applied = tools::dispatch_tool_call("replace-pattern-in-files", Some(args(false)));
     assert!(
         applied.get("isError").is_none(),
         "{}",

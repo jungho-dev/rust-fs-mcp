@@ -11,7 +11,7 @@ fn measure_agent_workloads() {
     let payload = "source line with \"quotes\", \\paths and 한글\n".repeat(400);
     measure_workload("normalize-text", 2_000, || {
         response::normalize_tool_result(
-            "file-read",
+            "read-whole-files",
             response::RawResult::structured(payload.clone(), json!({ "bytes": payload.len() })),
             Duration::ZERO,
         )
@@ -24,8 +24,8 @@ fn measure_agent_workloads() {
     measure_workload("batch-text", 1_000, || {
         let entries = batch::run_batch(&inputs, |_| response::RawResult::text(payload.clone()));
         response::normalize_tool_result(
-            "file-read",
-            batch::create_batch_response("file-read", entries, true),
+            "read-whole-files",
+            batch::create_batch_response("read-whole-files", entries, true),
             Duration::ZERO,
         )
     });
@@ -43,7 +43,7 @@ fn measure_agent_workloads() {
     let line_args =
         json!({ "items": [{ "path": fixture, "start_line": 99_990, "line_count": 5 }] });
     measure_workload("late-line-range", 100, || {
-        fs_tools::handle_file_read_line_range(&line_args)
+        fs_tools::handle_read_file_lines(&line_args)
     });
     fs::remove_file(fixture).unwrap();
 }

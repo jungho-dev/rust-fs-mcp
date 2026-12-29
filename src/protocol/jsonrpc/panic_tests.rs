@@ -88,7 +88,7 @@ fn server_outlives_more_panics_than_it_has_slots() {
 
     // 2. 정상 호출
     let query = json!({ "path": ":memory:", "sql": "SELECT 41 + 1 AS answer" });
-    writeln!(input, "{}", tool_call(PANICS, "sqlite-query", query)).unwrap();
+    writeln!(input, "{}", tool_call(PANICS, "run-sqlite-sql", query)).unwrap();
     let reply = replies.recv_timeout(REPLY_LIMIT).unwrap();
     assert!(reply["result"].to_string().contains("42"), "{reply}");
 

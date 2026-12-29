@@ -26,25 +26,25 @@ const ROOT_NOTE: &str = "Absolute base of relative paths";
 // Claude Code 허용 상한
 const MAX_RESULT_SIZE_CHARS: usize = 500_000;
 const ALWAYS_LOAD: &[&str] = &[
-    "file-read",
-    "fs-search",
-    "path-find",
-    "file-edit-lines",
-    "file-edit",
-    "git-status",
-    "git-diff",
-    "dir-list",
-    "file-read-line-range",
-    "path-stat",
-    "git-show",
-    "file-write",
-    "path-remove",
-    "file-diff",
-    "web-search",
-    "web-fetch",
-    "web-extract",
-    "download-to-file",
-    "proc-list",
+    "read-whole-files",
+    "search-file-contents",
+    "find-paths-by-attributes",
+    "edit-lines-by-number",
+    "replace-text-block",
+    "show-git-status",
+    "show-git-diff",
+    "show-folder-tree",
+    "read-file-lines",
+    "get-path-info",
+    "show-git-revision",
+    "write-file",
+    "delete-path-permanently",
+    "compare-two-files",
+    "search-web",
+    "fetch-page-text",
+    "convert-html-to-text",
+    "download-url-to-file",
+    "list-processes",
 ];
 // 받기만 하고 목록에는 없는 키: 인자 파일 참조, 참조 파일 구간
 const UNLISTED_KEYS: &[&str] = &[
@@ -66,34 +66,37 @@ const UNLISTED_KEYS: &[&str] = &[
 ];
 // 최상위에 같은 옵션이 있거나 실사용이 거의 없는 항목 키 (호출 2만 7천 건 기준), 전용 도구가 있는 옵션
 const UNLISTED_ITEM_KEYS: &[(&str, &[&str])] = &[
-    ("file-read", &["isUrl", "allowMissing"]),
-    ("file-read-line-range", &["allowMissing"]),
+    ("read-whole-files", &["isUrl", "allowMissing"]),
+    ("read-file-lines", &["allowMissing"]),
     (
-        "fs-search",
+        "search-file-contents",
         &["encoding", "pattern_path", "timeout_ms", "wordMatch"],
     ),
-    ("path-find", &["empty", "minDepth", "timeout_ms"]),
     (
-        "web-search",
+        "find-paths-by-attributes",
+        &["empty", "minDepth", "timeout_ms"],
+    ),
+    (
+        "search-web",
         &["engine", "lang", "fetchTop", "fetchChars", "timeoutMs"],
     ),
     (
-        "web-fetch",
+        "fetch-page-text",
         &["timeoutMs", "maxBytes", "userAgent", "fallback"],
     ),
-    ("download-to-file", &["maxBytes", "timeoutMs"]),
+    ("download-url-to-file", &["maxBytes", "timeoutMs"]),
 ];
 // 실사용이 거의 없거나 다른 키로 되는 최상위 키
 const UNLISTED_TOP_KEYS: &[(&str, &[&str])] = &[
-    ("web-search", &["items", "query", "lang", "timeoutMs"]),
+    ("search-web", &["items", "query", "lang", "timeoutMs"]),
     // 되풀이되는 폴더 경로가 적은 도구
-    ("fs-search", &["root"]),
-    ("path-find", &["root"]),
-    ("path-stat", &["root"]),
-    ("file-write", &["root"]),
-    ("file-edit-lines", &["root"]),
+    ("search-file-contents", &["root"]),
+    ("find-paths-by-attributes", &["root"]),
+    ("get-path-info", &["root"]),
+    ("write-file", &["root"]),
+    ("edit-lines-by-number", &["root"]),
     (
-        "web-fetch",
+        "fetch-page-text",
         &[
             "fallback",
             "maxBytes",
@@ -129,7 +132,7 @@ fn full_tool_catalog_ref() -> &'static Vec<Value> {
         publish_catalog(tools, &settings().deferred_tools)
     })
 }
-// 인자 검사용 (미설정 mysql-query, redis-command 포함)
+// 인자 검사용 (미설정 query-mysql-readonly, run-redis-command 포함)
 pub fn input_schema(tool_name: &str) -> Option<&'static Value> {
     let schemas = INPUT_SCHEMAS.get_or_init(|| {
         build_tool_catalog(true, true)
@@ -142,56 +145,56 @@ pub fn input_schema(tool_name: &str) -> Option<&'static Value> {
     });
     schemas.get(tool_name)
 }
-// mysql-query는 [mysql], redis-command는 [redis] 설정 시에만 노출
+// query-mysql-readonly는 [mysql], run-redis-command는 [redis] 설정 시에만 노출
 fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
     let mut tools = vec![
         tool(
-            "file-read",
+            "read-whole-files",
             "Read Files",
-            r#"Read whole files: text (UTF-8, UTF-16, EUC-KR), images, and PDF text; use instead of cat. Put every file of one step in paths[], such as {"root":"C:/repo","paths":["a.rs","b.rs"]}. For a part of a large file use file-read-line-range, for the text of an HTML file web-extract. A cut item names the next offset; continue there instead of rereading."#,
+            r#"Read whole files: text (UTF-8, UTF-16, EUC-KR), images, and PDF text; use instead of cat. First list every file you expect to need, then send them all in one paths[], such as {"root":"C:/repo","paths":["a.rs","b.rs"]}; one file per request wastes a round trip. For a part of a large file use read-file-lines, for the text of an HTML file convert-html-to-text. A cut item names the next offset; continue there instead of rereading."#,
             read_schema(),
             true,
             None,
             Some(true),
         ),
         tool(
-            "file-read-line-range",
+            "read-file-lines",
             "Read Line Ranges",
-            r#"Read line ranges of text files with line numbers; use instead of sed -n, head, and tail. Put every range and file of one step in items[], such as {"root":"C:/repo","items":[{"path":"a.rs","start_line":40,"line_count":60},{"path":"b.log","tail_lines":30}]}. Without line_count it reads to the end of the file. A cut item names the next start_line."#,
+            r#"Read line ranges of text files with line numbers; use instead of sed -n, head, and tail. After a search, read the ranges around all useful hits in one items[], not hit by hit, such as {"root":"C:/repo","items":[{"path":"a.rs","start_line":40,"line_count":60},{"path":"b.log","tail_lines":30}]}. Without line_count it reads to the end of the file. A cut item names the next start_line."#,
             line_range_schema(),
             true,
             None,
             Some(false),
         ),
         tool(
-            "file-write",
+            "write-file",
             "Write Files",
-            "Create, overwrite, or append to text files; use instead of a heredoc or echo. No prior read is needed, and missing parent folders are created. The default mode rewrite replaces the whole file without asking. To change a part of a file, use file-edit.",
+            r#"Create, overwrite, or append to text files; use instead of a heredoc or echo. Put all files of one step in items[], such as {"items":[{"path":"C:/repo/a.md","content":"text"},{"path":"C:/repo/b.md","content":"text"}]}. No prior read is needed, and missing parent folders are created. The default mode rewrite replaces the whole file without asking. To change a part of a file, use replace-text-block."#,
             write_schema(),
             false,
             Some(true),
             Some(false),
         ),
         tool(
-            "dir-create",
+            "create-folder",
             "Create Directories",
-            "Create directories, missing parents included, like mkdir -p; an existing one is no error. Not needed before file-write, path-copy, or path-move, which create parents themselves.",
+            "Create directories, missing parents included, like mkdir -p; an existing one is no error. Not needed before write-file, copy-path, or move-path, which create parents themselves.",
             dir_create_schema(),
             false,
             Some(false),
             Some(false),
         ),
         tool(
-            "dir-list",
+            "show-folder-tree",
             "List Directories",
-            "List directory trees to a chosen depth, like ls or tree; items[] takes several roots. Depth 1 shows direct children only. Dot files are shown; node_modules, target, and .git are skipped. To filter by name, size, or time, or to sort, use path-find.",
+            "List directory trees to a chosen depth, like ls or tree; items[] takes several roots. Send it in the same message as the first searches, not before them. Depth 1 shows direct children only. Dot files are shown; node_modules, target, and .git are skipped. To filter by name, size, or time, or to sort, use find-paths-by-attributes.",
             dir_list_schema(),
             true,
             None,
             Some(false),
         ),
         tool(
-            "path-copy",
+            "copy-path",
             "Copy Paths",
             "Copy files or directories, like cp. destination is the exact new path, not a folder to copy into; missing parents are created. A directory needs recursive:true, an existing destination force:true; a directory copied onto a directory merges into it.",
             copy_schema(),
@@ -200,7 +203,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "path-move",
+            "move-path",
             "Move Paths",
             "Move or rename files or directories, like mv. destination is the exact new path; missing parents are created, and a directory needs no recursive. An existing destination needs force:true, which still refuses to replace a non-empty directory.",
             move_schema(),
@@ -209,7 +212,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "path-remove",
+            "delete-path-permanently",
             "Remove Paths",
             "Delete files or directories for good, like rm; there is no trash. Put all of them in paths[]. A directory needs recursive:true. A missing path is an error unless force is true. Of a link, only the link is removed.",
             remove_schema(),
@@ -218,25 +221,25 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "fs-search",
+            "search-file-contents",
             "Search File Contents",
-            r#"Search file contents by regex; use instead of rg or grep. Put every pattern and folder of one step in items[], such as {"items":[{"path":"src","pattern":"fn main|struct App","filePattern":"*.rs"},{"path":"app.log","pattern":"ERROR","afterLines":3}]}; path is a folder or one file. Matches carry line numbers for file-read-line-range. Hidden, gitignored, node_modules, and target files are skipped; when only they hold a match, the reply names them and the option that opens them, so leave those options out at first. .git is skipped without a word. For file names, use path-find."#,
+            r#"Search file contents by regex; use instead of rg or grep. Start here, not with pwd, ls, or a file list. Send one item for each thing the task needs, other spellings joined by |, all in one items[], such as {"items":[{"path":"src","pattern":"fn main|struct App","filePattern":"*.rs"},{"path":"app.log","pattern":"ERROR","afterLines":3}]}; path is a folder or one file. Matches carry line numbers for read-file-lines. Hidden, gitignored, node_modules, and target files are skipped; when only they hold a match, the reply names them and the option that opens them. For file names, use find-paths-by-attributes."#,
             search_regex_schema(),
             true,
             None,
             Some(false),
         ),
         tool(
-            "path-find",
+            "find-paths-by-attributes",
             "Find Paths",
-            r#"Find files and folders by name, extension, size, time, or type; use instead of find, fd, or ls -t. All filters of an item must hold, such as {"items":[{"path":"src","extension":"rs|toml","size":"+10k,-1m","sortBy":"modified","maxResults":20,"details":true}]}. Hidden, gitignored, node_modules, target, and .git entries are skipped; when only they match, the reply names the option that opens them, so leave those options out at first. For text inside files, use fs-search."#,
+            r#"Find files and folders by name, extension, size, time, or type; use instead of find, fd, or ls -t. All filters of an item must hold, such as {"items":[{"path":"src","extension":"rs|toml","size":"+10k,-1m","sortBy":"modified","maxResults":20,"details":true}]}. Hidden, gitignored, node_modules, target, and .git entries are skipped; when only they match, the reply names the option that opens them, so leave those options out at first. For text inside files, use search-file-contents."#,
             path_find_schema(),
             true,
             None,
             Some(false),
         ),
         tool(
-            "path-stat",
+            "get-path-info",
             "Path Metadata",
             "Check whether paths exist and get size and time, many in one call; use instead of ls -l, stat, or test -e. With allowMissing:true a missing path is reported, not an error. lines:true adds line count, line endings, and encoding, like wc -l and file; hash adds the SHA-256.",
             infos_schema(),
@@ -245,43 +248,43 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "file-edit",
+            "replace-text-block",
             "Replace Text Blocks",
-            "Replace exact text blocks in existing files; use instead of sed -i. Put all edits of one step, for one or many files, in items[]; no prior read is required. old_string is copied from the file with its indentation, without line numbers, and must match exactly once: add surrounding lines, or set replace_all. An empty new_string deletes the block. Items on one file apply in order; a failed item changes nothing, the others still apply. For a pattern, use file-replace.",
+            "Replace exact text blocks in existing files; use instead of sed -i. Put all edits of one step, for one or many files, in items[]; no prior read is required. old_string is copied from the file with its indentation, without line numbers, and must match exactly once: add surrounding lines, or set replace_all. An empty new_string deletes the block. Items on one file apply in order; a failed item changes nothing, the others still apply. For a pattern, use replace-pattern-in-files.",
             edit_schema(),
             false,
             Some(true),
             Some(false),
         ),
         tool(
-            "file-edit-lines",
+            "edit-lines-by-number",
             "Edit File Lines",
-            "Replace, insert, or delete lines by the numbers that file-read-line-range and fs-search show. replacement takes the place of start_line to end_line and is always required; an empty one deletes the lines. after:true inserts below end_line and removes nothing. Items on one file apply in order, each to the already changed file, so list them bottom-up. When the numbers may be stale, use file-edit.",
+            "Replace, insert, or delete lines by the numbers that read-file-lines and search-file-contents show. replacement takes the place of start_line to end_line and is always required; an empty one deletes the lines. after:true inserts below end_line and removes nothing. Items on one file apply in order, each to the already changed file, so list them bottom-up. When the numbers may be stale, use replace-text-block.",
             edit_lines_schema(),
             false,
             Some(true),
             Some(false),
         ),
         tool(
-            "file-replace",
+            "replace-pattern-in-files",
             "Replace by Pattern",
-            "Find and replace by regex, literal text, or syntax pattern in files, like sed -i or sd; one file per item, all files of one step in items[]. dryRun:true writes nothing and returns the diff with the number of replacements; when you do not know that number, leave out expectedReplacements. Case-sensitive unless ignoreCase is true. A regex replacement takes $1 and ${name}; before a letter write ${1}. If one item fails its check, no file is written; a pattern without a match fails only when expectedReplacements is set. For one known text block, use file-edit.",
+            "Find and replace by regex, literal text, or syntax pattern in files, like sed -i or sd; one file per item, all files of one step in items[]. dryRun:true writes nothing and returns the diff with the number of replacements; when you do not know that number, leave out expectedReplacements. Case-sensitive unless ignoreCase is true. A regex replacement takes $1 and ${name}; before a letter write ${1}. If one item fails its check, no file is written; a pattern without a match fails only when expectedReplacements is set. For one known text block, use replace-text-block.",
             replace_schema(),
             false,
             Some(true),
             Some(false),
         ),
         tool(
-            "file-diff",
+            "compare-two-files",
             "Compare Files",
-            "Compare two files, or a file with given text, as a unified diff, like diff -u; no git needed. An item takes path as the old side and exactly one of otherPath, content, or content_path as the new side. For changes in a repository, use git-diff.",
+            "Compare two files, or a file with given text, as a unified diff, like diff -u; no git needed. An item takes path as the old side and exactly one of otherPath, content, or content_path as the new side. For changes in a repository, use show-git-diff.",
             file_diff_schema(),
             true,
             None,
             Some(false),
         ),
         tool(
-            "git-add",
+            "stage-git-changes",
             "Stage Git Files",
             "Stage changes, like git add. Name the files in paths[], relative to path; without paths, everything below path is staged, untracked files included. To add an ignored file, name it in paths[] with force:true; force without paths stages every ignored file, secrets included.",
             git_add_schema(),
@@ -290,7 +293,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "git-amend",
+            "amend-git-commit",
             "Amend Git Commit",
             r#"Amend the last commit: message, author, or content. What is staged goes in; filesToStage adds only those files instead. Without a message the old one stays; a new one needs a Conventional Commit header such as "fix: short summary"."#,
             git_amend_schema(),
@@ -299,7 +302,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "git-commit",
+            "commit-git-staged",
             "Create Git Commit",
             r#"Create a commit from what is staged. The message must start with a Conventional Commit header such as "fix: short summary", or the call is refused. filesToStage commits only those files, new ones included, relative to path, and leaves other staged entries staged."#,
             git_commit_schema(),
@@ -308,7 +311,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "git-diff",
+            "show-git-diff",
             "Show Git Diff",
             "Show changes as a diff: working tree against index by default, index against HEAD with staged:true, one revision (source) against the working tree, or two (source, target). path only locates the repository: the diff covers all of it unless paths[] names files, relative to path. On a large change start with stat or nameOnly. Untracked files do not appear.",
             git_diff_schema(),
@@ -317,7 +320,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "git-show",
+            "show-git-revision",
             "Show Git Objects",
             "Show commits, or with filePath a file as it was at a revision, like git show. object is one revision (HEAD when omitted), objects[] several; stat returns a summary of the changed files. filePath is relative to path.",
             git_show_schema(),
@@ -326,7 +329,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "git-status",
+            "show-git-status",
             "Show Git Status",
             "Show the branch and the staged, changed, untracked, and conflicted files of the repository that holds path, like git status --porcelain --branch.",
             git_status_schema(),
@@ -335,36 +338,36 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
             Some(false),
         ),
         tool(
-            "web-search",
+            "search-web",
             "Search the Web",
-            "Search the web and return title, URL, and snippet. Put all queries of one step in queries[]. fetchTop:3 also returns the text of the top hits, which saves a web-fetch round. Operators such as site:, quotes, and -word work in the query.",
+            "Search the web and return title, URL, and snippet. Put all queries of one step in queries[]. fetchTop:3 also returns the text of the top hits, which saves a fetch-page-text round. Operators such as site:, quotes, and -word work in the query.",
             web_search_schema(),
             true,
             None,
             Some(true),
         ),
         tool(
-            "web-fetch",
+            "fetch-page-text",
             "Fetch URLs",
-            "Fetch web pages, JSON, or PDF text by URL; use instead of curl to read. Put several URLs in items[]. dump readability keeps only the article, links only the links, html the raw source. Limit long pages with maxChars; a cut body names the next offset. A refused page is tried by other routes, such as the Wayback Machine. Private network addresses are refused; localhost works. To save a file, use download-to-file.",
+            "Fetch web pages, JSON, or PDF text by URL; use instead of curl to read. Put several URLs in items[]. dump readability keeps only the article, links only the links, html the raw source. Limit long pages with maxChars; a cut body names the next offset. A refused page is tried by other routes, such as the Wayback Machine. Private network addresses are refused; localhost works. To save a file, use download-url-to-file.",
             web_fetch_schema(),
             true,
             None,
             Some(true),
         ),
         tool(
-            "web-extract",
+            "convert-html-to-text",
             "Extract HTML Content",
-            "Turn a local HTML file (path) or HTML text (html) into markdown, text, links, or only the article, without network; far shorter than reading the raw markup with file-read. Give exactly one of path and html per item. For a URL, use web-fetch.",
+            "Turn a local HTML file (path) or HTML text (html) into markdown, text, links, or only the article, without network; far shorter than reading the raw markup with read-whole-files. Give exactly one of path and html per item. For a URL, use fetch-page-text.",
             web_extract_schema(),
             true,
             None,
             Some(false),
         ),
         tool(
-            "download-to-file",
+            "download-url-to-file",
             "Download Files",
-            "Download URLs to local files, like curl -o; several in one items[] call. path is the full target file, and missing parent folders are created. An existing file needs overwrite:true. Only a complete download is saved. To read a page, use web-fetch.",
+            "Download URLs to local files, like curl -o; several in one items[] call. path is the full target file, and missing parent folders are created. An existing file needs overwrite:true. Only a complete download is saved. To read a page, use fetch-page-text.",
             download_schema(),
             false,
             Some(true),
@@ -373,7 +376,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
     ];
     if cfg!(windows) {
         tools.push(tool(
-            "proc-list",
+            "list-processes",
             "List Processes",
             "List running Windows processes with PID and memory; use instead of tasklist. name is a glob on the whole image name: node finds node.exe, *node* every name that contains it. Command lines are not shown.",
             proc_list_schema(),
@@ -383,7 +386,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         ));
     }
     tools.push(tool(
-        "sqlite-query",
+        "run-sqlite-sql",
         "Run SQLite SQL",
         "Run SQL on a local SQLite file, or on :memory:, and return rows as JSON lines; use instead of sqlite3. path and sql (or sql_path) are required. sql may hold several statements separated by semicolons, so a schema, inserts, and the final SELECT fit in one call. Writes apply at once: set readOnly:true to read, create:true for a new file in an existing folder, transaction:true to undo everything on an error. The tables are in sqlite_schema; dot-commands do not work.",
         sqlite_query_schema(),
@@ -393,7 +396,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
     ));
     if with_mysql {
         tools.push(tool(
-            "mysql-query",
+            "query-mysql-readonly",
             "Query MySQL",
             "Run one read-only SQL statement (SELECT, SHOW, DESCRIBE, EXPLAIN, or WITH) on the configured MySQL server. Look up the columns with DESCRIBE first, and put a small LIMIT on every SELECT. Values go into the SQL text; there are no parameters. EXPLAIN ANALYZE, locking reads, and functions such as SLEEP are refused.",
             mysql_query_schema(),
@@ -404,7 +407,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
     }
     if with_redis {
         tools.push(tool(
-            "redis-command",
+            "run-redis-command",
             "Run Redis Commands",
             r#"Run Redis commands on a server from config.toml, up to 100 in one call, each as an array, such as {"commands":[["GET","a"],["HGETALL","b"]]}. Writes apply at once. To list keys, use ["SCAN","0","MATCH","user:*"] with scanAll:true, not KEYS; a returned cursor other than 0 means more keys remain. Choose the database with db, not SELECT. Scripts, SUBSCRIBE, and commands such as CONFIG SET and SHUTDOWN are refused, but FLUSHDB, FLUSHALL, and CLIENT KILL do run. Outside MULTI, the first error stops the commands after it."#,
             redis_command_schema(),
@@ -1398,12 +1401,12 @@ mod tests {
         };
         let base = if cfg!(windows) { 27 } else { 26 };
         assert_eq!(names(false).len(), base);
-        assert!(!names(false).contains(&"mysql-query".to_string()));
+        assert!(!names(false).contains(&"query-mysql-readonly".to_string()));
         assert_eq!(names(true).len(), base + 1);
         let catalog = build_tool_catalog(true, false);
         let mysql = catalog
             .iter()
-            .find(|tool| tool["name"] == "mysql-query")
+            .find(|tool| tool["name"] == "query-mysql-readonly")
             .unwrap();
         assert_eq!(mysql["annotations"]["readOnlyHint"], true);
         assert!(mysql["inputSchema"]["properties"]["sql"].is_object());
@@ -1417,11 +1420,11 @@ mod tests {
         assert!(
             !build_tool_catalog(false, false)
                 .iter()
-                .any(|tool| tool["name"] == "redis-command")
+                .any(|tool| tool["name"] == "run-redis-command")
         );
         let redis = catalog
             .iter()
-            .find(|tool| tool["name"] == "redis-command")
+            .find(|tool| tool["name"] == "run-redis-command")
             .unwrap();
         assert_eq!(redis["annotations"]["readOnlyHint"], false);
         assert_eq!(redis["annotations"]["destructiveHint"], true);
@@ -1438,38 +1441,38 @@ mod tests {
             .collect::<Vec<_>>();
         names.sort();
         let mut expected = vec![
-            "dir-create",
-            "dir-list",
-            "file-diff",
-            "file-edit",
-            "file-edit-lines",
-            "file-read",
-            "file-read-line-range",
-            "file-replace",
-            "file-write",
-            "git-add",
-            "git-amend",
-            "git-commit",
-            "git-diff",
-            "git-show",
-            "git-status",
-            "path-copy",
-            "path-find",
-            "path-move",
-            "path-remove",
-            "path-stat",
-            "fs-search",
-            "web-search",
-            "web-fetch",
-            "web-extract",
-            "download-to-file",
-            "sqlite-query",
+            "create-folder",
+            "show-folder-tree",
+            "compare-two-files",
+            "replace-text-block",
+            "edit-lines-by-number",
+            "read-whole-files",
+            "read-file-lines",
+            "replace-pattern-in-files",
+            "write-file",
+            "stage-git-changes",
+            "amend-git-commit",
+            "commit-git-staged",
+            "show-git-diff",
+            "show-git-revision",
+            "show-git-status",
+            "copy-path",
+            "find-paths-by-attributes",
+            "move-path",
+            "delete-path-permanently",
+            "get-path-info",
+            "search-file-contents",
+            "search-web",
+            "fetch-page-text",
+            "convert-html-to-text",
+            "download-url-to-file",
+            "run-sqlite-sql",
         ]
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
         if cfg!(windows) {
-            expected.push("proc-list".to_string());
+            expected.push("list-processes".to_string());
         }
         expected.sort();
         assert_eq!(names, expected);
@@ -1522,7 +1525,7 @@ mod tests {
         let tools = tool_catalog();
         let search = tools
             .iter()
-            .find(|tool| tool["name"] == "fs-search")
+            .find(|tool| tool["name"] == "search-file-contents")
             .unwrap();
         let rules = &search["inputSchema"]["properties"]["items"]["items"]["properties"];
         assert_eq!(rules["respectGitignore"]["default"], true);
@@ -1546,7 +1549,7 @@ mod tests {
     }
     #[test]
     fn deferred_names_leave_the_upfront_set_only() {
-        let deferred = ["git-show".to_string(), "no-such-tool".to_string()];
+        let deferred = ["show-git-revision".to_string(), "no-such-tool".to_string()];
         let tools = publish_catalog(build_tool_catalog(false, false), &deferred);
         assert_eq!(tools.len(), build_tool_catalog(false, false).len());
         for tool in &tools {
@@ -1554,7 +1557,7 @@ mod tests {
             let upfront = tool["_meta"]["anthropic/alwaysLoad"] == json!(true);
             assert_eq!(
                 upfront,
-                ALWAYS_LOAD.contains(&name) && name != "git-show",
+                ALWAYS_LOAD.contains(&name) && name != "show-git-revision",
                 "{name}"
             );
             assert!(
@@ -1572,27 +1575,27 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect::<Vec<_>>();
         let mut expected = vec![
-            "file-read",
-            "file-read-line-range",
-            "file-write",
-            "dir-list",
-            "path-remove",
-            "fs-search",
-            "path-find",
-            "path-stat",
-            "file-edit",
-            "file-edit-lines",
-            "file-diff",
-            "git-diff",
-            "git-show",
-            "git-status",
-            "web-search",
-            "web-fetch",
-            "web-extract",
-            "download-to-file",
+            "read-whole-files",
+            "read-file-lines",
+            "write-file",
+            "show-folder-tree",
+            "delete-path-permanently",
+            "search-file-contents",
+            "find-paths-by-attributes",
+            "get-path-info",
+            "replace-text-block",
+            "edit-lines-by-number",
+            "compare-two-files",
+            "show-git-diff",
+            "show-git-revision",
+            "show-git-status",
+            "search-web",
+            "fetch-page-text",
+            "convert-html-to-text",
+            "download-url-to-file",
         ];
         if cfg!(windows) {
-            expected.push("proc-list");
+            expected.push("list-processes");
         }
         assert_eq!(marked, expected);
     }
@@ -1610,7 +1613,7 @@ mod tests {
         let tools = tool_catalog();
         let tool = tools
             .iter()
-            .find(|tool| tool["name"] == "file-read-line-range")
+            .find(|tool| tool["name"] == "read-file-lines")
             .unwrap();
         let item_props = &tool["inputSchema"]["properties"]["items"]["items"]["properties"];
 
@@ -1649,7 +1652,7 @@ mod tests {
         let tools = tool_catalog();
         let tool = tools
             .iter()
-            .find(|tool| tool["name"] == "file-edit-lines")
+            .find(|tool| tool["name"] == "edit-lines-by-number")
             .unwrap();
         let item_props = &tool["inputSchema"]["properties"]["items"]["items"]["properties"];
 
@@ -1658,14 +1661,14 @@ mod tests {
             assert_eq!(item_props[key]["minimum"], json!(1), "{key} minimum");
         }
     }
-    // git-diff advertised autoExclude but no handler ever honored it; contextLines is now
+    // show-git-diff advertised autoExclude but no handler ever honored it; contextLines is now
     // wired to --unified, so it stays.
     #[test]
     fn git_diff_drops_dead_auto_exclude() {
         let tools = tool_catalog();
         let tool = tools
             .iter()
-            .find(|tool| tool["name"] == "git-diff")
+            .find(|tool| tool["name"] == "show-git-diff")
             .unwrap();
         let props = &tool["inputSchema"]["properties"];
 
@@ -1673,13 +1676,13 @@ mod tests {
         assert!(props.get("includeUntracked").is_none());
         assert!(props.get("contextLines").is_some());
     }
-    // file-read advertised an unused generic `options` bag; no handler ever read it.
+    // read-whole-files advertised an unused generic `options` bag; no handler ever read it.
     #[test]
     fn file_read_drops_dead_options() {
         let tools = tool_catalog();
         let tool = tools
             .iter()
-            .find(|tool| tool["name"] == "file-read")
+            .find(|tool| tool["name"] == "read-whole-files")
             .unwrap();
         let item_props = &tool["inputSchema"]["properties"]["items"]["items"]["properties"];
 
@@ -1690,7 +1693,12 @@ mod tests {
     #[test]
     fn declares_titles_and_explicit_hints() {
         let tools = tool_catalog();
-        let open_world = ["file-read", "web-search", "web-fetch", "download-to-file"];
+        let open_world = [
+            "read-whole-files",
+            "search-web",
+            "fetch-page-text",
+            "download-url-to-file",
+        ];
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();
             let annotations = &tool["annotations"];
@@ -1707,16 +1715,19 @@ mod tests {
             let schema = serde_json::to_string(&tool["inputSchema"]).unwrap();
             assert!(!schema.contains("exclusiveMinimum"), "{name}");
         }
-        let git_add = tools.iter().find(|tool| tool["name"] == "git-add").unwrap();
+        let git_add = tools
+            .iter()
+            .find(|tool| tool["name"] == "stage-git-changes")
+            .unwrap();
         assert_eq!(git_add["annotations"]["destructiveHint"], json!(true));
     }
-    // git-diff check flag drives `git diff --check`; it must be advertised in the schema.
+    // show-git-diff check flag drives `git diff --check`; it must be advertised in the schema.
     #[test]
     fn git_diff_advertises_check() {
         let tools = tool_catalog();
         let tool = tools
             .iter()
-            .find(|tool| tool["name"] == "git-diff")
+            .find(|tool| tool["name"] == "show-git-diff")
             .unwrap();
         assert!(tool["inputSchema"]["properties"].get("check").is_some());
     }
@@ -1725,19 +1736,23 @@ mod tests {
     fn integrated_tools_declare_preview_and_hints() {
         let tools = tool_catalog();
         let find = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
-        for name in ["file-edit", "file-edit-lines", "file-replace"] {
+        for name in [
+            "replace-text-block",
+            "edit-lines-by-number",
+            "replace-pattern-in-files",
+        ] {
             let checked = input_schema(name).unwrap();
             let item_props = &checked["properties"]["items"]["items"]["properties"];
             assert_eq!(item_props["dryRun"]["default"], json!(false), "{name}");
         }
-        for name in ["path-find", "file-diff"] {
+        for name in ["find-paths-by-attributes", "compare-two-files"] {
             assert_eq!(
                 find(name)["annotations"]["readOnlyHint"],
                 json!(true),
                 "{name}"
             );
         }
-        let replace = &find("file-replace")["annotations"];
+        let replace = &find("replace-pattern-in-files")["annotations"];
         assert_eq!(replace["readOnlyHint"], json!(false));
         assert_eq!(replace["destructiveHint"], json!(true));
     }

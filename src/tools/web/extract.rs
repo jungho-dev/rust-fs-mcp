@@ -1,7 +1,7 @@
 //! extract.rs
 //! tools::web::extract
 //!
-//! web-extract handler: offline HTML -> text / markdown / links / readability conversion.
+//! convert-html-to-text handler: offline HTML -> text / markdown / links / readability conversion.
 //! Files are decoded by BOM, declared charset, or detection; binary and empty input is an error.
 //!
 
@@ -14,11 +14,11 @@ use crate::tools::args::common::readable_path;
 use serde_json::{Value, json};
 use std::fs;
 
-// 인라인 HTML 합산이 이 미만이면 web-extract는 순차 실행이 더 싸다(go extractParallelBytes).
+// 인라인 HTML 합산이 이 미만이면 convert-html-to-text는 순차 실행이 더 싸다(go extractParallelBytes).
 const EXTRACT_PARALLEL_BYTES: usize = 128 * 1024;
 
-// 1. web-extract (offline HTML conversion) ------------------------------------
-pub fn handle_web_extract(args: &Value) -> RawResult {
+// 1. convert-html-to-text (offline HTML conversion) ---------------------------
+pub fn handle_convert_html_to_text(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -42,7 +42,7 @@ pub fn handle_web_extract(args: &Value) -> RawResult {
     } else {
         run_batch_parallel(items, parallel_plan(), extract_one)
     };
-    create_batch_response("web-extract", results, true)
+    create_batch_response("convert-html-to-text", results, true)
 }
 
 fn extract_one(item: &Value) -> RawResult {
@@ -67,7 +67,7 @@ fn extract_one(item: &Value) -> RawResult {
         };
         if let Some(kind) = binary_body("", &bytes) {
             return RawResult::error(format!(
-                "{shown} is {kind}, not HTML; open it with file-read"
+                "{shown} is {kind}, not HTML; open it with read-whole-files"
             ));
         }
         (shown, decode_body("text/html", &bytes))
@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn web_extract_inline_markdown() {
-        let result = handle_web_extract(&json!({
+        let result = handle_convert_html_to_text(&json!({
             "items": [{ "html": "<h1>Hi</h1><p>Body</p>", "dump": "markdown" }]
         }));
         assert!(!result.is_error);
@@ -117,8 +117,9 @@ mod tests {
             ),
             (json!(null), "[b](b) ![i](/i.png)"),
         ] {
-            let result =
-                handle_web_extract(&json!({ "items": [{ "html": html, "baseUrl": base }] }));
+            let result = handle_convert_html_to_text(
+                &json!({ "items": [{ "html": html, "baseUrl": base }] }),
+            );
             let text = result.content[0]["text"].as_str().unwrap_or_default();
             assert!(text.contains(expected), "{base}: {text}");
         }
@@ -126,7 +127,7 @@ mod tests {
 
     #[test]
     fn web_extract_requires_html_or_path() {
-        let result = handle_web_extract(&json!({ "items": [{ "dump": "text" }] }));
+        let result = handle_convert_html_to_text(&json!({ "items": [{ "dump": "text" }] }));
         // Batch of one failing item marks the whole response as error.
         assert!(result.is_error);
     }

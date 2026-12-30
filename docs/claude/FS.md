@@ -47,7 +47,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 ### 3. Load This Guide
 
 1. **Instruction file**
-    - Claude Code reads the project `CLAUDE.md` and the user file `~/.claude/CLAUDE.md`.
+    - Claude Code reads the project `CLAUDE.md` and the user file `~/.claude/CLAUDE.md`; since 2.1.277 it can also read a project's `AGENTS.md` when there is no `CLAUDE.md`.
     - Copy this file next to `CLAUDE.md` and import it with an `@FS.md` line, or paste its sections into `CLAUDE.md` directly.
     - A relative import path resolves from the file that holds the import, not from the working directory.
     - A project `CLAUDE.md` import that resolves outside the working directory shows a one-time approval dialog; imports in `~/.claude/CLAUDE.md` load without it.
@@ -110,9 +110,10 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Text or regex search, single or batched, including code identifiers: `search-file-contents`.
     - `search-file-contents` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and `\r` or `\r$` finds CRLF lines, but with `multiline: true` write `\r\n` instead of `\r$`; a pattern that needs `\n` is an error without it.
     - `search-file-contents` skips junction directories; search the real path instead, and pass `followLinks: true` to `find-paths-by-attributes` when the tree sits behind a junction or symlink.
+    - `outputMode` of a `search-file-contents` item answers like `rg -l` (`files_with_matches`), `rg -c` (`count`), or `rg -o` (`only_matching`), and `invertMatch: true` like `rg -v`; use them instead of a shell search.
     - `afterLines` and `beforeLines` of a `search-file-contents` item set the context of one side, like `rg -A` and `rg -B`, so a function body comes with its match and needs no second read.
     - `root` names one absolute folder for a call of the read, search, edit, write, and `get-path-info` tools, `replace-pattern-in-files` excepted; the relative paths of its items are joined to it, so a long folder path is sent once.
-    - `search-file-contents` `totalCount` counts matched lines only, excluding file headings and context lines; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
+    - `search-file-contents` `totalCount` counts matched lines, never headings or context lines, but files with `files_with_matches` and matched parts with `only_matching`; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
     - `search-file-contents` heads each file with its path below the searched folder (`./src/main.rs`), and a search in one file has no heading: join that path to the searched folder, or send the folder as `root`, before you read or edit the file.
     - A bracketed line above the `search-file-contents` matches names what was not searched and the option that includes it; read it before you conclude that a text is absent.
     - When a code graph or `LSP` is available, structural questions (symbols, callers, dependencies) go there first, and `search-file-contents` serves text checks.

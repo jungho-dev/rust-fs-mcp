@@ -99,9 +99,10 @@ command = "/absolute/path/to/rust-fs-mcp"
     - Text or regex search, single or batched, including code identifiers: `search-file-contents`.
     - `search-file-contents` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and `\r` or `\r$` finds CRLF lines, but with `multiline: true` write `\r\n` instead of `\r$`; a pattern that needs `\n` is an error without it.
     - `search-file-contents` skips junction directories; search the real path instead, and pass `followLinks: true` to `find-paths-by-attributes` when the tree sits behind a junction or symlink.
+    - `outputMode` of a `search-file-contents` item answers like `rg -l` (`files_with_matches`), `rg -c` (`count`), or `rg -o` (`only_matching`), and `invertMatch: true` like `rg -v`; use them instead of a shell search.
     - `afterLines` and `beforeLines` of a `search-file-contents` item set the context of one side, like `rg -A` and `rg -B`, so a function body comes with its match and needs no second read.
     - `root` names one absolute folder for a call of the read, search, edit, write, and `get-path-info` tools, `replace-pattern-in-files` excepted; the relative paths of its items are joined to it, so a long folder path is sent once.
-    - `search-file-contents` `totalCount` counts matched lines only, excluding file headings and context lines; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
+    - `search-file-contents` `totalCount` counts matched lines, never headings or context lines, but files with `files_with_matches` and matched parts with `only_matching`; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
     - `search-file-contents` heads each file with its path below the searched folder (`./src/main.rs`), and a search in one file has no heading: join that path to the searched folder, or send the folder as `root`, before you read or edit the file.
     - A bracketed line above the `search-file-contents` matches names what was not searched and the option that includes it; read it before you conclude that a text is absent.
     - When a code graph is available, structural questions (symbols, callers, dependencies) go to the graph first, and `search-file-contents` serves text checks.
@@ -176,7 +177,7 @@ command = "/absolute/path/to/rust-fs-mcp"
 ## Host Limits
 
 1. **Timeouts**
-    - `startup_timeout_sec` defaults to 10 seconds and `tool_timeout_sec` to 60 seconds per server; raise `tool_timeout_sec` for long batched searches or downloads.
+    - `startup_timeout_sec` defaults to 30 seconds and `tool_timeout_sec` to 300 seconds per server (Codex 0.180.0); raise `tool_timeout_sec` for long batched searches or downloads.
 2. **Approval**
     - `default_tools_approval_mode` sets the default approval for this server's tools: `auto`, `prompt`, `writes`, or `approve`.
     - `writes` prompts only for tools not marked read-only; the server marks `read-whole-files`, `read-file-lines`, `show-folder-tree`, `search-file-contents`, `find-paths-by-attributes`, `get-path-info`, `compare-two-files`, `show-git-status`, `show-git-diff`, `show-git-revision`, `search-web`, `fetch-page-text`, `convert-html-to-text`, `list-processes`, and `query-mysql-readonly` with `readOnlyHint: true`.
@@ -186,7 +187,7 @@ command = "/absolute/path/to/rust-fs-mcp"
     - `tools.<tool>.output_token_limit` sets a token budget for one tool's output.
 4. **Result shape**
     - The server matches the `initialize` client name `codex-mcp-client` (recorded from Codex 0.166.0) and returns each result as one plain `content` text block with no `structuredContent`, so the body and images reach the model.
-    - Codex results keep the default 30,000-byte budget; in a Codex 0.166.0 check, 47 KB and 58 KB MCP results reached the model intact, so the server budget, not Codex, cuts large results.
+    - Codex results keep the default 30,000-byte budget. Codex 0.180.0 itself cuts an MCP result at about 48,000 bytes unless `output_token_limit` says otherwise, so the server budget cuts first.
     - Continue a truncated item from its `next:` marker instead of widening the call.
     - The server sends no `instructions`; usage lives in `docs/codex/FS.md`.
     - A `read-whole-files` image arrives as an image block after the text block.

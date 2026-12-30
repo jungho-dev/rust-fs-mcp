@@ -61,7 +61,7 @@ opencode mcp add rust-fs-mcp --global -- /absolute/path/to/rust-fs-mcp
 
 1. **Instruction file**
     - OpenCode loads `~/.config/opencode/AGENTS.md` globally, then every `AGENTS.md` from the workspace directory toward the home directory, stopping at the project root for a workspace outside the home directory.
-    - OpenCode V2 recognizes `AGENTS.md` only and does not fall back to `CLAUDE.md`.
+    - In a directory without `AGENTS.md`, OpenCode reads `CLAUDE.md` instead, and without a global `AGENTS.md` it reads `~/.claude/CLAUDE.md`; `OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1` turns that off.
     - The `instructions` array in `opencode.json` adds files, globs, or URLs after the `AGENTS.md` files, so save this file and list its path there.
     - A relative entry is searched in each directory from the workspace up to the project root, a `~/` entry resolves from the home directory, and an absolute entry is used as written.
     - OpenCode documents no import syntax for `AGENTS.md`, so list this file in `instructions` or paste its sections into `AGENTS.md` instead of linking to it.
@@ -130,9 +130,10 @@ opencode mcp add rust-fs-mcp --global -- /absolute/path/to/rust-fs-mcp
     - Text or regex search, single or batched, including code identifiers: `search-file-contents`.
     - `search-file-contents` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and `\r` or `\r$` finds CRLF lines, but with `multiline: true` write `\r\n` instead of `\r$`; a pattern that needs `\n` is an error without it.
     - `search-file-contents` skips junction directories; search the real path instead, and pass `followLinks: true` to `find-paths-by-attributes` when the tree sits behind a junction or symlink.
+    - `outputMode` of a `search-file-contents` item answers like `rg -l` (`files_with_matches`), `rg -c` (`count`), or `rg -o` (`only_matching`), and `invertMatch: true` like `rg -v`; use them instead of a shell search.
     - `afterLines` and `beforeLines` of a `search-file-contents` item set the context of one side, like `rg -A` and `rg -B`, so a function body comes with its match and needs no second read.
     - `root` names one absolute folder for a call of the read, search, edit, write, and `get-path-info` tools, `replace-pattern-in-files` excepted; the relative paths of its items are joined to it, so a long folder path is sent once.
-    - `search-file-contents` `totalCount` counts matched lines only, excluding file headings and context lines; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
+    - `search-file-contents` `totalCount` counts matched lines, never headings or context lines, but files with `files_with_matches` and matched parts with `only_matching`; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
     - `search-file-contents` heads each file with its path below the searched folder (`./src/main.rs`), and a search in one file has no heading: join that path to the searched folder, or send the folder as `root`, before you read or edit the file.
     - A bracketed line above the `search-file-contents` matches names what was not searched and the option that includes it; read it before you conclude that a text is absent.
     - When a code graph is available, structural questions (symbols, callers, dependencies) go to the graph first, and `search-file-contents` serves text checks.
@@ -221,13 +222,13 @@ opencode mcp add rust-fs-mcp --global -- /absolute/path/to/rust-fs-mcp
     - `mcp.timeout` sets the defaults, and the server's own `timeout` object overrides them, in milliseconds.
 4. **Server instructions**
     - OpenCode adds the instructions a server returns at initialization to the system prompt; this server returns none.
-    - It omits them when the agent's permissions deny every tool of the server, or deny `execute` for a server that uses Code Mode.
+    - It omits them when the agent's permissions deny every tool of the server.
 5. **Permissions**
     - A permission rule for an MCP tool uses the action `<server>_<tool>` with resource `*`, so `rust-fs-mcp_*` matches every tool from this server.
     - The default base policy allows every action, so `rust-fs-mcp` tools run without a prompt until a rule sets `ask` or `deny`.
     - The last matching rule wins, so a narrower rule follows the broad one.
     - OpenCode matches MCP tools by name only; path rules such as `external_directory` do not apply to the paths in their arguments.
-    - With Code Mode on, a `deny` for `execute` also removes every MCP tool reached only through Code Mode.
+    - With Code Mode on, a `deny` for `execute` turns Code Mode off and lists its MCP tools directly, so it does not block them.
 
 ```json
 {

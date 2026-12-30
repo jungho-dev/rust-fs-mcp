@@ -5,7 +5,7 @@
 1. **Scope**
     - The routing guide GitHub Copilot in VS Code loads so the agent prefers `rust-fs-mcp` tools over its built-in tools for file, search, git, and web work.
     - It covers only the routes the server provides; build, test, and runtime work stays on the terminal.
-    - VS Code runs agent sessions in a Local harness or a Copilot harness; the built-in tool names below are the Local harness reference names, and the Copilot harness lists its own tools in the **Tools** tab.
+    - VS Code runs agent sessions in the Copilot harness or the Local harness, which VS Code has deprecated; the built-in tool names below are the Local harness reference names, and the Copilot harness lists its own tools in the **Tools** tab.
     - It also covers GitHub Copilot CLI (`copilot`): sections and items labeled CLI apply to the CLI only, and the rest describes VS Code.
 2. **Tool names**
     - Server tool names are hyphenated (`read-whole-files`), and this guide uses those short names.
@@ -22,9 +22,31 @@
 
 ## Setup
 
-### 1. Register With .vscode/mcp.json
+### 1. Register With The Portable Format
 
-1. **VS Code format**
+1. **Copilot format**
+    - Workspace-root `.mcp.json`, or `~/.copilot/mcp-config.json` (`$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is set) for the user, defines servers under a top-level `mcpServers` object.
+    - Copilot harness sessions read this format directly. VS Code expects `type`, and Copilot CLI also expects `args` and `tools`.
+    - Do not copy an entry between the two formats without checking the top-level key.
+    - Copilot CLI also reads `~/.copilot/mcp-config.json` and documents more required fields for a local entry; use the CLI entry in section 5 for that file.
+
+```json
+{
+  "mcpServers": {
+    "rust-fs-mcp": {
+      "type": "stdio",
+      "command": "/absolute/path/to/rust-fs-mcp",
+      "args": [],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+### 2. Register With .vscode/mcp.json
+
+1. **Local harness format**
+    - Only for existing Local harness setups; a new setup uses the portable format above.
     - `.vscode/mcp.json` in the workspace, or `mcp.json` in the user profile (**MCP: Open User Configuration**), defines servers under a top-level `servers` object.
     - Each stdio entry needs `type: "stdio"` and `command`; the server takes no arguments, so `command` is the absolute binary path.
     - Copilot harness sessions do not read this file directly; VS Code forwards eligible servers from it to the session.
@@ -36,24 +58,6 @@
   "servers": {
     "rust-fs-mcp": {
       "type": "stdio",
-      "command": "/absolute/path/to/rust-fs-mcp"
-    }
-  }
-}
-```
-
-### 2. Register With The Portable Format
-
-1. **Copilot format**
-    - Workspace-root `.mcp.json`, or `~/.copilot/mcp-config.json` (`$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is set) for the user, defines servers under a top-level `mcpServers` object.
-    - Copilot harness sessions read this format directly.
-    - Do not copy an entry between the two formats without checking the top-level key.
-    - Copilot CLI also reads `~/.copilot/mcp-config.json` and documents more required fields for a local entry; use the CLI entry in section 5 for that file.
-
-```json
-{
-  "mcpServers": {
-    "rust-fs-mcp": {
       "command": "/absolute/path/to/rust-fs-mcp"
     }
   }
@@ -201,9 +205,10 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Text or regex search, single or batched, including code identifiers: `search-file-contents`.
     - `search-file-contents` treats CRLF and LF files alike: `^` and `$` match at line edges in both, and `\r` or `\r$` finds CRLF lines, but with `multiline: true` write `\r\n` instead of `\r$`; a pattern that needs `\n` is an error without it.
     - `search-file-contents` skips junction directories; search the real path instead, and pass `followLinks: true` to `find-paths-by-attributes` when the tree sits behind a junction or symlink.
+    - `outputMode` of a `search-file-contents` item answers like `rg -l` (`files_with_matches`), `rg -c` (`count`), or `rg -o` (`only_matching`), and `invertMatch: true` like `rg -v`; use them instead of a shell search.
     - `afterLines` and `beforeLines` of a `search-file-contents` item set the context of one side, like `rg -A` and `rg -B`, so a function body comes with its match and needs no second read.
     - `root` names one absolute folder for a call of the read, search, edit, write, and `get-path-info` tools, `replace-pattern-in-files` excepted; the relative paths of its items are joined to it, so a long folder path is sent once.
-    - `search-file-contents` `totalCount` counts matched lines only, excluding file headings and context lines; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
+    - `search-file-contents` `totalCount` counts matched lines, never headings or context lines, but files with `files_with_matches` and matched parts with `only_matching`; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
     - `search-file-contents` heads each file with its path below the searched folder (`./src/main.rs`), and a search in one file has no heading: join that path to the searched folder, or send the folder as `root`, before you read or edit the file.
     - A bracketed line above the `search-file-contents` matches names what was not searched and the option that includes it; read it before you conclude that a text is absent.
     - Structural questions (symbols, callers, references) go to `#search/usages` or a code graph first, and `search-file-contents` serves text checks.
@@ -278,8 +283,8 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 ## Host Limits
 
 1. **Tool count**
-    - A chat request can have at most 128 tools enabled; this server adds 27 tools (26 off Windows), and `query-mysql-readonly` and `run-redis-command` add one each when config.toml enables them.
-    - Deselect tools or whole MCP servers in the tools picker when a request passes that limit.
+    - A Local harness request can have at most 128 tools enabled; this server adds 27 tools (26 off Windows), and `query-mysql-readonly` and `run-redis-command` add one each when config.toml enables them.
+    - Deselect tools or whole MCP servers with **Configure Tools** when a request passes that limit.
 2. **Approval**
     - `chat.tools.eligibleForAutoApproval` set to `false` for a tool always requires manual approval for it.
     - `chat.tools.global.autoApprove` auto-approves tools across all workspaces.

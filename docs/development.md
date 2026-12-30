@@ -33,7 +33,7 @@ cargo build --release
 ### 3. Target Build
 
 1. **Cross target**
-    - Add the target and pass `--target` on a host that can link it; the release workflow builds each target on its native runner.
+    - Add the target and pass `--target` on a host that can link it; the release workflow builds each target on its native runner, except `aarch64-pc-windows-msvc`, which it cross-builds on x86_64 Windows.
 
 ```bash
 rustup target add aarch64-apple-darwin
@@ -83,7 +83,7 @@ cargo test --locked
     - `tests/process_cleanup.rs` drives the real server through a cancelled call, a closed stdin, and a killed server, and checks that every process a tool started is gone and that a stopped git write leaves no lock file.
     - Search-engine parsing is tested on saved result pages in `tests/fixtures/web-search/`.
 2. **Test isolation**
-    - `.cargo/config.toml` sets `RUST_FS_MCP_CONFIG=none` and clears the output-budget variables, so `cargo test` ignores your personal config.
+    - `.cargo/config.toml` sets `RUST_FS_MCP_CONFIG=none` and clears the output-budget variables, so `cargo test` ignores your personal config. If you deleted the file, set `RUST_FS_MCP_CONFIG=none` yourself before the tests.
     - It also sets `LIBSQLITE3_FLAGS`, which gives local builds the SQLite math functions; no test needs them.
 3. **Benchmarks**
     - `bench/results/` in the repository keeps benchmark result snapshots; neither they nor the benchmark scripts are part of the crates.io package.

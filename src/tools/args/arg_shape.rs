@@ -15,7 +15,7 @@ use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 // 스키마에 뒤쪽 키가 있을 때만 적용
-const KEY_ALIASES: [(&str, &str); 21] = [
+const KEY_ALIASES: [(&str, &str); 23] = [
     ("file_path", "path"),
     ("path", "file_path"),
     ("from", "source"),
@@ -38,6 +38,9 @@ const KEY_ALIASES: [(&str, &str); 21] = [
     ("beforeContext", "beforeLines"),
     ("C", "contextLines"),
     ("context", "contextLines"),
+    // rg -v
+    ("v", "invertMatch"),
+    ("invert", "invertMatch"),
 ];
 // root 를 앞에 붙이는 항목 키
 const ROOTED_KEYS: [&str; 7] = [

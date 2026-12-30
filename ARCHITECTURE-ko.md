@@ -39,9 +39,9 @@ rust-fs-mcp/
 │   │   │   ├── convert.rs : pdftotext로 PDF 텍스트, magick으로 웹 밖 이미지를 WebP로 변환, 셸 없이 실행
 │   │   │   └── shared.rs : 항목 읽기, 변경 경로 추출, 서버 간에도 통하는 실제 파일별 쓰기 잠금
 │   │   ├── search/
-│   │   │   ├── mod.rs : search-file-contents 핸들러, 엔진 선택, 매치 줄 totalCount, 검색하지 않은 대상 안내
+│   │   │   ├── mod.rs : search-file-contents 핸들러, 엔진 선택, 출력 방식, 방식별 단위의 totalCount, 검색하지 않은 대상 안내
 │   │   │   ├── matcher.rs : regex, fancy-regex 매처, smart-case
-│   │   │   ├── walk.rs : 경로순 병렬 탐색, grep sink, 예산, 매치 줄 세기, 건너뛴 대상 기록
+│   │   │   ├── walk.rs : 경로순 병렬 탐색, 줄·파일 이름·개수·일치 부분을 모으는 grep sink, 예산, 잘린 뒤까지 세기, 건너뛴 대상 기록
 │   │   │   ├── find.rs : find-paths-by-attributes, fd 방식 이름·타입·크기·시간 필터, pattern의 glob 해석, 0건일 때 건너뛴 항목 다시 확인
 │   │   │   ├── passed.rs : find-paths-by-attributes 탐색 필터, 건너뛴 숨김·기본 제외 항목 기록
 │   │   │   ├── ast.rs : ast-grep CLI 기반 replace-pattern-in-files mode "ast" 용 재작성 편집, 확장자와 무관한 lang

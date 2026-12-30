@@ -39,9 +39,9 @@ rust-fs-mcp/
 │   │   │   ├── convert.rs : PDF text through pdftotext and non-web images to WebP through magick, no shell
 │   │   │   └── shared.rs : item readers, touched-path extractors, write locks per real file across servers
 │   │   ├── search/
-│   │   │   ├── mod.rs : search-file-contents handler, engine choice, match-line totalCount, notes on what was not searched
+│   │   │   ├── mod.rs : search-file-contents handler, engine choice, output modes, totalCount in the unit of the mode, notes on what was not searched
 │   │   │   ├── matcher.rs : regex and fancy-regex matchers, smart-case
-│   │   │   ├── walk.rs : parallel walk in path order, grep sink, budgets, match-line count, record of skipped items
+│   │   │   ├── walk.rs : parallel walk in path order, grep sink for lines, file names, counts, or matched parts, budgets, count past the cut, record of skipped items
 │   │   │   ├── find.rs : find-paths-by-attributes, fd-style name, type, size, and time filters, glob reading of patterns, second look at the skipped entries when nothing matched
 │   │   │   ├── passed.rs : find-paths-by-attributes walk filter, record of the hidden and default-excluded entries it passed over
 │   │   │   ├── ast.rs : ast-grep CLI rewrite edits for replace-pattern-in-files mode "ast", lang for any extension

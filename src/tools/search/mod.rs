@@ -12,6 +12,7 @@
 //! find (find-paths-by-attributes, fd-style name and metadata filters), passed (what a find-paths-by-attributes walk skipped), ast (ast-grep CLI rewrite edits for replace-pattern-in-files mode "ast").
 //! A fancy-regex item runs whole in a kill-able worker process (core::isolate), killed at timeout_ms + 1 s;
 //! a counted-repetition item moves there when it meets a line past 256 KB.
+//! outputMode answers like rg -l, -c, or -o instead of whole lines, and invertMatch like rg -v.
 //! Whatever a call leaves out or reads differently is named in one line above the matches.
 //! A search cut by maxResults or the output budget counts every matching line for a short extra time.
 //!
@@ -42,7 +43,7 @@ use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use walk::{LINE_LIMIT_BYTES, Opens, SearchSpec, SkipGroup, SkipReason};
+use walk::{LINE_LIMIT_BYTES, Opens, OutputMode, SearchSpec, SkipGroup, SkipReason};
 use walk::{count_matches, report_skips, run_native_search};
 
 const SEARCH_BACKEND: &str = "native-grep";
@@ -57,8 +58,6 @@ const HEAVY_REPEATS: u64 = 16;
 // 묶음 항목 최소 몫
 const MIN_ITEM_BYTES: usize = 1_024;
 const DEFAULT_CONTEXT: usize = 2;
-// 잘림 안내의 고정 부분 (share_output 이 이전 안내를 찾는 표식)
-const SHOWN_MARK: &str = " matching lines shown";
 
 // 잘린 까닭 (안내할 대처)
 #[derive(Clone, Copy)]
@@ -81,6 +80,8 @@ struct SearchSession {
     // 전체 매치 줄 수 (total_exact 가 아니면 하한)
     total: usize,
     total_exact: bool,
+    // Count 의 결과 파일 수
+    file_count: Option<usize>,
     single_file: bool,
     limit_note: Option<String>,
     backend: String,
@@ -98,11 +99,11 @@ pub fn handle_search_file_contents(args: &Value) -> RawResult {
     };
 
     let mut results = run_batch_parallel(items, SEARCH_PLAN, regex_item);
-    share_output(&mut results, max_output_bytes() * 4 / 5);
+    share_output(items, &mut results, max_output_bytes() * 4 / 5);
     create_batch_response("search-file-contents", results, true)
 }
 // 묶음 예산 분배: 작은 항목은 온전히, 큰 항목은 균등 절단 뒤 안내 교체
-fn share_output(results: &mut [BatchItem], budget: usize) {
+fn share_output(items: &[Value], results: &mut [BatchItem], budget: usize) {
     let text_of = |item: &BatchItem| {
         let block = item.result.content.first();
         block
@@ -124,34 +125,44 @@ fn share_output(results: &mut [BatchItem], budget: usize) {
         if sizes[index] <= share || item.result.is_error {
             continue;
         }
+        let Ok(output) = read_output_mode(&items[index]) else {
+            continue;
+        };
 
         // 1. 안내 자리를 뺀 마지막 줄까지
         let fields = item.result.structured.as_ref();
         let is_set = |key: &str| fields.is_some_and(|fields| fields[key] == true);
-        let total = fields.and_then(|fields| fields["totalCount"].as_u64());
+        let total_key = if output == OutputMode::Count {
+            "fileCount"
+        } else {
+            "totalCount"
+        };
+        let total = fields.and_then(|fields| fields[total_key].as_u64());
         let total = total.unwrap_or_default() as usize;
         let exact = !["totalAtLeast", "timedOut", "partial"]
             .into_iter()
             .any(is_set);
-        let longest = describe_cut(total, total, exact, CutBy::SharedBudget);
+        let longest = describe_cut(total, total, exact, output, CutBy::SharedBudget);
         let text = text_of(item);
         let room = share.saturating_sub(longest.len() + 1);
         let mut rows: Vec<&str> = text[..text.floor_char_boundary(room)].split('\n').collect();
         rows.pop();
-        rows.retain(|row| !(row.starts_with('[') && row.contains(SHOWN_MARK)));
+        // 이전 안내 제거
+        let shown_mark = format!(" {} shown", name_unit(output));
+        rows.retain(|row| !(row.starts_with('[') && row.contains(&shown_mark)));
 
         // 2. 매치 줄만 집계 (N: 형식, 결과 없는 헤딩 제거)
-        let kind_of = |row: &str| {
-            row.trim_start_matches(|digit: char| digit.is_ascii_digit())
-                .chars()
-                .next()
-                .filter(|_| row.starts_with(|digit: char| digit.is_ascii_digit()))
-        };
-        while rows.last().is_some_and(|row| kind_of(row).is_none()) {
+        while rows
+            .last()
+            .is_some_and(|row| row_kind(row, output).is_none())
+        {
             rows.pop();
         }
-        let shown = rows.iter().filter(|row| kind_of(row) == Some(':')).count();
-        let note = describe_cut(shown, total, exact, CutBy::SharedBudget);
+        let shown = rows
+            .iter()
+            .filter(|row| row_kind(row, output) == Some(':'))
+            .count();
+        let note = describe_cut(shown, total, exact, output, CutBy::SharedBudget);
         rows.insert(0, &note);
         item.result.content[0]["text"] = json!(rows.join("\n"));
         if let Some(structured) = &mut item.result.structured {
@@ -162,8 +173,28 @@ fn share_output(results: &mut [BatchItem], budget: usize) {
         }
     }
 }
+// 행의 종류: ':' 결과, '-' 문맥, 없음 헤딩·안내
+fn row_kind(row: &str, output: OutputMode) -> Option<char> {
+    if matches!(output, OutputMode::FilesWithMatches | OutputMode::Count) {
+        return row.starts_with("./").then_some(':');
+    }
+    if !row.starts_with(|digit: char| digit.is_ascii_digit()) {
+        return None;
+    }
+    row.trim_start_matches(|digit: char| digit.is_ascii_digit())
+        .chars()
+        .next()
+}
+fn name_unit(output: OutputMode) -> &'static str {
+    match output {
+        OutputMode::Content => "matching lines",
+        OutputMode::FilesWithMatches | OutputMode::Count => "files",
+        OutputMode::OnlyMatching => "matches",
+    }
+}
 // 잘림 안내 한 줄: 보인 수, 전체 수, 대처
-fn describe_cut(shown: usize, total: usize, exact: bool, cut: CutBy) -> String {
+fn describe_cut(shown: usize, total: usize, exact: bool, output: OutputMode, cut: CutBy) -> String {
+    let unit = name_unit(output);
     let at_least = if exact { "" } else { "at least " };
     let advice = match cut {
         CutBy::MaxResults => "; raise maxResults to see more",
@@ -182,7 +213,7 @@ fn describe_cut(shown: usize, total: usize, exact: bool, cut: CutBy) -> String {
             "; the items share the output budget, so narrow the pattern or send this one alone"
         }
     };
-    format!("[{shown} of {at_least}{total}{SHOWN_MARK}{advice}]")
+    format!("[{shown} of {at_least}{total} {unit} shown{advice}]")
 }
 
 fn regex_item(item: &Value) -> RawResult {
@@ -200,6 +231,7 @@ fn search_item(item: &Value, byte_budget: usize, isolates: bool) -> RawResult {
                 lines: Vec::new(),
                 total: 0,
                 total_exact: false,
+                file_count: None,
                 single_file: false,
                 limit_note: Some("[maxResults is 0, so nothing was searched]".to_string()),
                 backend: SEARCH_BACKEND.to_string(),
@@ -264,11 +296,14 @@ fn render_session(search: SearchSession) -> RawResult {
     notes.extend(search.lines.iter().map(String::as_str));
     let text = notes.join("\n");
     let backend = search.backend;
-    // totalCount counts all matching lines found, not only the shown ones
+    // totalCount counts all matching lines found (files or matches by outputMode), not only the shown ones
     let mut structured = json!({
         "backend": &backend,
         "totalCount": search.total
     });
+    if let Some(file_count) = search.file_count {
+        structured["fileCount"] = json!(file_count);
+    }
     for (key, flag) in [
         ("partial", search.partial),
         ("timedOut", search.timed_out),
@@ -413,15 +448,27 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
         Some(value) => value as usize,
         None => DEFAULT_MAX_COLUMNS,
     };
+    // 출력 방식 (줄을 보이지 않는 방식은 문맥 없음)
+    let output = read_output_mode(item)?;
+    let invert_match = bool_field(item, "invertMatch", false);
+    if invert_match && output == OutputMode::OnlyMatching {
+        return Err(
+            "a line without a match has no matched part; drop invertMatch or outputMode only_matching"
+                .to_string(),
+        );
+    }
+    let shows_context = output == OutputMode::Content;
     // 한쪽만 보내면 반대쪽은 0 (rg -A, -B)
     let line_count = |key: &str| {
         item.get(key)
             .and_then(Value::as_u64)
+            .filter(|_| shows_context)
             .map(|count| count as usize)
     };
     let (before, after) = (line_count("beforeLines"), line_count("afterLines"));
-    let one_sided = before.or(after).is_some();
-    let both = line_count("contextLines").unwrap_or(if one_sided { 0 } else { DEFAULT_CONTEXT });
+    // 제외 검색의 문맥은 빼려던 줄이라 요청할 때만
+    let bare = !shows_context || invert_match || before.or(after).is_some();
+    let both = line_count("contextLines").unwrap_or(if bare { 0 } else { DEFAULT_CONTEXT });
     let spec = SearchSpec {
         include_hidden,
         respect_ignore: bool_field(item, "respectGitignore", true),
@@ -446,6 +493,8 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
             .and_then(Value::as_u64)
             .unwrap_or(SEARCH_TIMEOUT_MS),
         multiline: opts.multiline,
+        invert_match,
+        output,
         // 비ASCII를 찾는 패턴만 줄 인코딩 확인
         korean: encoding.is_none()
             && (!pattern.is_ascii()
@@ -512,6 +561,15 @@ fn prepare_search(item: &Value, byte_budget: usize) -> Result<Option<Prepared>, 
             },
         }
     };
+
+    // 앞뒤 줄을 보는 look-around 는 일치한 줄만으로 다시 찾을 수 없음
+    let is_fancy = matches!(matcher, SearchMatcher::Fancy(_));
+    if output == OutputMode::OnlyMatching && opts.multiline && is_fancy {
+        return Err(
+            "outputMode only_matching does not work with look-around or backreferences under multiline: true; drop one of them"
+                .to_string(),
+        );
+    }
 
     // 패턴 해석이 결과를 비우는 경우
     let is_literal = opts.literal || parse_error.is_some();
@@ -617,7 +675,7 @@ fn finish_search(prepared: &Prepared) -> Result<Option<SearchSession>, String> {
     let (match_lines, partial) = (outcome.match_lines, outcome.partial);
     let (timed_out, limit_reached) = (outcome.timed_out, outcome.limit_reached);
     let (counted, deadline) = (outcome.counted, outcome.deadline);
-    let bytes_full = outcome.bytes_full;
+    let (bytes_full, hit_files) = (outcome.bytes_full, outcome.hit_files);
     let mut skips = report_skips(spec, matcher, outcome, found_none)?;
     // 포기한 줄이 있으면 전부 확인한 것이 아님
     if count_given_up() != gave_up {
@@ -625,21 +683,26 @@ fn finish_search(prepared: &Prepared) -> Result<Option<SearchSession>, String> {
     }
 
     // 4. 상한 뒤까지의 전체 매치 수
-    let mut total = match_lines;
+    // Count 는 끝까지 검색했으므로 재집계 없음
+    let sums_files = spec.output == OutputMode::Count;
+    let mut total = if sums_files { counted } else { match_lines };
     let mut total_exact = !(timed_out || partial);
-    if limit_reached {
+    let needs_recount = limit_reached && !sums_files;
+    if needs_recount {
         total = counted.max(match_lines);
         total_exact = false;
     }
     // fancy는 한 번의 매치를 중단할 수 없어 하한만 알림
-    if limit_reached && !timed_out && matches!(matcher, SearchMatcher::Linear(_)) {
+    if needs_recount && !timed_out && matches!(matcher, SearchMatcher::Linear(_)) {
         let (recounted, complete) = count_matches(spec, matcher, deadline, prepared.heavy_repeats)?;
         total = total.max(recounted);
         total_exact = complete;
     }
     // 매치 줄을 전부 보였으면 문맥 줄이 잘렸을 때만 잘림
-    let shows_all = total_exact && total == match_lines;
-    let limit_reached = limit_reached && (bytes_full || !shows_all);
+    let available = if sums_files { hit_files } else { total };
+    let shows_all = (total_exact || sums_files) && available == match_lines;
+    let cuts_context = bytes_full && spec.output == OutputMode::Content;
+    let limit_reached = limit_reached && (cuts_context || !shows_all);
     let limit_note = limit_reached.then(|| {
         let cut = if shows_all {
             CutBy::Context
@@ -650,7 +713,7 @@ fn finish_search(prepared: &Prepared) -> Result<Option<SearchSession>, String> {
         } else {
             CutBy::TreeBudget(spec.before.max(spec.after))
         };
-        describe_cut(match_lines, total, total_exact, cut)
+        describe_cut(match_lines, available, total_exact, spec.output, cut)
     });
 
     // 읽지 못한 파일(잠김 등)이 있어도 수집된 매치는 부분 결과로 살린다.
@@ -666,6 +729,7 @@ fn finish_search(prepared: &Prepared) -> Result<Option<SearchSession>, String> {
         lines,
         total,
         total_exact,
+        file_count: sums_files.then_some(hit_files),
         single_file,
         limit_note,
         backend,
@@ -847,6 +911,21 @@ fn split_patterns(pattern: Option<&str>) -> Vec<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect()
+}
+fn read_output_mode(item: &Value) -> Result<OutputMode, String> {
+    let Some(name) = item.get("outputMode").and_then(Value::as_str) else {
+        return Ok(OutputMode::Content);
+    };
+    match name {
+        "content" => Ok(OutputMode::Content),
+        "files_with_matches" => Ok(OutputMode::FilesWithMatches),
+        "count" => Ok(OutputMode::Count),
+        "only_matching" => Ok(OutputMode::OnlyMatching),
+        // 스키마에 없는 값
+        _ => Err(format!(
+            "Unknown outputMode '{name}' (use content|files_with_matches|count|only_matching)"
+        )),
+    }
 }
 
 fn read_pattern(item: &Value) -> Result<String, String> {

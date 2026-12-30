@@ -32,7 +32,7 @@ cargo install rust-fs-mcp --no-default-features
 
 2. **빌드된 실행 파일**
     - Windows, macOS, Linux용(x86_64, ARM64) 압축 파일과 `.sha256sum` 파일이 [릴리스 페이지](https://github.com/jungho-dev/rust-fs-mcp/releases/latest)에 있음
-    - 릴리스는 [crates.io](https://crates.io/crates/rust-fs-mcp)의 버전보다 오래된 것일 수 있으므로 버전을 먼저 비교함
+    - 릴리스는 [crates.io](https://crates.io/crates/rust-fs-mcp)의 버전보다 오래된 것일 수 있으므로 버전을 먼저 비교함. 0.5.3 이전 릴리스는 [옛 도구 이름](CHANGELOG-ko.md#최근-변경)을 씀
 
 ### 2. 등록
 
@@ -80,7 +80,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `replace-pattern-in-files`: 정규식, 문자 그대로, 구문 트리 기준 치환
     - `compare-two-files`: git 없이 만드는 unified diff
 3. **검색**
-    - `search-file-contents`: ripgrep 방식 내용 검색
+    - `search-file-contents`: ripgrep 방식 내용 검색. 줄, 파일 이름, 개수, 일치한 부분 중 하나로 반환
     - `find-paths-by-attributes`: 이름, 크기, 시간, 종류로 찾기
 4. **폴더와 경로**
     - `show-folder-tree`, `create-folder`, `get-path-info`, `copy-path`, `move-path`, `delete-path-permanently`

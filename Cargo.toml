@@ -2,11 +2,11 @@
 
 [package]
 name = "rust-fs-mcp"
-version = "0.5.0"
+version = "0.5.5"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
-description = "Rust stdio MCP server compatible with fs-mcp public tool contracts."
+description = "Native MCP server with fast file, search, git, web, and database tools for AI agents."
 readme = "README.md"
 repository = "https://github.com/jungho-dev/rust-fs-mcp"
 documentation = "https://docs.rs/rust-fs-mcp"

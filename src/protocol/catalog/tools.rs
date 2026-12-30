@@ -223,7 +223,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "search-file-contents",
             "Search File Contents",
-            r#"Search file contents by regex; use instead of rg or grep. Start here, not with pwd, ls, or a file list. Send one item for each thing the task needs, other spellings joined by |, all in one items[], such as {"items":[{"path":"src","pattern":"fn main|struct App","filePattern":"*.rs"},{"path":"app.log","pattern":"ERROR","afterLines":3}]}; path is a folder or one file. Matches carry line numbers for read-file-lines. Hidden, gitignored, node_modules, and target files are skipped; when only they hold a match, the reply names them and the option that opens them. For file names, use find-paths-by-attributes."#,
+            r#"Search file contents by regex; use instead of rg or grep, also of rg -l, -c, -o (outputMode) and -v (invertMatch). Start here, not with pwd, ls, or a file list. Send one item for each thing the task needs, other spellings joined by |, all in one items[], such as {"items":[{"path":"src","pattern":"fn main|struct App","filePattern":"*.rs"},{"path":"app.log","pattern":"ERROR","afterLines":3}]}; path is a folder or one file. Hidden, gitignored, node_modules, and target files are skipped; when only they hold a match, the reply names them and the option that opens them. For file names, use find-paths-by-attributes."#,
             search_regex_schema(),
             true,
             None,
@@ -822,6 +822,20 @@ fn search_regex_item_schema() -> Value {
             ),
             ("beforeLines", integer_min(0)),
             ("afterLines", integer_min(0)),
+            (
+                "outputMode",
+                noted(
+                    enum_str(
+                        &["content", "files_with_matches", "count", "only_matching"],
+                        Some("content"),
+                    ),
+                    "Like rg -l, -c, -o; count is matching lines per file",
+                ),
+            ),
+            (
+                "invertMatch",
+                noted(boolean_default(false), "Lines without a match, like rg -v"),
+            ),
             ("timeout_ms", number_default(25000)),
         ]),
         vec!["path"],

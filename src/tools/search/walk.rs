@@ -33,6 +33,16 @@ use std::time::{Duration, Instant};
 use std::{cmp, mem, thread};
 
 // 1. Search spec and outcome --------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputMode {
+    Content,
+    // rg -l
+    FilesWithMatches,
+    // rg -c
+    Count,
+    // rg -o
+    OnlyMatching,
+}
 #[derive(Clone)]
 pub(super) struct SearchSpec {
     pub(super) root: PathBuf,
@@ -49,6 +59,9 @@ pub(super) struct SearchSpec {
     pub(super) byte_budget: usize,
     pub(super) timeout_ms: u64,
     pub(super) multiline: bool,
+    // 패턴이 없는 줄 (rg -v)
+    pub(super) invert_match: bool,
+    pub(super) output: OutputMode,
     pub(super) encoding: Option<Encoding>,
     // EUC-KR 줄도 표시되는 글자로 검색
     pub(super) korean: bool,
@@ -61,7 +74,10 @@ pub(super) struct SearchSpec {
 }
 pub(super) struct NativeOutcome {
     pub(super) lines: Vec<String>,
+    // 보인 결과 수 (줄, 파일, 일치 부분)
     pub(super) match_lines: usize,
+    // 상한 전의 결과 파일 수
+    pub(super) hit_files: usize,
     pub(super) timed_out: bool,
     pub(super) partial: bool,
     pub(super) limit_reached: bool,
@@ -71,7 +87,7 @@ pub(super) struct NativeOutcome {
     pub(super) searched_files: usize,
     pub(super) saw_crlf: bool,
     pub(super) skips: Vec<Skip>,
-    // 검색한 파일의 매치 줄 합 (파일마다 max_results 까지)
+    // 검색한 파일의 결과 합 (파일마다 max_results 까지, Count 는 매치 줄 전체)
     pub(super) counted: usize,
     pub(super) deadline: Option<Instant>,
 }
@@ -560,6 +576,7 @@ impl<'a> SearchRun<'a> {
             .before_context(spec.before)
             .after_context(spec.after)
             .multi_line(spec.multiline)
+            .invert_match(spec.invert_match)
             .binary_detection(BinaryDetection::quit(0))
             .encoding(spec.encoding.clone());
         Self {
@@ -674,6 +691,10 @@ impl<'a> SearchRun<'a> {
     // 예산을 채우는 최소 접두만 유지
     fn lower_ceiling(&self, queue: &mut WalkQueue) {
         let spec = self.spec;
+        // Count 는 합계를 위해 끝까지 검색
+        if spec.output == OutputMode::Count {
+            return;
+        }
         let filled =
             |matches: usize, bytes: usize| matches >= spec.max_results || bytes >= spec.byte_budget;
         if !filled(queue.hit_matches, queue.hit_bytes) {
@@ -772,7 +793,9 @@ impl<'a> SearchRun<'a> {
                 timed_out: &self.timed_out,
                 tick: 0,
                 nul_at: None,
-                count_only: spec.count_only,
+                multiline: spec.multiline,
+                output: spec.output,
+                count_only: spec.count_only || spec.output == OutputMode::Count,
             };
             let search = File::open(&path).and_then(|file| {
                 let feed = TextFeed {
@@ -837,7 +860,7 @@ impl<'a> SearchRun<'a> {
             }
             // 잠긴 파일 등은 부분 결과로 계속 (rg 종료코드 2 대응)
             (Err(_), _) => Some(SkipReason::Unreadable),
-            (Ok(()), Some(offset)) if offset < SNIFF_BYTES as u64 && sink.rows.is_empty() => {
+            (Ok(()), Some(offset)) if offset < SNIFF_BYTES as u64 && sink.match_lines == 0 => {
                 Some(SkipReason::Binary)
             }
             (Ok(()), Some(_)) => Some(SkipReason::CutAtNul),
@@ -857,17 +880,45 @@ impl<'a> SearchRun<'a> {
         }));
 
         // 3. 중단 전 수집분 없음
-        if sink.rows.is_empty() {
+        if spec.count_only || sink.match_lines == 0 {
             return finished;
         }
 
         // 4. 헤딩 (파일 루트는 응답의 항목 줄이 파일 이름)
         let below = path.strip_prefix(&spec.root).unwrap_or(&path);
-        let mut relative = below.display().to_string();
+        let is_file_root = below.as_os_str().is_empty();
+        let mut name = if is_file_root {
+            path.display().to_string()
+        } else {
+            format!("./{}", below.display())
+        };
         if spec.slash_headings {
-            relative = relative.replace('\\', "/");
+            name = name.replace('\\', "/");
         }
-        let heading = (!relative.is_empty()).then(|| format!("./{relative}"));
+        let heading = (!is_file_root).then(|| name.clone());
+
+        // 5. 파일마다 한 줄인 방식
+        let summary = match spec.output {
+            OutputMode::Content | OutputMode::OnlyMatching => None,
+            OutputMode::FilesWithMatches => Some(name),
+            OutputMode::Count if is_file_root => Some(sink.match_lines.to_string()),
+            OutputMode::Count => Some(format!("{name}:{}", sink.match_lines)),
+        };
+        if let Some(text) = summary {
+            finished.hit = Some(FileHit {
+                heading: None,
+                bytes: text.len() + 1,
+                match_lines: 1,
+                rows: vec![HitRow {
+                    number: 0,
+                    is_match: true,
+                    text,
+                }],
+            });
+            return finished;
+        }
+
+        // 6. 줄을 보이는 방식
         let heading_bytes = heading.as_ref().map_or(0, |line| line.len() + 1);
         finished.hit = Some(FileHit {
             bytes: heading_bytes + sink.bytes,
@@ -975,6 +1026,7 @@ pub(super) fn run_native_search(
     let mut skips = root.skips;
     skips.append(&mut queue.skips);
     skips.retain(|skip| ceiling.as_ref().is_none_or(|limit| skip.place <= *limit));
+    let hit_files = queue.hits.len();
     let mut lines = Vec::new();
     let mut match_lines = 0;
     let mut limit_reached = false;
@@ -1016,6 +1068,7 @@ pub(super) fn run_native_search(
     Ok(NativeOutcome {
         lines,
         match_lines,
+        hit_files,
         timed_out: run.timed_out.into_inner(),
         partial,
         limit_reached,
@@ -1146,6 +1199,7 @@ pub(super) fn report_skips(
         max_results: LOOK_MATCHES,
         byte_budget: usize::MAX,
         hands_over: false,
+        output: OutputMode::Content,
         ..spec.clone()
     };
     let overrides = build_overrides(spec)?;
@@ -1401,6 +1455,8 @@ struct FileSink<'a> {
     tick: u32,
     // 검색이 멈춘 NUL 위치
     nul_at: Option<u64>,
+    multiline: bool,
+    output: OutputMode,
     count_only: bool,
 }
 impl FileSink<'_> {
@@ -1415,6 +1471,14 @@ impl FileSink<'_> {
         if self.tick & 63 == 0 && self.deadline.is_some_and(|limit| Instant::now() >= limit) {
             self.timed_out.store(true, Ordering::Relaxed);
             return Ok(false);
+        }
+        // 파일 이름만 필요하면 첫 매치에서 끝
+        if self.output == OutputMode::FilesWithMatches {
+            self.match_lines = 1;
+            return Ok(false);
+        }
+        if self.output == OutputMode::OnlyMatching {
+            return Ok(self.push_matched_parts(number.unwrap_or(0), bytes));
         }
         // 재집계는 줄 수만 (context 0 이라 매치만 도착)
         if self.count_only {
@@ -1458,6 +1522,65 @@ impl FileSink<'_> {
             }
         }
         Ok(self.match_lines < self.match_room || self.after < self.after_room)
+    }
+    // 일치한 부분마다 한 행 (빈 일치 제외, false: 상한 도달)
+    fn push_matched_parts(&mut self, number: u64, bytes: &[u8]) -> bool {
+        // 1. 표시되는 글에서 일치 위치 (줄 단위 검색은 줄 끝 제외)
+        let (text, _) = self.decoder.decode(bytes);
+        let text = match text.strip_suffix('\n') {
+            Some(line) if !self.multiline => line,
+            _ => &text,
+        };
+        let mut spots = Vec::new();
+        // NoError: 실패하지 않는 엔진
+        let _ = self.matcher.find_iter(text.as_bytes(), |spot| {
+            spots.push(spot);
+            true
+        });
+        spots.retain(|spot| !spot.is_empty());
+        if self.count_only {
+            self.match_lines += spots.len();
+            return true;
+        }
+
+        // 2. 줄 번호와 함께 수집 (여러 줄 일치는 줄마다 번호)
+        for spot in spots {
+            if self.match_lines >= self.match_room {
+                return false;
+            }
+            let Some(part) = text.get(spot.start()..spot.end()) else {
+                continue;
+            };
+            let above = memchr::memchr_iter(b'\n', &text.as_bytes()[..spot.start()]).count();
+            let first = number + above as u64;
+            let part = part.strip_suffix('\n').unwrap_or(part);
+            let rows: Vec<String> = (first..)
+                .zip(part.split('\n'))
+                .map(|(number, line)| self.format_part(number, line))
+                .collect();
+            let row = rows.join("\n");
+            self.bytes += row.len() + 1;
+            self.rows.push(HitRow {
+                number: first,
+                is_match: true,
+                text: row,
+            });
+            self.match_lines += 1;
+            if self.bytes >= self.byte_room {
+                return false;
+            }
+        }
+        self.match_lines < self.match_room
+    }
+    fn format_part(&self, number: u64, line: &str) -> String {
+        // 응답을 혼자 채우는 일치는 기본 폭으로 절단
+        let width = if line.len() > self.byte_room / 2 {
+            self.max_columns.min(super::DEFAULT_MAX_COLUMNS)
+        } else {
+            self.max_columns
+        };
+        let line = clip_line(line.trim_end_matches('\r'), None, self.matcher, width);
+        format!("{number}:{line}")
     }
 }
 // 긴 줄 매치 주변 절단
@@ -1641,6 +1764,8 @@ mod tests {
             timed_out: &timed_out,
             tick: 0,
             nul_at: None,
+            multiline: false,
+            output: OutputMode::Content,
             count_only: false,
         };
         let failure = SearcherBuilder::new()
@@ -1685,6 +1810,8 @@ mod tests {
             timed_out: &timed_out,
             tick: 0,
             nul_at: None,
+            multiline: false,
+            output: OutputMode::Content,
             count_only: false,
         };
         SearcherBuilder::new()
@@ -1714,6 +1841,8 @@ mod tests {
             byte_budget: usize::MAX,
             timeout_ms: 60_000,
             multiline: false,
+            invert_match: false,
+            output: OutputMode::Content,
             encoding: None,
             korean: false,
             hands_over: false,

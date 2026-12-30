@@ -41,7 +41,7 @@
     - Text with runs of NUL bytes in it, such as a log damaged by a power loss, is read as text when `search-file-contents` would search it: each NUL byte is shown as one space, so `offset` and `startLine` still fit the file, and `nulBytesShownAsSpaces` gives their number in the returned text.
     - `allowMissing: true`, for the whole call or on one `items[]` entry, reports a missing path instead of failing.
     - `isUrl: true` fetches an HTTP/HTTPS URL through the shared web client and returns only a readable text page or the text of a PDF: a status outside 2xx, a bot challenge, a redirect to a login page, another binary, or an empty body is an error, which names `fetch-page-text` or `download-url-to-file` when that tool can help.
-    - Images: `png`, `jpg`, `gif`, and `webp` return as image blocks; `avif`, `heic`, `heif`, `bmp`, `tif`, `tiff`, `ico`, and `jxl` are converted to lossless `webp` through `magick`, at most 2000x2000, redone at quality 90 when the lossless result passes 3.5 MB. A `png`, `jpg`, `gif`, or `webp` original over 5 MB is downscaled the same way (`downscaledFrom` reports the original size); without `magick` it goes out unchanged. The first bytes of a file with one of these four names, not the name, decide the type, and a file that only has such a name is read as text or binary.
+    - Images: `png`, `jpg`, `gif`, and `webp` return as image blocks; `avif`, `heic`, `heif`, `bmp`, `tif`, `tiff`, `ico`, and `jxl` are converted to lossless `webp` through `magick`, at most 2000x2000, redone at quality 90 when the lossless result passes 3.5 MB. A `png`, `jpg`, `gif`, or `webp` original over 5 MB is downscaled the same way (`downscaledFrom` reports the original size); without `magick` it goes out unchanged. The first bytes of a file with one of these names, `.jpeg` included, not the name, decide the type, and a file that only has such a name is read as text or binary.
     - While the images of one call add up to more than 9,000,000 bytes, the largest originals are downscaled the same way, up to 4 at a time.
     - PDF: returns the text from `pdftotext`; `items[].pages` takes `"N"` or `"N-M"` (1-based), each page starts with a `--- page N ---` line, and `pages` on a non-PDF file is an error.
     - A PDF address read with `isUrl: true` gives the same page text and takes `pages`, `offset`, and `length`; download and text extraction share 20 seconds, and without `pdftotext`, or when the PDF holds no text, it is an error that names `download-url-to-file` and the reason.
@@ -70,7 +70,7 @@
     - An empty listing names the default-hidden folders it left out, as in `[0 entries, but node_modules/ hidden by default (noDefaultExcludes: true)]`.
 6. **Legacy encodings**
     - Reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 automatically and write edits back in the original encoding; a character that encoding cannot hold is an error that names the character, and nothing is written.
-    - A UTF-16 file without a BOM is decoded too when at least 75% of its NUL bytes sit at the same byte parity and the decoded text has no NUL or control characters.
+    - A UTF-16 file without a BOM is decoded too when it holds a NUL byte, reads without errors, NULs, or control characters in one byte order, and either at least 75% of the characters are ASCII or Hangul in that order or at least 75% of the NUL bytes sit at the same byte parity.
     - `show-git-diff` and `show-git-revision` decode EUC-KR/CP949 file contents too.
     - The detected encoding is reported as `encoding`.
 
@@ -102,15 +102,16 @@
         3) `closest text is line N`, or `lines A-B`, with the characters that differ;
         4) `ambiguous: N places are equally near`, or `no similar line found`.
     - When one place is clearly meant, the error ends with a ready retry, either `edit-lines-by-number` with its line numbers or the exact text to send as `old_string`.
-    - Multi-line `new_string` takes the file's dominant line ending.
+    - A multi-line `new_string` for a one-line `old_string` takes the file's dominant line ending; when a multi-line `old_string` matches exactly, `new_string` is written with the line endings you send.
 4. **edit-lines-by-number**
-    - Replaces lines `start_line` to `end_line` (1-based; `end_line` defaults to `start_line`) with `replacement`; an empty `replacement` deletes them, and `after: true` inserts after `end_line` instead, where a line past the end of the file is an error.
+    - Replaces lines `start_line` to `end_line` (1-based; `end_line` defaults to `start_line`) with `replacement`; an empty `replacement` deletes them, and `after: true` inserts after `end_line` instead. A `start_line` past the end of the file is an error, while an `end_line` past it means the last line.
     - `expected_lines` rejects the edit when the file's line count differs, unless the value equals the length of the selected range.
     - The new lines take the file's dominant line ending, every other line keeps its own, and a missing final newline stays missing.
 5. **dryRun**
     - `replace-text-block` and `edit-lines-by-number` items take `dryRun` (default `false`): every validation and the encode step run, and only the write is skipped.
-    - The result is `Would edit ...` plus a unified diff; an identical edit says `No changes`, and a line-ending-only edit says `Only line endings would change` with `eolChanged`.
+    - The result is `Would edit ...`, or `Would replace`, `Would delete`, or `Would insert_after` for line edits, plus a unified diff; an identical edit says `No changes`, and a line-ending-only edit says `Only line endings would change` with `eolChanged`.
     - A batch with any `dryRun` item uses the full multi-line output for every item.
+    - Items on one file apply in order, each to the text the items before it left; a failed item changes nothing, and the others still apply.
 6. **replace-pattern-in-files**
     - Runs regex or literal find-and-replace inside files with `sd` semantics, one item per `file_path`; `replacement` is required, and `""` deletes the match.
     - `mode: "regex"` (default) is always multi-line and case-sensitive unless `ignoreCase: true`, not smart-case like `search-file-contents`; `dotAll` and `wordMatch` are optional.
@@ -121,13 +122,14 @@
     - Line breaks in the replacement take the file's dominant line ending, always with `mode: "ast"` and in the other modes unless the pattern itself names a line end (`\n`, `\r`, `\R`); a multi-line literal pattern written with LF also matches a CRLF file.
     - A regex with a bare `\n` that finds nothing in a CRLF file gets the hint `write \r?\n for \n`.
     - `mode: "literal"` inserts the replacement verbatim apart from line endings; `mode: "ast"` rewrites by ast-grep pattern and template, keeping the outermost of nested matches like `ast-grep -U`.
-    - In `ast` mode, `lang` applies whatever the file extension is; when the file does not parse as `lang`, nothing is written and the error names the line.
+    - In `ast` mode, `lang` applies whatever the file extension is; when it differs from the language of the extension and the file does not parse as `lang`, nothing is written and the error names the line.
     - An `ast` replacement can use only the variables that the pattern captures; any other, and every `$_NAME`, is refused before anything is written, because ast-grep would put empty text there.
     - `maxReplacements` caps the matches in file order (`0` replaces all, like `sd -n`); `expectedReplacements` writes nothing on a count mismatch.
     - Every item is planned in memory before any write, so one failing item writes nothing; same-file items apply in order.
     - Files of 512 KiB or more build each item's unified diff preview from the replacement edit spans instead of a full Myers diff, and fall back to the full diff when spans exceed 250,000 or a shape is unsupported.
     - `dryRun: true` on any item previews the whole call; applied edits return each item's unified diff too.
-    - UTF-8 (BOM kept), UTF-16 LE/BE BOM, and EUC-KR/CP949 files are written back in their original encoding.
+    - UTF-8 (BOM kept), UTF-16 LE/BE BOM, and EUC-KR/CP949 files are written back in their original encoding; `mode: "ast"` takes only UTF-8 without BOM.
+    - A pattern without a match is a success that says `No matches in <file>`, unless `expectedReplacements` asks for a count.
     - Differences from `sd`:
         1) `wordMatch` keeps the word rule of `rg -w`: `foo|bar` stays word-bounded as a whole, and a pattern that starts or ends with a symbol, such as `--flag`, matches too;
         2) `^` and `$` work on CRLF files;
@@ -154,29 +156,37 @@
 1. **search-file-contents**
     - Runs ripgrep-compatible regex content search in-process and returns the batch result directly.
 2. **Flags**
-    - `ignoreCase`, `literal` (`rg -F`), `wordMatch` (`rg -w`), `multiline` (`rg -U`), `contextLines`, `beforeLines`, `afterLines`, `includeHidden`, `filePattern`, `excludePatterns`, `maxResults`, `maxColumns`, `respectGitignore`, `noDefaultExcludes`, `encoding`, `timeout_ms`
+    - `ignoreCase`, `literal` (`rg -F`), `wordMatch` (`rg -w`), `multiline` (`rg -U`), `invertMatch` (`rg -v`), `outputMode`, `contextLines`, `beforeLines`, `afterLines`, `includeHidden`, `filePattern`, `excludePatterns`, `maxResults`, `maxColumns`, `respectGitignore`, `noDefaultExcludes`, `encoding`, `timeout_ms`
     - `filePattern` takes globs joined with `|`, such as `*.rs|*.toml`.
     - `excludePatterns` is an array of globs that leave files out; it wins over `filePattern`.
+    - `outputMode` picks what a match returns:
+        1) `content` (default): the matching lines with their context;
+        2) `files_with_matches` (`rg -l`): one path per file, and the search of a file stops at its first match;
+        3) `count` (`rg -c`): `./path:N` with the matching lines of each file, or only the number when `path` is a file. With `multiline: true` it still counts lines, while `rg -c -U` counts matches;
+        4) `only_matching` (`rg -o`): `N:text` for every matched part, without empty matches.
+    - `invertMatch` returns the lines without a match; context lines come only when asked for. With `files_with_matches` it names files that have at least one such line, like `rg -l -v`, not files without any match.
+    - `only_matching` is an error with `invertMatch`, and with look-around or backreferences under `multiline: true`.
 3. **Defaults**
     - Smart-case when `ignoreCase` is omitted.
     - Repository `.gitignore` files are respected; `respectGitignore: false` includes ignored files.
     - `node_modules/` and `target/` are skipped, and `.git/` too under `includeHidden: true`, unless `noDefaultExcludes: true` or the search root is inside one.
     - `contextLines` is 2 and `timeout_ms` is 25000.
-    - `beforeLines` and `afterLines` set one side like `rg -B` and `rg -A`; with only one of them the other side is 0 unless `contextLines` is sent too.
+    - `beforeLines` and `afterLines` set one side like `rg -B` and `rg -A`; with only one of them the other side is 0 unless `contextLines` is sent too; only `outputMode: "content"` has context lines.
     - Lines longer than `maxColumns` (500) are clipped around the match; `0` keeps lines whole, but one longer than half the output budget is still clipped.
 4. **Results**
     - Results are sorted by path, and a limit keeps the first matches in that order.
     - `maxResults` (1 or more) counts matches only, and each one keeps its context lines.
     - Collection stops at the response budget with `limitReached: true`.
-    - A timeout returns the matches found so far with `timedOut: true`.
+    - A timeout returns the matches found so far with `timedOut: true`; a timeout before the first match is an error.
     - A missing search path is an error, not zero matches, and the error names the nearest existing folder and the closest names.
-    - `totalCount` counts matched lines only, excluding file headings and context lines; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
+    - With `outputMode: "content"`, `totalCount` counts matched lines only, excluding file headings and context lines; when a result is cut it is still the full count, and `totalAtLeast: true` marks a lower bound.
+    - By `outputMode`, `maxResults` and `totalCount` count files (`files_with_matches`) or matched parts (`only_matching`). `count` always reads the whole tree: `maxResults` limits the files shown, `totalCount` is the sum of matching lines, and `fileCount` the number of files.
     - The items of a batch share the output budget: small ones stay whole, larger ones are cut, and the note says how many of the matching lines are shown.
     - When something was not searched, one bracketed line above the matches names it and the option that includes it, such as `[0 matches here, but 2 in node_modules (noDefaultExcludes: true)]`; with matches present, hidden and gitignored skips stay silent.
 5. **Pattern flavor**
     - Rust regex: a linear-time engine with Unicode-aware `\d \w \b`, so Korean word boundaries work.
     - Look-around and backreferences switch to fancy-regex, bounded by a backtrack limit and run in a kill-able worker process stopped at `timeout_ms` + 1 s; a kill or worker crash fails only that item, and the server keeps running.
-    - An invalid regex, including a fancy-regex syntax error, falls back to a literal search once, and the backend label names the error at its position in your pattern.
+    - An invalid regex, including a fancy-regex syntax error, falls back to a literal search once; the first line of the reply says so, and the error names a position only for a pattern with look-around or backreferences.
     - Engine limits, such as an unsupported Unicode-mode change, the recursion depth, or the compiled size, stay errors.
     - `wordMatch` validates the pattern alone before wrapping it, so an unbalanced `)` is a syntax error and `(?x)` comments work.
 6. **Other behavior**
@@ -191,9 +201,9 @@
     - Finds files and directories by name regex or glob with `fd` semantics, without reading contents, on the same `ignore` walk as `search-file-contents`.
     - `pattern` is a smart-case regex, and `glob` is a glob with `|` alternatives; a glob sent as `pattern` is read as a glob when it is not a valid regex or matches nothing as one, and a note says so.
     - Both match the entry name at any depth, directories included; a `glob` with `/` matches the root-relative path instead, then at any depth when that finds nothing. A regex `pattern` that cannot match without `/` is matched on the root-relative path, as with `fullPath: true`.
-    - An absolute `glob` works below the search root; one that points outside it is an error.
+    - An absolute `glob` works below the search root; one that points outside it is an error, or is skipped with a note when another `|` alternative lies inside.
     - `fullPath: true` matches the root-relative `/` path for both, where `*` stops at `/`, so use `**/*.rs` for any depth.
-    - Hidden entries are skipped unless `includeHidden: true` or the pattern or glob starts with `.`.
+    - Hidden entries are skipped unless `includeHidden: true` or a glob name starts with `.` or a regex with `^\.`; a regex such as `.env` lists hidden entries only when no visible one matches.
     - Repository `.gitignore` files are respected like `search-file-contents`; `node_modules/`, `target/`, and `.git/` are skipped unless `noDefaultExcludes: true` or the root is inside one.
 8. **find-paths-by-attributes filters**
     - `type` (`any`, `file`, `directory`, `symlink`), `extension` (`rs|toml`), `empty`, `minDepth`/`maxDepth`, `excludePatterns` (`fd --exclude`), and `followLinks`.
@@ -207,7 +217,7 @@
     - `lines: true` appends a tab and each file's line count, as in `3 lines` (`binary` for a binary file), replacing `find | xargs wc -l`.
     - `sortBy` is `path` (default, component-wise), `modified` (newest first), `size` (largest first), or `lines` (most lines first, implies `lines`); `maxResults` keeps the exact first entries in that order.
     - `limitReached: true` or `timedOut: true` marks partial results; a timeout before the first entry is an error.
-    - When nothing matches, a second look of at most 500 ms checks the skipped entries and names the switches that find one, such as `nothing matched as asked, but includeHidden: true finds .env`; when the time runs out, the reply says that not everything was checked.
+    - When nothing matches, a second look of under a second checks the skipped entries and names the switches that find one, such as `nothing matched as asked, but includeHidden: true finds .env`; when the time runs out, the reply says that not everything was checked.
 
 ### 5. Git
 
@@ -215,7 +225,7 @@
     - Every git tool requires a `path` and runs the git CLI inside that worktree.
     - `paths`, `filesToStage`, and `filePath` are read from `path` (from its folder when `path` is a file); a name that exists only from the repository root is refused with both readings, and nothing is changed.
     - The toplevel is found on every call by walking ancestor `.git` markers (standard gitdir or `gitdir:` file), without a `git rev-parse` spawn; discovery variables such as `GIT_DIR` and `GIT_WORK_TREE`, bare repos, UNC paths, repository `extensions.*`, a repository owned by another user, and ambiguous shapes are left to `git rev-parse`.
-    - A repository whose `core.worktree` or `GIT_WORK_TREE` points elsewhere is read-only here: `show-git-status`, `show-git-diff`, and `show-git-revision` read it and name the folder in `workTree`, while `stage-git-changes`, `commit-git-staged`, and `amend-git-commit` refuse it.
+    - A repository whose `core.worktree` or `GIT_WORK_TREE` points elsewhere is read-only here: `show-git-status`, `show-git-diff`, and `show-git-revision` read it, and the last two name the folder in `workTree`, while `stage-git-changes`, `commit-git-staged`, and `amend-git-commit` refuse it.
     - `git` is resolved from absolute PATH entries only.
     - Git children run with `GIT_TERMINAL_PROMPT=0`, so git never prompts for credentials on the console.
     - Each git command is stopped after 120 seconds, the hooks of a commit included; no option changes that limit.
@@ -234,7 +244,7 @@
     - `filesToStage` commits the working-tree content of those files only, untracked ones included; entries that were already staged stay staged, and a refused or failed commit leaves the index as it was.
     - `filesToStage: ["."]` takes every change under `path`, new files included.
     - Supports `amend`, `allowEmpty`, and `noVerify`; the message comes from `message` or a `messagePath` file, whose UTF-8 BOM is dropped. A message of any length works; one too long for a command line reaches git through a temporary file.
-    - The message must start with a Conventional Commit header: a type that starts with a lowercase English letter, an optional scope, an optional `!`, and a summary; scope and summary take any language.
+    - The message must start with a Conventional Commit header: a type of lowercase English letters, digits, or `-` that starts with a letter, an optional scope, an optional `!`, and a summary; scope and summary take any language.
     - A commit that landed is reported even when git was cut off afterwards, as `The commit exists, but git did not finish after it`, so check before committing again.
 5. **amend-git-commit**
     - Rewrites the last commit: `--no-edit` when no message is given, otherwise a validated new message.
@@ -264,6 +274,7 @@
     - Google Programmable Search comes first through the `cse.google.com` element endpoint, so the tool works where only Google domains are reachable; DuckDuckGo is its HTML page (form POST), and Yandex and Seznam are read from their public result pages.
     - The header line names the engine that answered and why the earlier ones did not, and the structured `fallbackFrom` carries the same reasons.
     - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; every engine here is an unofficial route that can change, so the others stay behind it.
+    - Google has announced that such ids search the whole web only until 2027-01-01. After that day `auto` may move on to the other engines, or Google may return fewer sites; `engine` picks another engine for a call.
     - `fetchTop: N` (max 5) also returns the readability text of the top N hits, `fetchChars` (default 3000) each, fetched in parallel within 10 seconds and 5,000,000 bytes per page; these reads use no fallback step, and a blocked page becomes a one-line `(fetch failed: ...)` note. A PDF among the top hits gives its text too when `pdftotext` is available.
     - `lang` sets the interface language at Google, and `ko` sets the Korean region at DuckDuckGo; default `ko` for a Korean query, else `en`. Yandex and Seznam do not use it.
     - The engine requests of one query share one `timeoutMs` budget (default 15000), and under `auto` the time left is divided evenly among the engines still to ask; `fetchTop` page reads run after it under their own limit.
@@ -290,7 +301,7 @@
     - Reddit and other sites that answer with a JavaScript check need `browser = true`; [Configuration](#4-configuration) shows the setting.
     - The browser step uses Chrome, Chromium, Brave, or Vivaldi as registered on Windows, never Edge, and `google-chrome`, `chromium`, `chromium-browser`, or `brave-browser` from `PATH` elsewhere.
     - At most 4 browsers run at once; downloads are denied, a loopback filter applies the SSRF guard to every address the page loads, and when the call ends, times out, or is cancelled the browser stops and its profile is deleted.
-    - The browser does not start after a CAPTCHA, with less than 3 seconds left, or while `[web] proxy` is set, because it would bypass the proxy.
+    - The browser does not start after a CAPTCHA, with less than about 3.5 seconds left, or while `[web] proxy` is set, because it would bypass the proxy.
     - No step solves a CAPTCHA or uses your logins or cookies from your own browser.
     - A 2xx page without readable text, such as one that scripts draw, is completed by following its script moves on the same host or, with `browser = true`, by opening it in the browser; `dump: "html"` returns the original instead.
     - A fallback result names its source in the header line and in the structured `via`, `sourceUrl`, `originStatus`, and `originBlockedBy` fields; its structured `status` is that of the returned page, not the origin's.
@@ -359,7 +370,7 @@
         9) `EXPLAIN ANALYZE`;
         10) `INTO OUTFILE` and `INTO DUMPFILE`.
     - Keywords inside quoted text and backtick identifiers do not count, so `SELECT 'FOR UPDATE'` passes.
-    - The gate does not recognize the Oracle-style `seq.NEXTVAL` of MariaDB with `sql_mode=ORACLE`; the read-only transaction below stops it.
+    - The gate does not recognize the Oracle-style `seq.NEXTVAL` of MariaDB with `sql_mode=ORACLE`. The session takes that mode off before the first statement, and the read-only transaction below stays as the second barrier.
 3. **Execution**
     - Every statement runs inside `START TRANSACTION READ ONLY` ... `ROLLBACK`, on a connection that never negotiates multi-statement support.
     - One deadline covers the wait for the previous query, the connect, and the statement.
@@ -503,7 +514,7 @@
     - `replace-pattern-in-files`: `items`; entry: `file_path` (required), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `mode` (regex), `ignoreCase`, `dotAll`, `wordMatch`, `maxReplacements` (0), `expectedReplacements`, `lang`, `timeout_ms` (25000), `dryRun`
     - `compare-two-files`: `items`; entry: `path` (required), `otherPath`, `content`, `content_path`, `content_offset` (0), `content_length`, `contextLines` (3, at most 10000), `ignoreWhitespace`, `algorithm` (myers)
 5. **Search**
-    - `search-file-contents`: `root`, `items`; entry: `path` (required), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `filePattern`, `excludePatterns`, `ignoreCase`, `literal`, `wordMatch`, `multiline`, `contextLines` (2), `beforeLines`, `afterLines`, `maxResults`, `maxColumns` (500), `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `encoding`, `timeout_ms` (25000)
+    - `search-file-contents`: `root`, `items`; entry: `path` (required), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `filePattern`, `excludePatterns`, `ignoreCase`, `literal`, `wordMatch`, `multiline`, `invertMatch`, `outputMode` (content), `contextLines` (2), `beforeLines`, `afterLines`, `maxResults`, `maxColumns` (500), `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `encoding`, `timeout_ms` (25000)
     - `find-paths-by-attributes`: `root`, `items`; entry: `path` (required), `pattern`, `glob`, `fullPath`, `ignoreCase`, `type` (any), `extension`, `size`, `changedWithin`, `changedBefore`, `empty`, `minDepth`, `maxDepth`, `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `excludePatterns`, `followLinks`, `sortBy` (path), `lines`, `details`, `maxResults`, `timeout_ms` (25000)
 6. **Git**
     - `show-git-status`: `path` (required), `includeUntracked` (true)
@@ -547,8 +558,8 @@
 2. **Shape fixes**
     - Common slips with one clear meaning are repaired instead:
         1) a single flat operation, one `items` object, or a list of path strings becomes `items[]`;
-        2) an option beside `items` applies to every entry; an entry of `read-whole-files` or a web tool can override an option the tool itself has, such as `allowMissing` or `timeoutMs`, and any other different value in an entry is refused;
-        3) key names ignore case, `_`, and `-`, and common aliases work (`file_path` and `path`, `from`/`to`, `overwrite` for `force`, `glob` for `filePattern`, `maxDepth` for `depth`, `-A`, `-B`, `-C` for `afterLines`, `beforeLines`, `contextLines`, and in `run-sqlite-sql` only `database`, `db`, `file`, or `db_path` for `path`);
+        2) an option beside `items` applies to every entry; an entry of `read-whole-files`, `read-file-lines`, or a web tool can set an option the tool itself has, such as `timeoutMs`, for itself, while `allowMissing: true` on the call holds for every entry, and any other different value in an entry is refused;
+        3) key names ignore case, `_`, and `-`, and common aliases work (`file_path` and `path`, `from`/`to`, `overwrite` for `force`, `glob` for `filePattern`, `maxDepth` for `depth`, `-A`, `-B`, `-C`, `-v` for `afterLines`, `beforeLines`, `contextLines`, `invertMatch`, and in `run-sqlite-sql` only `database`, `db`, `file`, or `db_path` for `path`);
         4) `"true"`, number strings, and JSON-encoded arrays or objects are parsed, one non-empty string for `paths`, `queries`, `filesToStage`, or `objects` becomes a list of one (text joined with commas or line breaks is refused, except in `queries`), one `excludePatterns` glob or one `pids` number becomes a list, a choice such as `hash` loses the quotes around it, and `null` counts as not given;
         5) `end_line` works in `read-file-lines`, but not together with `tail_lines`, while `read-whole-files` with line keys is refused and points there;
         6) one flat Redis command is wrapped, and its numbers become strings;
@@ -581,7 +592,7 @@
     - Optional `args_offset`/`args_length` slice that file, which may start with a UTF-8 BOM.
 2. **Per-field files**
     - Large values can come from `content_path`, `old_string_path`, `new_string_path`, `replacement_path`, `pattern_path`, `messagePath`, or `sql_path`.
-    - Give the text or its file, not both; an offset or length without the file is refused.
+    - Give the text or its file, not both; an offset above 0 without the file is refused.
     - Except for `sql_path`, a matching offset and length pair, such as `content_offset`/`content_length` or `messageOffset`/`messageLength`, slices that file in characters.
 
 ---
@@ -765,7 +776,7 @@ defer = ["show-git-revision", "compare-two-files"] # loaded on demand; unset kee
     - A cancelled call, a timeout, or the end of the server also stops every process an external tool started: `git`, `ast-grep`, `pdftotext`, `magick`, and the browser.
     - A stopped `stage-git-changes` or `commit-git-staged` leaves no lock file behind; a cancelled `commit-git-staged` either changes nothing or leaves a complete commit with an up-to-date index, and a commit that already landed is reported.
     - A file write never stops halfway: a cancelled write tool finishes its write, except a fancy-regex `replace-pattern-in-files` cancelled while planning, which writes nothing, and a cancelled `download-url-to-file`, which leaves the destination as it was.
-    - When the client closes stdin, the server gives running calls 1 second, or 0.1 second when the client is Claude Code on Windows, which ends the server 0.3 seconds later; it then cancels the rest and exits, and it waits longer only for calls that are writing files.
+    - When the client closes stdin, the server gives running calls 1 second, or 0.1 second when the client is Claude Code on Windows, which ends the server 0.3 seconds later; it then cancels the rest, gives them up to 0.7 seconds to stop, and exits. Only calls that are writing files get more time.
     - At most 64 calls run at once and up to 256 more wait, as long as their requests stay within 64 MiB together; a further call gets error `-32000` with `Server busy`.
     - A JSON-RPC array gets an array reply only after the client negotiated `2025-03-26`; any other version, and an invalid message, gets error `-32600`.
     - A request line that cannot be parsed as JSON runs nothing and gets error `-32700`, with the request's own id when that id can still be read.
@@ -809,7 +820,7 @@ defer = ["show-git-revision", "compare-two-files"] # loaded on demand; unset kee
     - Browser emulation and the fallback steps read more sites but do not guarantee access to every one, and nothing solves a CAPTCHA.
     - The search engines are read without an official interface, so a layout change or a refusal can take one out until an update.
 3. **ast-grep**
-    - `replace-pattern-in-files` `mode: "ast"` needs the `ast-grep` CLI (validated with 0.51.1), found as ast-grep lookup describes; without it the mode returns an install-guidance error, and every other tool is unaffected.
+    - `replace-pattern-in-files` `mode: "ast"` needs the `ast-grep` CLI (validated with 0.51.4), found as ast-grep lookup describes; without it the mode returns an install-guidance error, and every other tool is unaffected.
     - The server never falls back to `sg`, which is an unrelated command on Linux.
     - `ast-grep` parses UTF-8 only, so `mode: "ast"` accepts UTF-8 without BOM only.
     - A custom `lang` needs its file extension mapped with `languageGlobs` in the project's `sgconfig.yml`.

@@ -31,6 +31,29 @@ fn first_backend(result: &RawResult) -> String {
         .to_string()
 }
 
+// 출력 방식 시험 폴더: a.txt 세 줄, sub/b.txt 한 줄, c.txt 없음
+fn output_mode_dir(prefix: &str) -> std::path::PathBuf {
+    let dir = temp_dir(prefix);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(
+        dir.join("a.txt"),
+        "needle1 needle2\r\nplain\r\nneedle3\r\nneedle4\r\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("sub").join("b.txt"), "other\nneedle5\n").unwrap();
+    std::fs::write(dir.join("c.txt"), "other\n").unwrap();
+    dir
+}
+fn search_mode(path: &std::path::Path, pattern: &str, options: Value) -> (String, Value) {
+    let mut item = options;
+    item["path"] = json!(path.display().to_string().replace('\\', "/"));
+    item["pattern"] = json!(pattern);
+    let found = search_item(&item, 30_000, false);
+    assert!(!found.is_error, "{found:?}");
+    let text = found.content[0]["text"].as_str().unwrap().to_string();
+    (text, found.structured.unwrap())
+}
+
 #[test]
 fn missing_pattern_is_error() {
     let result = handle_search_file_contents(&json!({ "items": [{ "path": "." }] }));
@@ -652,12 +675,12 @@ fn max_results_cut_reports_the_total_and_fits_the_advice() {
     let (_, complete) = count_matches(&prepared.spec, &prepared.matcher, past, false).unwrap();
     assert!(!complete);
     assert_eq!(
-        describe_cut(5, 12, false, CutBy::MaxResults),
+        describe_cut(5, 12, false, OutputMode::Content, CutBy::MaxResults),
         "[5 of at least 12 matching lines shown; raise maxResults to see more]"
     );
     // 큰 문맥이 예산을 채운 폴더 검색
-    let wide = describe_cut(0, 2, true, CutBy::TreeBudget(350));
-    let usual = describe_cut(0, 2, true, CutBy::TreeBudget(2));
+    let wide = describe_cut(0, 2, true, OutputMode::Content, CutBy::TreeBudget(350));
+    let usual = describe_cut(0, 2, true, OutputMode::Content, CutBy::TreeBudget(2));
     assert!(wide.contains("fewer context lines"), "{wide}");
     assert!(!usual.contains("context"), "{usual}");
 
@@ -838,6 +861,216 @@ fn dispatch_backend(response: &Value) -> &str {
     response["structuredContent"]["data"]["structuredContent"]["results"][0]["data"]["backend"]
         .as_str()
         .unwrap_or_default()
+}
+
+#[test]
+fn files_with_matches_lists_each_file_once() {
+    let dir = output_mode_dir("rust-fs-mcp-mode-files");
+    let mode = json!({ "outputMode": "files_with_matches", "contextLines": 3 });
+    let (text, fields) = search_mode(&dir, "needle", mode.clone());
+    assert_eq!(text, "./a.txt\n./sub/b.txt");
+    assert_eq!(fields["totalCount"], 2);
+
+    // 파일 하나는 요청한 경로
+    let file = dir.join("a.txt");
+    let (text, _) = search_mode(&file, "needle", mode);
+    assert_eq!(text, file.display().to_string().replace('\\', "/"));
+
+    // 상한은 파일 수
+    let capped = json!({ "outputMode": "files_with_matches", "maxResults": 1 });
+    let (text, fields) = search_mode(&dir, "needle", capped);
+    let note = "[1 of 2 files shown; raise maxResults to see more]";
+    assert_eq!(text, format!("{note}\n./a.txt"));
+    assert_eq!(fields["totalCount"], 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn count_sums_matching_lines_past_the_shown_files() {
+    let dir = output_mode_dir("rust-fs-mcp-mode-count");
+    let (text, fields) = search_mode(&dir, "needle", json!({ "outputMode": "count" }));
+    assert_eq!(text, "./a.txt:3\n./sub/b.txt:1");
+    assert_eq!(fields["totalCount"], 4);
+    assert_eq!(fields["fileCount"], 2);
+    assert!(fields["limitReached"].is_null(), "{fields}");
+
+    // 파일 하나는 수만
+    let one = search_mode(
+        &dir.join("a.txt"),
+        "needle",
+        json!({ "outputMode": "count" }),
+    );
+    assert_eq!(one.0, "3");
+
+    // 보인 파일 뒤까지 합계
+    let capped = json!({ "outputMode": "count", "maxResults": 1 });
+    let (text, fields) = search_mode(&dir, "needle", capped);
+    let note = "[1 of 2 files shown; raise maxResults to see more]";
+    assert_eq!(text, format!("{note}\n./a.txt:3"));
+    assert_eq!(fields["totalCount"], 4);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn only_matching_returns_every_matched_part() {
+    let dir = output_mode_dir("rust-fs-mcp-mode-parts");
+    let (text, fields) = search_mode(
+        &dir,
+        r"needle\d|x*",
+        json!({ "outputMode": "only_matching" }),
+    );
+    let expected = "./a.txt\n1:needle1\n1:needle2\n3:needle3\n4:needle4\n./sub/b.txt\n2:needle5";
+    assert_eq!(text, expected);
+    assert_eq!(fields["totalCount"], 5);
+
+    // 여러 줄에 걸친 일치와 상한 뒤 전체 수
+    let spans = json!({ "outputMode": "only_matching", "multiline": true });
+    let (text, _) = search_mode(&dir, r"plain\r\nneedle", spans);
+    assert_eq!(text, "./a.txt\n2:plain\n3:needle");
+    let capped = json!({ "outputMode": "only_matching", "maxResults": 1 });
+    let (text, fields) = search_mode(&dir, r"needle\d", capped);
+    assert!(
+        text.starts_with("[1 of 5 matches shown; raise maxResults"),
+        "{text}"
+    );
+    assert!(text.ends_with("./a.txt\n1:needle1"), "{text}");
+    assert_eq!(fields["totalCount"], 5);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn invert_match_returns_the_other_lines() {
+    let dir = output_mode_dir("rust-fs-mcp-mode-invert");
+    let (text, fields) = search_mode(&dir, "needle", json!({ "invertMatch": true }));
+    assert_eq!(
+        text,
+        "./a.txt\n2:plain\n./c.txt\n1:other\n./sub/b.txt\n1:other"
+    );
+    assert_eq!(fields["totalCount"], 3);
+    let counted = json!({ "invertMatch": true, "outputMode": "count" });
+    let (text, _) = search_mode(&dir, "needle", counted);
+    assert_eq!(text, "./a.txt:1\n./c.txt:1\n./sub/b.txt:1");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn output_modes_pass_dispatch_and_refuse_impossible_pairs() {
+    let dir = output_mode_dir("rust-fs-mcp-mode-dispatch");
+    let path = dir.display().to_string();
+    // look-around 는 격리 워커
+    let listed = dispatch_search(json!({
+        "path": path, "pattern": "needle(?=5)", "output_mode": "files_with_matches"
+    }));
+    assert_eq!(dispatch_status(&listed), "success", "{listed}");
+    let text = dispatch_text(&listed);
+    assert!(
+        text.contains("b.txt") && !text.contains("a.txt\n"),
+        "{text}"
+    );
+    let inverted = dispatch_search(json!({ "path": path, "pattern": "needle", "-v": true }));
+    assert!(dispatch_text(&inverted).contains("2:plain"), "{inverted}");
+    for refused in [
+        json!({ "path": path, "pattern": "x", "outputMode": "only_matching", "invertMatch": true }),
+        json!({ "path": path, "pattern": "n(?=e)", "outputMode": "only_matching", "multiline": true }),
+        json!({ "path": path, "pattern": "x", "outputMode": "lines" }),
+    ] {
+        let reply = dispatch_search(refused);
+        assert_eq!(dispatch_status(&reply), "error", "{reply}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn output_modes_hold_for_legacy_text_binaries_and_a_full_budget() {
+    // 1. EUC-KR 줄의 일치 부분 ("한글 needle")
+    let dir = temp_dir("rust-fs-mcp-mode-edges");
+    std::fs::write(dir.join("a.txt"), b"\xC7\xD1\xB1\xDB needle\n").unwrap();
+    std::fs::write(dir.join("b.bin"), b"\0\0\x01needle\n").unwrap();
+    let parts = json!({ "outputMode": "only_matching" });
+    let (text, _) = search_mode(&dir, "한글 n", parts);
+    assert!(text.ends_with("./a.txt\n1:한글 n"), "{text}");
+
+    // 2. 바이너리는 세지 않고 이름만 알림
+    let (text, fields) = search_mode(&dir, "needle", json!({ "outputMode": "count" }));
+    assert!(text.contains("1 binary file (b.bin)"), "{text}");
+    assert!(text.ends_with("./a.txt:1"), "{text}");
+    assert_eq!(fields["fileCount"], 1);
+
+    // 3. 결과 없음
+    let (_, fields) = search_mode(&dir, "absent", json!({ "outputMode": "count" }));
+    assert_eq!(fields["totalCount"], 0);
+
+    // 4. 예산이 차도 합계는 전체
+    for index in 0..50 {
+        std::fs::write(dir.join(format!("n{index:02}.txt")), "needle\nneedle\n").unwrap();
+    }
+    let item =
+        json!({ "path": dir.display().to_string(), "pattern": "needle", "outputMode": "count" });
+    let cut = search_item(&item, 200, false);
+    let fields = cut.structured.unwrap();
+    assert_eq!(fields["totalCount"], 101);
+    assert_eq!(fields["fileCount"], 51);
+    assert_eq!(fields["limitReached"], true);
+    let text = cut.content[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(" of 51 files shown; the output budget"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn count_keeps_the_line_unit_for_spans_late_nul_and_inverted_cuts() {
+    // 1. 두 줄에 걸친 일치는 두 줄 (rg -c -U 는 일치 수인 1)
+    let dir = output_mode_dir("rust-fs-mcp-mode-units");
+    let spans = json!({ "outputMode": "count", "multiline": true });
+    let (text, fields) = search_mode(&dir, r"plain\r\nneedle", spans);
+    assert_eq!(text, "./a.txt:2");
+    assert_eq!(fields["totalCount"], 2);
+    let lines = json!({ "multiline": true, "contextLines": 0 });
+    let (_, fields) = search_mode(&dir, r"plain\r\nneedle", lines);
+    assert_eq!(fields["totalCount"], 2);
+
+    // 2. 첫 매치 뒤의 NUL 은 결과를 지우지 않음
+    let mut bytes = b"tail\n".repeat(20_000);
+    bytes.extend_from_slice(b"\0tail\n");
+    std::fs::write(dir.join("late.txt"), bytes).unwrap();
+    let (text, _) = search_mode(&dir, "tail", json!({ "outputMode": "files_with_matches" }));
+    assert!(text.ends_with("./late.txt"), "{text}");
+    std::fs::remove_file(dir.join("late.txt")).unwrap();
+
+    // 3. 제외 검색도 상한 뒤까지 셈
+    let capped = json!({ "invertMatch": true, "maxResults": 1 });
+    let (text, fields) = search_mode(&dir, "needle", capped);
+    assert!(
+        text.starts_with("[1 of 3 matching lines shown; raise maxResults"),
+        "{text}"
+    );
+    assert!(text.ends_with("./a.txt\n2:plain"), "{text}");
+    assert_eq!(fields["totalCount"], 3);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn shared_budget_cuts_file_rows_by_their_own_unit() {
+    let dir = temp_dir("rust-fs-mcp-mode-share");
+    for index in 0..400 {
+        let name = format!("{}-{index:03}.txt", "long-name".repeat(5));
+        std::fs::write(dir.join(name), "needle\nneedle\n").unwrap();
+    }
+    let path = dir.display().to_string().replace('\\', "/");
+    let items = ["count", "files_with_matches"]
+        .map(|mode| json!({ "path": path, "pattern": "needle", "outputMode": mode }));
+    let mut results = run_batch_parallel(&items, SEARCH_PLAN, regex_item);
+    share_output(&items, &mut results, 10_000);
+    for item in &results {
+        let text = item.result.content[0]["text"].as_str().unwrap();
+        let shown = text.lines().count() - 1;
+        assert!(shown > 50 && text.len() <= 5_000, "{text}");
+        let note = format!("[{shown} of 400 files shown; the items share");
+        assert!(text.starts_with(&note), "{text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

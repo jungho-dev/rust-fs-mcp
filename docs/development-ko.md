@@ -33,7 +33,7 @@ cargo build --release
 ### 3. 타깃 지정 빌드
 
 1. **크로스 타깃**
-    - 링크 가능한 호스트에서 타깃을 추가하고 `--target`을 지정, 릴리스 워크플로는 각 타깃을 해당 OS runner에서 빌드함
+    - 링크 가능한 호스트에서 타깃을 추가하고 `--target`을 지정, 릴리스 워크플로는 각 타깃을 해당 OS runner에서 빌드하며, `aarch64-pc-windows-msvc`만 x86_64 Windows에서 크로스 빌드함
 
 ```bash
 rustup target add aarch64-apple-darwin
@@ -83,7 +83,7 @@ cargo test --locked
     - `tests/process_cleanup.rs`는 실제 서버로 호출 취소, stdin 종료, 서버 강제 종료를 실행해, 도구가 시작한 프로세스가 모두 사라지고 멈춘 git 쓰기가 잠금 파일을 남기지 않는지 확인
     - 검색 엔진 파싱은 `tests/fixtures/web-search/`에 저장한 결과 페이지로 검사
 2. **테스트 격리**
-    - `.cargo/config.toml`이 `RUST_FS_MCP_CONFIG=none`을 설정하고 출력 예산 환경 변수를 비우므로, `cargo test`는 개인 설정을 읽지 않음
+    - `.cargo/config.toml`이 `RUST_FS_MCP_CONFIG=none`을 설정하고 출력 예산 환경 변수를 비우므로, `cargo test`는 개인 설정을 읽지 않음. 이 파일을 지웠다면 테스트 전에 `RUST_FS_MCP_CONFIG=none`을 직접 설정함
     - 같은 파일이 `LIBSQLITE3_FLAGS`도 설정해 로컬 빌드에 SQLite 수학 함수를 넣으며, 이 함수가 필요한 테스트는 없음
 3. **벤치마크**
     - 저장소의 `bench/results/`에 벤치마크 결과 스냅샷을 두며, 스냅샷과 벤치마크 스크립트는 crates.io 패키지에 들어가지 않음

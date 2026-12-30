@@ -41,7 +41,7 @@
     - 전원 차단으로 손상된 로그처럼 NUL 바이트 구간이 섞인 텍스트는 `search-file-contents`가 검색하는 파일이면 텍스트로 읽음. NUL 하나를 공백 하나로 보여 `offset`과 `startLine`이 파일과 맞고, 반환한 글의 NUL 수는 `nulBytesShownAsSpaces`로 알려 줌
     - `allowMissing: true`를 호출 전체나 `items[]` 항목 하나에 주면 없는 경로를 실패 대신 없음으로 보고
     - `isUrl: true`면 공유 웹 클라이언트로 HTTP/HTTPS URL을 가져와 읽을 수 있는 텍스트 페이지나 PDF의 텍스트만 돌려줌: 2xx가 아닌 상태, 봇 챌린지, 로그인 페이지로 가는 redirect, 그 밖의 바이너리, 빈 본문은 오류이며, 도움이 되는 경우 `fetch-page-text`나 `download-url-to-file`을 쓰라고 알려 줌
-    - 이미지: `png`, `jpg`, `gif`, `webp`는 image 블록으로 반환하고, `avif`, `heic`, `heif`, `bmp`, `tif`, `tiff`, `ico`, `jxl`은 `magick`으로 lossless `webp`로 변환(최대 2000x2000, lossless 결과가 3.5 MB를 넘으면 quality 90으로 다시 변환). 5 MB를 넘는 `png`, `jpg`, `gif`, `webp` 원본도 같은 방식으로 축소하고(`downscaledFrom`에 원본 크기), `magick`이 없으면 원본 그대로 보냄. 이 네 가지 이름의 파일은 이름이 아니라 첫 바이트로 형식을 정하며, 이름만 이미지인 파일은 텍스트나 바이너리로 읽음
+    - 이미지: `png`, `jpg`, `gif`, `webp`는 image 블록으로 반환하고, `avif`, `heic`, `heif`, `bmp`, `tif`, `tiff`, `ico`, `jxl`은 `magick`으로 lossless `webp`로 변환(최대 2000x2000, lossless 결과가 3.5 MB를 넘으면 quality 90으로 다시 변환). 5 MB를 넘는 `png`, `jpg`, `gif`, `webp` 원본도 같은 방식으로 축소하고(`downscaledFrom`에 원본 크기), `magick`이 없으면 원본 그대로 보냄. `.jpeg`를 포함해 이런 이름의 파일은 이름이 아니라 첫 바이트로 형식을 정하며, 이름만 이미지인 파일은 텍스트나 바이너리로 읽음
     - 한 호출의 이미지 합계가 9,000,000 byte를 넘는 동안 가장 큰 원본부터 한 번에 최대 4개씩 같은 방식으로 축소
     - PDF: `pdftotext` 텍스트를 반환하며, `items[].pages`는 `"N"` 또는 `"N-M"`(1-based)을 받고, 쪽마다 `--- page N ---` 줄로 시작하며, PDF가 아닌 파일에 `pages`를 주면 오류
     - `isUrl: true`로 읽은 PDF 주소도 같은 쪽별 텍스트를 주고 `pages`, `offset`, `length`를 받음. 다운로드와 텍스트 추출이 20초를 나눠 쓰며, `pdftotext`가 없거나 PDF에 텍스트가 없으면 `download-url-to-file`과 사유를 알려 주는 오류
@@ -70,7 +70,7 @@
     - 빈 목록은 기본으로 숨긴 폴더를 `[0 entries, but node_modules/ hidden by default (noDefaultExcludes: true)]`처럼 알려 줌
 6. **레거시 인코딩**
     - 읽기와 편집은 UTF-16(BOM), EUC-KR/CP949를 자동 디코딩하고 편집 결과를 원래 인코딩으로 다시 쓰며, 그 인코딩으로 표현할 수 없는 문자가 있으면 아무것도 쓰지 않고 그 문자를 알려 주는 오류
-    - BOM 없는 UTF-16 파일도 NUL 바이트의 75% 이상이 같은 바이트 위치(짝수 또는 홀수)에 있고 디코딩한 텍스트에 NUL이나 제어 문자가 없으면 디코딩
+    - BOM 없는 UTF-16 파일도 NUL 바이트가 있고, 한쪽 바이트 순서로 오류, NUL, 제어 문자 없이 읽히며, 그 순서에서 글자의 75% 이상이 ASCII나 한글이거나 NUL 바이트의 75% 이상이 같은 바이트 위치(짝수 또는 홀수)에 있으면 디코딩
     - `show-git-diff`와 `show-git-revision`도 EUC-KR/CP949 파일 내용을 디코딩
     - 감지한 인코딩은 `encoding`으로 보고
 
@@ -102,15 +102,16 @@
         3) `closest text is line N` 또는 `lines A-B`와 서로 다른 글자;
         4) `ambiguous: N places are equally near` 또는 `no similar line found`.
     - 대상이 한 곳으로 분명하면 오류 끝에 바로 쓸 수 있는 재시도 방법이 붙으며, 줄 번호를 채운 `edit-lines-by-number` 또는 `old_string`으로 보낼 정확한 텍스트임
-    - 여러 줄 `new_string`은 파일의 우세한 줄바꿈 형식을 따름
+    - 한 줄 `old_string`에 대한 여러 줄 `new_string`은 파일의 우세한 줄바꿈 형식을 따르며, 여러 줄 `old_string`이 그대로 일치하면 `new_string`을 보낸 줄바꿈 그대로 씀
 4. **edit-lines-by-number**
-    - `start_line`부터 `end_line`까지(1-based, `end_line` 기본값은 `start_line`)를 `replacement`로 치환하며, 빈 `replacement`는 그 줄을 삭제하고 `after: true`는 대신 `end_line` 뒤에 삽입하되 파일 끝을 넘는 줄이면 오류
+    - `start_line`부터 `end_line`까지(1-based, `end_line` 기본값은 `start_line`)를 `replacement`로 치환하며, 빈 `replacement`는 그 줄을 삭제하고 `after: true`는 대신 `end_line` 뒤에 삽입. 파일 끝을 넘는 `start_line`은 오류이고, 끝을 넘는 `end_line`은 마지막 줄로 처리
     - `expected_lines`는 파일 줄 수가 다르면 편집을 거부하되, 값이 선택한 범위의 길이와 같으면 통과
     - 새 줄은 파일의 우세한 줄바꿈 형식을 따르고 나머지 줄은 원래 형식을 유지하며, 마지막 줄 개행이 없던 파일은 없는 그대로 둠
 5. **dryRun**
     - `replace-text-block`, `edit-lines-by-number` 항목은 `dryRun`(기본 `false`)을 받으며, 모든 검증과 인코딩 단계를 실행하고 쓰기만 건너뜀
-    - 결과는 `Would edit ...`와 unified diff, 내용이 같으면 `No changes`, 줄바꿈만 바뀌면 `eolChanged`와 함께 `Only line endings would change`
+    - 결과는 `Would edit ...`(줄 편집은 `Would replace`, `Would delete`, `Would insert_after`)와 unified diff, 내용이 같으면 `No changes`, 줄바꿈만 바뀌면 `eolChanged`와 함께 `Only line endings would change`
     - `dryRun` 항목이 하나라도 있는 batch는 모든 항목을 전체 multi-line 출력으로 보여 줌
+    - 한 파일의 항목은 순서대로, 앞 항목이 바꾼 글에 적용됨. 실패한 항목은 아무것도 바꾸지 않고 나머지는 그대로 적용
 6. **replace-pattern-in-files**
     - `sd` 방식으로 파일 안의 정규식 또는 리터럴 찾아 바꾸기 실행, 항목 하나가 `file_path` 하나이며 `replacement`는 필수이고 `""`면 일치 부분 삭제
     - `mode: "regex"`(기본)는 항상 multi-line이고 `ignoreCase: true`가 아니면 대소문자를 구분하며, `search-file-contents`와 달리 smart-case가 아님, `dotAll`, `wordMatch`는 선택
@@ -121,13 +122,14 @@
     - 치환 문자열의 줄바꿈은 파일의 우세한 형식을 따르되, `mode: "ast"`가 아닌 모드에서 패턴이 줄 끝(`\n`, `\r`, `\R`)을 직접 지정하면 그대로 두며, LF로 쓴 여러 줄 리터럴 패턴은 CRLF 파일에서도 일치
     - `\n`만 쓴 정규식이 CRLF 파일에서 아무것도 찾지 못하면 `write \r?\n for \n` 안내를 붙임
     - `mode: "literal"`은 줄바꿈 형식 말고는 치환 문자열을 그대로 넣고, `mode: "ast"`는 ast-grep 패턴과 template으로 다시 쓰며 중첩 일치는 `ast-grep -U`처럼 가장 바깥 것만 남김
-    - `ast` 모드의 `lang`은 파일 확장자와 관계없이 적용되며, 파일이 `lang`으로 파싱되지 않으면 아무것도 쓰지 않고 오류에 줄 번호를 표시
+    - `ast` 모드의 `lang`은 파일 확장자와 관계없이 적용되며, 확장자의 언어와 다른 `lang`을 주었을 때 파일이 그 언어로 파싱되지 않으면 아무것도 쓰지 않고 오류에 줄 번호를 표시
     - `ast` 치환 문자열에는 패턴이 잡은 변수만 쓸 수 있음. 그 밖의 변수와 모든 `$_NAME`은 ast-grep이 그 자리를 빈 글로 만들기 때문에 아무것도 쓰기 전에 거부함
     - `maxReplacements`는 파일 순서로 치환 수를 제한하고(`0`이면 전부, `sd -n`과 같음), `expectedReplacements`가 맞지 않으면 아무것도 쓰지 않음
     - 모든 항목을 쓰기 전에 메모리에서 먼저 계획하므로 항목 하나가 실패하면 아무것도 쓰지 않으며, 같은 파일 항목은 순서대로 적용
     - 512 KiB 이상 파일은 전체 Myers diff 대신 치환 편집 스팬으로 항목별 unified diff 미리보기를 만들고, 스팬이 250,000건을 초과하거나 지원하지 않는 형상이면 전체 diff로 폴백
     - 어느 항목이든 `dryRun: true`면 호출 전체를 미리보기로 처리하고, 실제 적용한 편집도 항목별 unified diff를 반환
-    - UTF-8(BOM 유지), UTF-16 LE/BE BOM, EUC-KR/CP949 파일은 원래 인코딩으로 다시 씀
+    - UTF-8(BOM 유지), UTF-16 LE/BE BOM, EUC-KR/CP949 파일은 원래 인코딩으로 다시 쓰며, `mode: "ast"`는 BOM 없는 UTF-8만 받음
+    - 일치하는 곳이 없으면 `No matches in <file>`로 성공 처리하며, `expectedReplacements`로 개수를 정했을 때만 오류
     - `sd`와 다른 점:
         1) `wordMatch`는 `rg -w`의 단어 규칙을 따름: `foo|bar`는 전체가 단어 경계를 유지하고, `--flag`처럼 기호로 시작하거나 끝나는 패턴도 일치;
         2) CRLF 파일에서도 `^`, `$`가 동작;
@@ -154,29 +156,37 @@
 1. **search-file-contents**
     - ripgrep 호환 정규식 내용 검색을 프로세스 안에서 실행하고 batch 결과를 바로 반환
 2. **플래그**
-    - `ignoreCase`, `literal`(`rg -F`), `wordMatch`(`rg -w`), `multiline`(`rg -U`), `contextLines`, `beforeLines`, `afterLines`, `includeHidden`, `filePattern`, `excludePatterns`, `maxResults`, `maxColumns`, `respectGitignore`, `noDefaultExcludes`, `encoding`, `timeout_ms`
+    - `ignoreCase`, `literal`(`rg -F`), `wordMatch`(`rg -w`), `multiline`(`rg -U`), `invertMatch`(`rg -v`), `outputMode`, `contextLines`, `beforeLines`, `afterLines`, `includeHidden`, `filePattern`, `excludePatterns`, `maxResults`, `maxColumns`, `respectGitignore`, `noDefaultExcludes`, `encoding`, `timeout_ms`
     - `filePattern`은 `*.rs|*.toml`처럼 `|`로 이은 glob을 받음
     - `excludePatterns`는 뺄 파일의 glob 배열이며 `filePattern`보다 우선함
+    - `outputMode`는 매치마다 돌려줄 내용을 정함
+        1) `content`(기본): 매치 줄과 문맥 줄
+        2) `files_with_matches`(`rg -l`): 파일마다 경로 한 줄, 파일의 첫 매치에서 그 파일 검색을 멈춤
+        3) `count`(`rg -c`): 파일별 매치 줄 수를 `./path:N`으로, `path`가 파일이면 숫자만. `multiline: true`에서도 줄 수를 세며, 매치 수를 세는 `rg -c -U`와 다름
+        4) `only_matching`(`rg -o`): 일치한 부분마다 `N:text`, 빈 일치는 제외
+    - `invertMatch`는 패턴이 없는 줄을 반환하며, 문맥 줄은 요청할 때만 붙음. `files_with_matches`와 함께 쓰면 `rg -l -v`처럼 그런 줄이 하나라도 있는 파일이며, 매치가 전혀 없는 파일이 아님
+    - `only_matching`은 `invertMatch`와 함께 쓰거나, `multiline: true`에서 look-around나 backreference와 함께 쓰면 오류
 3. **기본값**
     - `ignoreCase`를 생략하면 smart-case
     - 저장소 `.gitignore`를 따르며, `respectGitignore: false`면 무시 대상 파일도 검색
     - `node_modules/`, `target/`과 `includeHidden: true`일 때의 `.git/`은 건너뛰며, `noDefaultExcludes: true`이거나 검색 루트가 그 안이면 검색
     - `contextLines`는 2, `timeout_ms`는 25000
-    - `beforeLines`, `afterLines`는 `rg -B`, `rg -A`처럼 한쪽만 정하며, 하나만 주면 `contextLines`를 함께 주지 않는 한 반대쪽은 0
+    - `beforeLines`, `afterLines`는 `rg -B`, `rg -A`처럼 한쪽만 정하며, 하나만 주면 `contextLines`를 함께 주지 않는 한 반대쪽은 0. 문맥 줄은 `outputMode: "content"`에만 있음
     - `maxColumns`(500)보다 긴 줄은 일치 위치 주변만 남김. `0`이면 줄을 자르지 않지만, 출력 예산의 절반보다 긴 줄은 그래도 자름
 4. **결과**
     - 경로순으로 정렬하며, 한도에 걸리면 그 순서로 앞선 매치를 남김
     - `maxResults`(1 이상)는 매치만 세고, 매치마다 문맥 줄은 그대로 붙음
     - 응답 예산에 닿으면 수집을 멈추고 `limitReached: true` 표시
-    - 시간 초과 시 그때까지 찾은 결과를 `timedOut: true`와 함께 반환
+    - 시간 초과 시 그때까지 찾은 결과를 `timedOut: true`와 함께 반환하며, 첫 매치 전에 시간이 초과되면 오류
     - 없는 검색 경로는 0건이 아니라 오류이며, 오류에 가장 가까운 기존 폴더와 비슷한 이름을 적음
-    - `totalCount`는 매치 줄만 세고 파일 헤딩과 문맥 줄은 제외하며, 결과가 잘려도 전체 수를 세며, 다 세지 못한 하한값이면 `totalAtLeast: true` 표시
+    - `outputMode: "content"`에서 `totalCount`는 매치 줄만 세고 파일 헤딩과 문맥 줄은 제외하며, 결과가 잘려도 전체 수를 세며, 다 세지 못한 하한값이면 `totalAtLeast: true` 표시
+    - `outputMode`에 따라 `maxResults`와 `totalCount`는 파일(`files_with_matches`)이나 일치한 부분(`only_matching`)을 셈. `count`는 항상 전체를 읽으며, `maxResults`는 보여 줄 파일 수, `totalCount`는 매치 줄 합계, `fileCount`는 파일 수
     - batch 항목들은 출력 예산을 나눠 씀: 작은 항목은 온전히 두고 큰 항목을 자르며, 이때 안내 줄이 전체 매치 중 몇 줄을 보여 줬는지 알림
     - 검색하지 않은 대상이 있으면 매치 위에 대괄호 한 줄로 그 대상과 포함하는 옵션을 알려 줌. 예: `[0 matches here, but 2 in node_modules (noDefaultExcludes: true)]`. 매치가 있으면 숨김·gitignore 대상은 알리지 않음
 5. **정규식 문법**
     - Rust regex: 선형 시간 엔진이며 `\d \w \b`가 Unicode 기준이라 한글 단어 경계도 동작
     - look-around와 backreference는 fancy-regex로 자동 전환되며, backtrack 한도로 제한하고 `timeout_ms` + 1초에 멈추는 kill 가능한 worker 프로세스에서 실행, kill이나 worker crash는 그 항목만 실패시키고 서버는 계속 동작
-    - fancy-regex 문법 오류를 포함한 잘못된 정규식은 한 번만 리터럴 검색으로 fallback하며, backend label이 입력 패턴 기준 위치와 함께 오류를 알려 줌
+    - fancy-regex 문법 오류를 포함한 잘못된 정규식은 한 번만 리터럴 검색으로 fallback하며, 응답의 첫 줄이 그 사실을 알림. 오류 위치는 look-around나 backreference가 든 패턴에서만 표시
     - 지원하지 않는 Unicode 모드 전환, 재귀 깊이, 컴파일 크기 같은 엔진 한도는 그대로 오류
     - `wordMatch`는 감싸기 전에 패턴만 따로 검증하므로 짝이 맞지 않는 `)`는 문법 오류이고 `(?x)` 주석은 동작
 6. **기타 동작**
@@ -191,9 +201,9 @@
     - `fd` 방식으로 이름 정규식 또는 glob으로 파일과 디렉터리를 찾으며, 내용은 읽지 않고 `search-file-contents`와 같은 `ignore` 탐색을 씀
     - `pattern`은 smart-case 정규식, `glob`은 `|`로 대안을 잇는 glob이며, `pattern`에 glob을 넣으면 정규식으로 유효하지 않거나 정규식으로 일치하는 항목이 없을 때 glob으로 읽고 그 사실을 알려 줌
     - 둘 다 깊이와 무관하게 디렉터리를 포함한 항목 이름과 비교하되, `/`가 든 `glob`은 root 기준 경로와 비교하고 거기서 못 찾으면 임의 깊이로 다시 찾음. `/` 없이는 일치할 수 없는 정규식 `pattern`은 `fullPath: true`처럼 root 기준 경로와 비교함
-    - 절대 경로 `glob`은 검색 root 아래면 동작하고, root 밖을 가리키면 오류
+    - 절대 경로 `glob`은 검색 root 아래면 동작하고, root 밖을 가리키면 오류이며, `|`로 이은 다른 조건이 안에 있으면 안내와 함께 건너뜀
     - `fullPath: true`면 둘 다 root 기준 `/` 경로와 비교하며, 이때 `*`는 `/`에서 멈추므로 깊이와 무관하게 찾으려면 `**/*.rs` 사용
-    - 숨김 항목은 `includeHidden: true`이거나 pattern 또는 glob이 `.`으로 시작할 때만 포함
+    - 숨김 항목은 `includeHidden: true`이거나 glob의 이름이 `.`으로, 정규식이 `^\.`로 시작할 때만 포함. `.env` 같은 정규식은 보이는 항목이 하나도 안 맞을 때만 숨김 항목을 나열
     - 저장소 `.gitignore`는 `search-file-contents`처럼 따르며, `node_modules/`, `target/`, `.git/`은 `noDefaultExcludes: true`가 아니고 root도 그 안이 아니면 건너뜀
 8. **find-paths-by-attributes 필터**
     - `type`(`any`, `file`, `directory`, `symlink`), `extension`(`rs|toml`), `empty`, `minDepth`/`maxDepth`, `excludePatterns`(`fd --exclude`), `followLinks`
@@ -207,7 +217,7 @@
     - `lines: true`면 탭과 파일별 줄 수를 `3 lines`처럼(바이너리는 `binary`) 덧붙이며 `find | xargs wc -l`을 대신함
     - `sortBy`는 `path`(기본, 경로 구성 요소 단위), `modified`(최신순), `size`(큰 순), `lines`(줄 많은 순, `lines` 포함)이며, `maxResults`는 그 순서의 정확한 앞부분을 반환
     - 부분 결과는 `limitReached: true` 또는 `timedOut: true`로 표시하며, 첫 항목을 찾기 전에 시간이 초과되면 오류
-    - 일치하는 항목이 없으면 건너뛴 항목을 최대 500 ms 동안 다시 확인해, `nothing matched as asked, but includeHidden: true finds .env`처럼 찾을 수 있는 옵션을 알려 주고, 시간이 다 되면 전부 확인하지는 못했다고 알려 줌
+    - 일치하는 항목이 없으면 건너뛴 항목을 1초 안에서 다시 확인해, `nothing matched as asked, but includeHidden: true finds .env`처럼 찾을 수 있는 옵션을 알려 주고, 시간이 다 되면 전부 확인하지는 못했다고 알려 줌
 
 ### 5. Git
 
@@ -215,7 +225,7 @@
     - 모든 git 도구는 `path`가 필수이며, 그 worktree 안에서 git CLI를 실행
     - `paths`, `filesToStage`, `filePath`는 `path`를 기준으로 읽으며(`path`가 파일이면 그 폴더 기준), 저장소 루트에서만 존재하는 이름은 두 해석을 함께 보여 주며 거부하고 아무것도 바꾸지 않음
     - toplevel은 호출마다 조상의 `.git` 마커(표준 gitdir 또는 `gitdir:` 파일)를 훑어 `git rev-parse` 스폰 없이 찾으며, `GIT_DIR`·`GIT_WORK_TREE` 같은 탐색 환경 변수, bare 저장소, UNC 경로, 저장소 설정의 `extensions.*`, 다른 사용자가 소유한 저장소, 애매한 형상은 `git rev-parse`에 맡김
-    - `core.worktree`나 `GIT_WORK_TREE`가 다른 곳을 가리키는 저장소는 읽기만 가능: `show-git-status`, `show-git-diff`, `show-git-revision`은 읽으면서 그 폴더를 `workTree`로 알려 주고, `stage-git-changes`, `commit-git-staged`, `amend-git-commit`은 거부
+    - `core.worktree`나 `GIT_WORK_TREE`가 다른 곳을 가리키는 저장소는 읽기만 가능: `show-git-status`, `show-git-diff`, `show-git-revision`은 읽고 뒤의 둘은 그 폴더를 `workTree`로 알려 주며, `stage-git-changes`, `commit-git-staged`, `amend-git-commit`은 거부
     - `git`은 PATH의 절대 경로 항목에서만 찾음
     - git 자식 프로세스는 `GIT_TERMINAL_PROMPT=0`으로 실행되므로 console에서 자격 증명을 묻지 않음
     - git 명령은 커밋 hook을 포함해 120초가 지나면 멈추며, 이 한도를 바꾸는 옵션은 없음
@@ -234,7 +244,7 @@
     - `filesToStage`는 추적하지 않던 파일을 포함해 그 파일들의 작업 트리 내용만 커밋하며, 이미 stage한 항목은 staged 상태로 남고, 거부되거나 실패한 커밋은 index를 원래대로 둠
     - `filesToStage: ["."]`는 새 파일을 포함해 `path` 아래의 모든 변경을 커밋
     - `amend`, `allowEmpty`, `noVerify`를 지원하고, 메시지는 `message` 또는 `messagePath` 파일에서 읽으며, 파일의 UTF-8 BOM은 뺌. 메시지 길이에는 제한이 없으며, 명령행에 담기에 너무 긴 메시지는 임시 파일로 git에 넘김
-    - 메시지는 Conventional Commit 헤더로 시작해야 함: 소문자 영어로 시작하는 type, 선택 scope, 선택 `!`, 요약이며, scope와 요약은 언어 무관
+    - 메시지는 Conventional Commit 헤더로 시작해야 함: 영문 소문자로 시작해 소문자, 숫자, `-`로만 이어지는 type, 선택 scope, 선택 `!`, 요약이며, scope와 요약은 언어 무관
     - 커밋이 만들어진 뒤 git이 중단되어도 `The commit exists, but git did not finish after it`로 커밋 사실을 알려 주므로, 다시 커밋하기 전에 확인
 5. **amend-git-commit**
     - 마지막 커밋을 다시 씀: 메시지가 없으면 `--no-edit`, 있으면 검증한 새 메시지 사용
@@ -264,6 +274,7 @@
     - 1순위인 Google Programmable Search는 `cse.google.com` element endpoint를 쓰므로 Google 도메인만 열린 망에서도 동작함. DuckDuckGo는 HTML 페이지(form POST), Yandex와 Seznam은 공개 결과 페이지를 읽음
     - 헤더 줄에 답한 엔진과 앞선 엔진이 답하지 못한 이유를 적고, structured `fallbackFrom`에도 같은 이유를 담음
     - Google은 공개 웹 전체 검색 엔진 id와 캐시한 `cse_token`(10분)을 쓰고, Google이 거부하면 1회 새로 받음. 여기 엔진은 모두 바뀔 수 있는 비공식 경로라 나머지 엔진이 뒤를 받침
+    - Google은 이런 id의 웹 전체 검색을 2027-01-01까지만 제공한다고 공지함. 그 뒤에는 `auto`가 다른 엔진으로 넘어가거나 Google이 더 적은 사이트만 돌려줄 수 있으며, `engine`으로 다른 엔진을 고를 수 있음
     - `fetchTop: N`(최대 5)은 상위 N개 결과의 readability 본문을 `fetchChars`(기본 3000)씩, 페이지당 10초와 5,000,000 byte 안에서 병렬로 함께 돌려줌. 이 읽기는 fallback 단계를 쓰지 않으며, 막힌 페이지는 한 줄 `(fetch failed: ...)` 메모로 대신함. 상위 결과의 PDF도 `pdftotext`가 있으면 텍스트를 돌려줌
     - `lang`은 Google의 인터페이스 언어이고, `ko`면 DuckDuckGo의 한국 지역도 고름. 한글 query면 기본 `ko`, 아니면 `en`. Yandex와 Seznam은 쓰지 않음
     - query 하나의 엔진 요청들은 `timeoutMs`(기본 15000) 예산 하나를 나눠 쓰고, `auto`에서는 남은 시간을 아직 물을 엔진 수로 똑같이 나눔. `fetchTop` 페이지 읽기는 그 뒤에 자체 제한으로 실행됨
@@ -290,7 +301,7 @@
     - Reddit처럼 JavaScript 검사로 답하는 사이트에는 `browser = true`가 필요하며, 설정 예시는 [설정](#4-설정)에 있음
     - 브라우저 단계는 Windows에서는 등록된 Chrome, Chromium, Brave, Vivaldi를 쓰고 Edge는 쓰지 않으며, 그 밖의 OS에서는 `PATH`의 `google-chrome`, `chromium`, `chromium-browser`, `brave-browser`를 씀
     - 브라우저는 동시에 최대 4개까지 실행함. 다운로드는 막고, loopback 필터가 페이지가 불러오는 모든 주소에 SSRF guard를 적용하며, 호출이 끝나거나 시간이 다 되거나 취소되면 브라우저를 멈추고 프로필을 지움
-    - CAPTCHA가 나온 뒤, 남은 시간이 3초 미만일 때, `[web] proxy`가 설정된 동안에는 브라우저를 시작하지 않음. 브라우저는 proxy를 거치지 않기 때문
+    - CAPTCHA가 나온 뒤, 남은 시간이 약 3.5초 미만일 때, `[web] proxy`가 설정된 동안에는 브라우저를 시작하지 않음. 브라우저는 proxy를 거치지 않기 때문
     - 어떤 단계도 CAPTCHA를 풀지 않으며, 쓰는 브라우저의 로그인이나 쿠키를 가져오지 않음
     - 스크립트로 그리는 페이지처럼 읽을 텍스트가 없는 2xx 페이지는 같은 호스트로 가는 스크립트 이동을 따라가거나, `browser = true`면 브라우저로 열어 완성함. `dump: "html"`은 원본을 그대로 돌려줌
     - fallback 결과는 헤더 줄과 structured `via`, `sourceUrl`, `originStatus`, `originBlockedBy` 필드에 출처를 밝히며, structured `status`는 원 응답이 아니라 돌려준 페이지의 상태임
@@ -359,7 +370,7 @@
         9) `EXPLAIN ANALYZE`;
         10) `INTO OUTFILE`, `INTO DUMPFILE`.
     - 따옴표 문자열과 backtick 식별자 안의 키워드는 세지 않으므로 `SELECT 'FOR UPDATE'`는 통과함
-    - 게이트는 `sql_mode=ORACLE`인 MariaDB의 Oracle식 `seq.NEXTVAL`을 알아보지 못하며, 아래의 읽기 전용 트랜잭션이 이를 막음
+    - 게이트는 `sql_mode=ORACLE`인 MariaDB의 Oracle식 `seq.NEXTVAL`을 알아보지 못함. 세션은 첫 문장 전에 이 모드를 끄며, 아래의 읽기 전용 트랜잭션이 두 번째로 막음
 3. **실행**
     - 모든 문장은 multi-statement를 협상하지 않는 연결에서 `START TRANSACTION READ ONLY` ... `ROLLBACK` 안에서 실행됨
     - 마감 시각 하나가 이전 query 대기, 연결, 문장 실행을 모두 포함
@@ -503,7 +514,7 @@
     - `replace-pattern-in-files`: `items`; 항목: `file_path` (필수), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `replacement`, `replacement_path`, `replacement_offset` (0), `replacement_length`, `mode` (regex), `ignoreCase`, `dotAll`, `wordMatch`, `maxReplacements` (0), `expectedReplacements`, `lang`, `timeout_ms` (25000), `dryRun`
     - `compare-two-files`: `items`; 항목: `path` (필수), `otherPath`, `content`, `content_path`, `content_offset` (0), `content_length`, `contextLines` (3, 최대 10000), `ignoreWhitespace`, `algorithm` (myers)
 5. **검색**
-    - `search-file-contents`: `root`, `items`; 항목: `path` (필수), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `filePattern`, `excludePatterns`, `ignoreCase`, `literal`, `wordMatch`, `multiline`, `contextLines` (2), `beforeLines`, `afterLines`, `maxResults`, `maxColumns` (500), `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `encoding`, `timeout_ms` (25000)
+    - `search-file-contents`: `root`, `items`; 항목: `path` (필수), `pattern`, `pattern_path`, `pattern_offset` (0), `pattern_length`, `filePattern`, `excludePatterns`, `ignoreCase`, `literal`, `wordMatch`, `multiline`, `invertMatch`, `outputMode` (content), `contextLines` (2), `beforeLines`, `afterLines`, `maxResults`, `maxColumns` (500), `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `encoding`, `timeout_ms` (25000)
     - `find-paths-by-attributes`: `root`, `items`; 항목: `path` (필수), `pattern`, `glob`, `fullPath`, `ignoreCase`, `type` (any), `extension`, `size`, `changedWithin`, `changedBefore`, `empty`, `minDepth`, `maxDepth`, `includeHidden`, `respectGitignore` (true), `noDefaultExcludes`, `excludePatterns`, `followLinks`, `sortBy` (path), `lines`, `details`, `maxResults`, `timeout_ms` (25000)
 6. **Git**
     - `show-git-status`: `path` (필수), `includeUntracked` (true)
@@ -547,8 +558,8 @@
 2. **형태 보정**
     - 뜻이 하나로 분명한 흔한 실수는 거부하지 않고 고쳐서 실행:
         1) 단일 flat 작업, `items` 객체 하나, 경로 문자열 목록은 `items[]`로 바꿈;
-        2) `items` 옆에 둔 옵션은 모든 항목에 적용. `read-whole-files`와 웹 도구의 항목은 `allowMissing`이나 `timeoutMs`처럼 도구 자체에도 있는 옵션을 자기 값으로 바꿀 수 있고, 그 밖에 항목의 값이 다르면 거부;
-        3) 키 이름은 대소문자, `_`, `-`를 구분하지 않고 흔한 alias도 받음(`file_path`와 `path`, `from`/`to`, `force` 대신 `overwrite`, `filePattern` 대신 `glob`, `depth` 대신 `maxDepth`, `afterLines`, `beforeLines`, `contextLines` 대신 `-A`, `-B`, `-C`, `run-sqlite-sql`에서만 `path` 대신 `database`, `db`, `file`, `db_path`);
+        2) `items` 옆에 둔 옵션은 모든 항목에 적용. `read-whole-files`, `read-file-lines`, 웹 도구의 항목은 `timeoutMs`처럼 도구 자체에도 있는 옵션을 자기 값으로 정할 수 있고, 호출에 준 `allowMissing: true`는 모든 항목에 그대로 적용. 그 밖에 항목의 값이 다르면 거부;
+        3) 키 이름은 대소문자, `_`, `-`를 구분하지 않고 흔한 alias도 받음(`file_path`와 `path`, `from`/`to`, `force` 대신 `overwrite`, `filePattern` 대신 `glob`, `depth` 대신 `maxDepth`, `afterLines`, `beforeLines`, `contextLines`, `invertMatch` 대신 `-A`, `-B`, `-C`, `-v`, `run-sqlite-sql`에서만 `path` 대신 `database`, `db`, `file`, `db_path`);
         4) `"true"`, 숫자 문자열, JSON 문자열로 인코딩한 배열과 객체는 파싱하고, `paths`, `queries`, `filesToStage`, `objects`의 비어 있지 않은 문자열 하나는 항목 하나짜리 목록으로 바꾸고(`queries` 말고는 쉼표나 줄바꿈으로 이은 글은 거부), `excludePatterns` glob 하나나 `pids` 숫자 하나도 목록으로 바꾸며, `hash` 같은 선택값은 감싼 따옴표를 벗기고, `null`은 주지 않은 것으로 봄;
         5) `read-file-lines`는 `end_line`도 받지만 `tail_lines`와 함께는 받지 않고, `read-whole-files`에 줄 관련 키를 주면 거부하며 그 도구를 안내;
         6) flat으로 보낸 Redis 명령 하나는 배열로 감싸고 숫자는 문자열로 바꿈;
@@ -581,7 +592,7 @@
     - 선택적 `args_offset`/`args_length`로 그 파일의 구간 지정, 파일 앞의 UTF-8 BOM은 허용
 2. **필드별 파일**
     - 큰 값은 `content_path`, `old_string_path`, `new_string_path`, `replacement_path`, `pattern_path`, `messagePath`, `sql_path`로 전달 가능
-    - 본문과 그 파일 중 하나만 주며, 파일 없이 offset이나 length만 주면 거부
+    - 본문과 그 파일 중 하나만 주며, 파일 없이 0보다 큰 offset을 주면 거부
     - `sql_path`를 빼면 `content_offset`/`content_length`, `messageOffset`/`messageLength`처럼 짝이 되는 offset과 length로 그 파일의 구간을 문자 단위로 지정
 
 ---
@@ -765,7 +776,7 @@ defer = ["show-git-revision", "compare-two-files"] # 필요할 때 불러옴, �
     - 호출 취소, 시간 초과, 서버 종료는 외부 도구가 시작한 프로세스도 모두 멈춤: `git`, `ast-grep`, `pdftotext`, `magick`, 브라우저
     - 멈춘 `stage-git-changes`나 `commit-git-staged`는 잠금 파일을 남기지 않음. 취소된 `commit-git-staged`는 아무것도 바꾸지 않거나, 온전한 커밋과 최신 인덱스를 남기며, 이미 만들어진 커밋은 결과로 알림
     - 파일 쓰기는 중간에 멈추지 않음: 취소된 쓰기 도구는 쓰기를 끝까지 마침. 예외는 계획 단계에서 취소되면 아무것도 쓰지 않는 fancy-regex `replace-pattern-in-files`와, 취소되면 목적지를 그대로 두는 `download-url-to-file`
-    - 클라이언트가 stdin을 닫으면 실행 중인 호출을 1초 기다리고, Windows의 Claude Code면 0.3초 뒤 서버를 끝내므로 0.1초만 기다림. 그 뒤 남은 호출을 취소하고 종료하며, 파일을 쓰는 중인 호출만 더 기다림
+    - 클라이언트가 stdin을 닫으면 실행 중인 호출을 1초 기다리고, Windows의 Claude Code면 0.3초 뒤 서버를 끝내므로 0.1초만 기다림. 그 뒤 남은 호출을 취소하고 멈출 시간을 최대 0.7초 준 다음 종료. 파일을 쓰는 중인 호출만 더 기다림
     - 동시에 실행하는 호출은 최대 64개이고, 요청 크기 합이 64 MiB 안이면 256개까지 더 대기함. 그다음 호출은 `Server busy`를 담은 오류 `-32000`을 받음
     - JSON-RPC 배열은 `2025-03-26`으로 협상했을 때만 배열로 응답하고, 다른 버전이거나 잘못된 메시지면 오류 `-32600`을 반환
     - JSON으로 해석할 수 없는 요청 줄은 아무것도 실행하지 않고 오류 `-32700`을 반환하며, 요청의 id를 읽을 수 있으면 그 id를 담음
@@ -809,7 +820,7 @@ defer = ["show-git-revision", "compare-two-files"] # 필요할 때 불러옴, �
     - 브라우저 에뮬레이션과 fallback 단계로 더 많은 사이트를 읽지만 모든 사이트 접근을 보장하지는 못하며, CAPTCHA는 풀지 않음
     - 검색 엔진은 공식 인터페이스 없이 읽으므로, 화면 구성이 바뀌거나 거부당하면 업데이트 전까지 그 엔진을 쓰지 못할 수 있음
 3. **ast-grep**
-    - `replace-pattern-in-files` `mode: "ast"`는 ast-grep 탐색 순서로 찾은 `ast-grep` CLI가 필요하며(0.51.1로 검증), 없으면 이 mode는 설치 안내 오류를 반환하고 다른 도구는 영향 없음
+    - `replace-pattern-in-files` `mode: "ast"`는 ast-grep 탐색 순서로 찾은 `ast-grep` CLI가 필요하며(0.51.4로 검증), 없으면 이 mode는 설치 안내 오류를 반환하고 다른 도구는 영향 없음
     - Linux의 `sg`는 무관한 명령이므로 `sg`로 fallback하지 않음
     - `ast-grep`은 UTF-8만 파싱하므로 `mode: "ast"`는 BOM 없는 UTF-8만 받음
     - 사용자 정의 `lang`은 프로젝트 `sgconfig.yml`의 `languageGlobs`에 파일 확장자를 연결해야 함

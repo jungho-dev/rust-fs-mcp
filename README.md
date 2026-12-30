@@ -32,7 +32,7 @@ cargo install rust-fs-mcp --no-default-features
 
 2. **Prebuilt binary**
     - Archives for Windows, macOS, and Linux (x86_64 and ARM64) are on the [releases page](https://github.com/jungho-dev/rust-fs-mcp/releases/latest), each with a `.sha256sum` file.
-    - A release can be older than the version on [crates.io](https://crates.io/crates/rust-fs-mcp), so compare the version first.
+    - A release can be older than the version on [crates.io](https://crates.io/crates/rust-fs-mcp), so compare the version first. Releases before 0.5.3 still have the [old tool names](CHANGELOG.md#recent-changes).
 
 ### 2. Register
 
@@ -80,7 +80,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `replace-pattern-in-files`: regex, literal, or syntax-tree replacement
     - `compare-two-files`: unified diff without git
 3. **Search**
-    - `search-file-contents`: ripgrep-style content search
+    - `search-file-contents`: ripgrep-style content search that returns lines, file names, counts, or only the matched text
     - `find-paths-by-attributes`: find by name, size, time, or type
 4. **Folders and paths**
     - `show-folder-tree`, `create-folder`, `get-path-info`, `copy-path`, `move-path`, `delete-path-permanently`

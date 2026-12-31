@@ -2,16 +2,19 @@
 
 ## Recent Changes
 
-1. **0.5.5**
+1. **0.5.6**
+    - `write-file` keeps the CRLF line endings of the file it rewrites when the content comes with LF only; before, the whole file turned into LF. Content that holds a CRLF, or starts with `#!`, is still written as sent.
+    - The Claude Code guide names two more Git Bash traps: every argument that starts with `/` is turned into a path, and `sed` and `awk` drop the CR of CRLF files.
+2. **0.5.5** (not on crates.io, its changes are part of 0.5.6)
     - `search-file-contents` takes `outputMode`: `files_with_matches` (`rg -l`), `count` (`rg -c`), and `only_matching` (`rg -o`) return paths, line counts, or matched parts instead of whole lines.
     - `search-file-contents` takes `invertMatch` (`rg -v`) for the lines without a match.
     - The reference and the agent guides are checked against the source and the current Claude Code, Codex, Copilot, Gemini CLI, and OpenCode; the reference also names the end of Google's whole-web search on 2027-01-01.
-2. **0.5.4**
+3. **0.5.4**
     - `search-file-contents` heads each file with its path below the searched folder (`./src/main.rs`), and a search in one file has no heading, because the item line already names the folder or file.
     - A failed `search-web` suggests another engine only when one is left to try, and names the engines it could not reach.
     - The README is a short start page; its details are in `docs/reference.md`, `docs/development.md`, and `CHANGELOG.md`.
     - The guides for Codex, GitHub Copilot, Gemini CLI, and OpenCode use the tool names of 0.5.3; copies taken from an earlier version still name tools that are gone.
-3. **0.5.3**
+4. **0.5.3**
     - Every tool has a new name that starts with a verb and says what it acts on. The old names are gone and answer `Unknown tool`, so permission rules, deny lists, hook matchers, and `defer` need the new names:
         1) files: `file-read` → `read-whole-files`, `file-read-line-range` → `read-file-lines`, `file-write` → `write-file`, `file-edit` → `replace-text-block`, `file-edit-lines` → `edit-lines-by-number`, `file-replace` → `replace-pattern-in-files`, `file-diff` → `compare-two-files`;
         2) folders and paths: `dir-create` → `create-folder`, `dir-list` → `show-folder-tree`, `path-copy` → `copy-path`, `path-move` → `move-path`, `path-remove` → `delete-path-permanently`, `path-stat` → `get-path-info`;
@@ -22,7 +25,7 @@
     - Arguments and results are unchanged. The entries below use the new names.
     - In the library crate, the public handler functions follow the new names too, such as `handle_file_edit` → `handle_replace_text_block`.
     - The descriptions of the read, search, write, and folder tree tools ask for everything a step needs in one call, and for searching first instead of listing folders.
-4. **0.5.2**
+5. **0.5.2**
     - Tool descriptions say what a tool replaces, how to batch it, what fails, and which neighbor fits better, and parameters whose names mislead carry a note.
     - `root` names one folder for all relative paths of a call in the read, search, edit, write, and `get-path-info` tools, `replace-pattern-in-files` excepted.
     - `search-file-contents` takes `beforeLines` and `afterLines`, and a cut result says how many of all matching lines it shows; `totalCount` is then the full count, or a lower bound marked by `totalAtLeast: true`.
@@ -30,12 +33,12 @@
     - `get-path-info` shows the modification time as local time in its text; the `modified`, `isDirectory`, `isSymlink`, `linkTarget`, and `targetError` fields are gone, so a script that reads them needs an update.
     - More argument slips are repaired: `-A`, `-B`, and `-C`, one string where a list belongs, and `database` for the `path` of `run-sqlite-sql`.
     - `create-folder` and `copy-path` are no longer marked `anthropic/alwaysLoad`.
-5. **0.5.1**
+6. **0.5.1**
     - `fetch-page-text`, `search-web`, and `read-whole-files` with `isUrl` read the text of a PDF through `pdftotext`.
     - Text with NUL bytes in it, such as a damaged log, is searched and read instead of being refused as binary.
     - Git writes to one work tree take turns, and `commit-git-staged` starts fewer git processes.
     - Protocol version `2025-11-25` is supported.
-6. **0.5.0**
+7. **0.5.0**
     - The first version after 0.4.16; [Coming From 0.4.x](#coming-from-04x) lists what it changed for existing calls.
 
 ---

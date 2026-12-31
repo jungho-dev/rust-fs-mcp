@@ -7,12 +7,12 @@
 
 use super::shared::{
     FileStamp, LOCK_WAIT, NOT_TEXT, Swap, Target, adapt_eol, detect_dominant_eol,
-    ensure_parent_dir, has_name, hash_name, lock_targets, open_regular_file, replace_name,
-    swap_for, write_touched,
+    ensure_parent_dir, has_name, hash_name, lf_to_crlf, lock_targets, open_regular_file,
+    replace_name, swap_for, write_touched,
 };
 use crate::core::batch::{create_batch_response, run_batch_mutation};
 use crate::core::config::target_path;
-use crate::core::encoding::{decode_bytes, encode_text, looks_utf16_prefix};
+use crate::core::encoding::{DecodedText, decode_bytes, encode_text, looks_utf16_prefix};
 use crate::core::response::RawResult;
 use crate::tools::args::common::item_content;
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 // 추가 쓰기의 인코딩·줄 끝 판정 표본
 const APPEND_SAMPLE_BYTES: u64 = 64 * 1024;
-// 교체 전후 비교 상한 (넘으면 인코딩·줄 끝 안내 생략)
+// 교체 전후 비교 상한 (넘으면 줄 끝 맞춤과 인코딩·줄 끝 안내 생략)
 const COMPARE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
 // 임시 파일 이름에 남기는 원본 글자 수 (이름 길이 한도 안)
@@ -86,9 +86,10 @@ fn write_item(item: &Value) -> RawResult {
         .get("mode")
         .and_then(Value::as_str)
         .unwrap_or("rewrite");
-    let converted = match mode {
-        "append" => None,
-        _ => describe_conversion(&target.real, &content),
+    let (content, converted) = if mode == "append" {
+        (content, None)
+    } else {
+        fit_original(&target.real, content)
     };
     let write_content = || {
         if mode == "append" {
@@ -129,12 +130,24 @@ fn write_item(item: &Value) -> RawResult {
         Err(error) => RawResult::error(format!("Failed to write {}: {error}", path.display())),
     }
 }
-// 교체로 바뀌는 인코딩과 줄 끝 (새 파일, 빈 내용, 바이너리는 None)
-fn describe_conversion(path: &Path, content: &str) -> Option<String> {
-    // 1. 원본
-    if content.is_empty() {
-        return None;
-    }
+// LF 로 온 새 내용을 원본의 CRLF 에 맞추고, 그래도 바뀌는 인코딩과 줄 끝을 돌려준다
+// - `\r\n` 이 든 내용은 보낸 그대로, 셔뱅 스크립트는 LF 그대로 (CR 이 붙은 셔뱅은 실행되지 않음)
+fn fit_original(path: &Path, content: String) -> (String, Option<String>) {
+    let Some(before) = read_original(path) else {
+        return (content, None);
+    };
+    let is_crlf = detect_dominant_eol(before.text.as_bytes()) == "\r\n";
+    let keeps_lf = content.contains("\r\n") || content.starts_with("#!");
+    let content = if is_crlf && !keeps_lf {
+        lf_to_crlf(&content)
+    } else {
+        content
+    };
+    let converted = describe_conversion(&before, &content);
+    (content, converted)
+}
+// 비교할 수 있는 원본 (새 파일, 빈 파일, 큰 파일, 바이너리는 None)
+fn read_original(path: &Path) -> Option<DecodedText> {
     let (mut file, metadata) = open_regular_file(path).ok()?;
     let is_comparable = metadata.is_file() && (1..=COMPARE_MAX_BYTES).contains(&metadata.len());
     if !is_comparable {
@@ -146,9 +159,15 @@ fn describe_conversion(path: &Path, content: &str) -> Option<String> {
     if has_nul && !looks_utf16_prefix(&before) {
         return None;
     }
-    let before = decode_bytes(before);
+    Some(decode_bytes(before))
+}
+// 교체로 바뀌는 인코딩과 줄 끝 (빈 내용은 None)
+fn describe_conversion(before: &DecodedText, content: &str) -> Option<String> {
+    if content.is_empty() {
+        return None;
+    }
 
-    // 2. 인코딩
+    // 1. 인코딩
     let [old_utf8, new_utf8] = [before.text.as_str(), content].map(|text| {
         if text.starts_with('\u{FEFF}') {
             "UTF-8 BOM"
@@ -166,7 +185,7 @@ fn describe_conversion(path: &Path, content: &str) -> Option<String> {
         changes.push(format!("{old_encoding} -> {new_utf8}"));
     }
 
-    // 3. 줄 끝 (양쪽에 줄바꿈이 있을 때)
+    // 2. 줄 끝 (양쪽에 줄바꿈이 있을 때)
     let has_lines = before.text.contains('\n') && content.contains('\n');
     let [old_eol, new_eol] = [before.text.as_str(), content].map(|text| {
         if detect_dominant_eol(text.as_bytes()) == "\r\n" {
@@ -800,7 +819,11 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         for (before, content, converted) in [
-            (euc("한글\r\n"), "새글\n", "EUC-KR -> UTF-8, CRLF -> LF"),
+            (
+                euc("한글\r\n"),
+                "#!/bin/sh\n",
+                "EUC-KR -> UTF-8, CRLF -> LF",
+            ),
             (euc("한글\r\n"), "새글\r\n", "EUC-KR -> UTF-8"),
             (wide, "나\r\n", "UTF-16LE -> UTF-8"),
             (b"caf\xE9\n".to_vec(), "cafe\n", "unknown encoding -> UTF-8"),
@@ -826,6 +849,31 @@ mod tests {
             );
             assert_eq!(text.ends_with(')'), !converted.is_empty(), "{text}");
             assert!(text.contains(converted), "{text}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn rewrite_keeps_the_line_ends_of_the_file() {
+        let dir = make_temp_dir("rust-fs-mcp-write-line-ends");
+        let path = dir.join("a.txt");
+        for (before, content, after) in [
+            ("a\r\nb\r\n", "x\ny\n", "x\r\ny\r\n"),
+            ("a\r\n", "x\ny", "x\r\ny"),
+            ("a\r\nb\r\nc\n", "x\ny\n", "x\r\ny\r\n"),
+            ("a\nb\n", "x\ny\n", "x\ny\n"),
+            // 보낸 줄 끝이 이기는 내용
+            ("a\nb\n", "x\r\ny\r\n", "x\r\ny\r\n"),
+            ("a\r\nb\r\n", "x\r\ny\n", "x\r\ny\n"),
+            ("a\r\n", "#!/bin/sh\nx\n", "#!/bin/sh\nx\n"),
+            // 줄 끝을 알 수 없는 원본
+            ("one line", "x\ny\n", "x\ny\n"),
+            ("", "x\ny\n", "x\ny\n"),
+        ] {
+            std::fs::write(&path, before).unwrap();
+            let result =
+                write_item(&json!({ "path": path.display().to_string(), "content": content }));
+            assert!(!result.is_error, "{result:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{before:?}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

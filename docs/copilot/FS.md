@@ -190,7 +190,7 @@ copilot mcp add rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 2. **Edit and write**
     - Targeted manual edit: `#edit/editFiles`, or `edit` in Copilot CLI.
     - Deliberate file creation in Copilot CLI: `create`.
-    - Generated or batched write: `write-file`, with no prior read; `mode: "append"` keeps the file's encoding and line endings, while a rewrite writes UTF-8 and says when that changed either one.
+    - Generated or batched write: `write-file`, with no prior read; `mode: "append"` keeps the file's encoding and line endings; a rewrite writes UTF-8, keeps CRLF line endings, and says when it changed either one.
     - Batched exact replacement: `replace-text-block`, with no prior read; `replace_all: true` replaces every match, and a not-found error names the nearest text and, when one place is clearly meant, ends with a ready retry to follow instead of a reread.
     - Known 1-based line edit: `edit-lines-by-number`.
     - Regex or literal replace across files, capture groups (`$1`, `${name}`), or a batch replace that keeps the file encoding: `replace-pattern-in-files`.

@@ -95,7 +95,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - Metadata or existence probe: `get-path-info`, or `read-whole-files` with `allowMissing: true`.
     - Encoding: reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 files automatically, and edits write back in the original encoding; an edit with a character that encoding cannot hold is refused, and the error names the character.
 2. **Edit and write**
-    - File creation, full rewrite, or generated or batched write: `write-file`, with no prior read; `mode: "append"` keeps the file's encoding and line endings, while a rewrite writes UTF-8 and says when that changed either one.
+    - File creation, full rewrite, or generated or batched write: `write-file`, with no prior read; `mode: "append"` keeps the file's encoding and line endings; a rewrite writes UTF-8, keeps CRLF line endings, and says when it changed either one.
     - Targeted or batched exact replacement: `replace-text-block`, with no prior read; `replace_all: true` replaces every match, and a not-found error names the nearest text and, when one place is clearly meant, ends with a ready retry to follow instead of a reread.
     - Known 1-based line edit: `edit-lines-by-number`.
     - Regex or literal replace across files, capture groups (`$1`, `${name}`), or a batch replace that keeps the file encoding: `replace-pattern-in-files`.
@@ -182,7 +182,8 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 2. **Exit codes**
     - A trailing probe (`ls`, `grep`, `rg`, `which`) that finds nothing fails the call: probe with `get-path-info` or `read-whole-files` with `allowMissing: true`, or end the command with `[ -e "$f" ] && echo yes || echo no`.
 3. **Paths**
-    - MSYS converts `/c/...` and `/` flag values only in arguments, not in code strings: inline `bun -e` or `python -c` code uses `C:/...` or takes the path as an argument, `/tmp` in native code becomes `C:\tmp`, and `/` flag values (such as `--path-separator=/`) go in a config file or `MSYS2_ARG_CONV_EXCL`.
+    - MSYS converts paths only in arguments, not in code strings: inline `bun -e` or `python -c` code uses `C:/...` or takes the path as an argument, and `/tmp` in native code becomes `C:\tmp`.
+    - Every argument of a native program that starts with `/` counts as a path, so `/models` arrives as `C:/<Git folder>/models`, and so does a flag value such as `--path-separator=/`. Put the prefixes to leave alone before the command, as in `MSYS2_ARG_CONV_EXCL='/models;--path-separator='`; `MSYS_NO_PATHCONV=1` turns off every conversion and breaks `/c/...` paths in the same command.
     - Backslash (`\`) paths: `cygpath -w` breaks word splitting; keep `\` paths double-quoted and never pass them through `xargs`, `read` without `-r`, or unquoted `pwsh -File`.
     - Process substitution `<(...)` passes `/proc/<pid>/fd/63`, which native `rg`, `git`, and `bun` cannot open; use a pipe or a temp file instead.
     - `fd` skips hidden and gitignored files; pass `-H -I` when they matter and guard captured paths with `[ -n "$f" ]`.
@@ -193,6 +194,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
     - `cut -c`, `head -c`, and `tail -c` split multibyte characters such as Korean into U+FFFD; read ranges with `read-file-lines`, or use `awk '{print substr($0,1,N)}'` when shell text handling is unavoidable.
     - `rg -r` means `--replace`, not recursive: `rg` searches folders by itself, and `-uu` adds ignored and hidden files.
     - `$'\r'` inside `$(...)` in double quotes fails to parse; assign `cr=$'\r'` first and count CRLF lines with `rg -c $'\r$'`.
+    - `sed` (with or without `-i`) and `awk` drop the CR of CRLF files, so the whole file turns into LF: edit with `replace-text-block`, `edit-lines-by-number`, or `replace-pattern-in-files`, which keep the line endings, or run `sed -b`.
     - Absolute-path native calls can garble CP949 Korean text; prefix them with `chcp.com 65001 >/dev/null;`.
 6. **Processes**
     - Windows 11 has no `wmic.exe`: use `list-processes` or `tasklist`; call PATH tools by name, never a guessed install path.

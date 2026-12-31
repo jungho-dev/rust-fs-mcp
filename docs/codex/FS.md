@@ -84,7 +84,7 @@ command = "/absolute/path/to/rust-fs-mcp"
     - Encoding: reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 files automatically, and edits write back in the original encoding; an edit with a character that encoding cannot hold is refused, and the error names the character.
 2. **Edit and write**
     - Targeted manual edit or deliberate full rewrite: `apply_patch`.
-    - Generated or batched write: `write-file`, with no prior read; `mode: "append"` keeps the file's encoding and line endings, while a rewrite writes UTF-8 and says when that changed either one.
+    - Generated or batched write: `write-file`, with no prior read; `mode: "append"` keeps the file's encoding and line endings; a rewrite writes UTF-8, keeps CRLF line endings, and says when it changed either one.
     - Batched exact replacement: `replace-text-block`, with no prior read; `replace_all: true` replaces every match, and a not-found error names the nearest text and, when one place is clearly meant, ends with a ready retry to follow instead of a reread.
     - Known 1-based line edit: `edit-lines-by-number`.
     - Regex or literal replace across files, capture groups (`$1`, `${name}`), or a batch replace that keeps the file encoding: `replace-pattern-in-files`.

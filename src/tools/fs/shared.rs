@@ -1257,7 +1257,8 @@ mod tests {
             let edited = crate::tools::fs::handle_replace_text_block(
                 &serde_json::json!({ "items": [
                 { "file_path": path.display().to_string(), "old_string": "one", "new_string": "two" }
-            ] }));
+            ] }),
+            );
             assert!(!edited.is_error, "{edited:?}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
             for stream in &streams {

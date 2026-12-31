@@ -53,7 +53,8 @@
 3. **write-file**
     - Rewrites or appends (`mode`); large content can come from `content_path`.
     - An append takes the file's own encoding and line endings; a character that encoding cannot hold, or non-ASCII text for a file that is not valid UTF-8, UTF-16, or EUC-KR, is an error, and nothing is written.
-    - A rewrite writes UTF-8, and when that changes the encoding or the line endings of a text file up to 16 MiB, the reply says so, as in `EUC-KR -> UTF-8, CRLF -> LF`.
+    - A rewrite writes UTF-8 and keeps the line endings of a CRLF text file up to 16 MiB when the content comes with LF only; content that holds a CRLF, or starts with `#!`, is written as sent.
+    - When a rewrite changes the encoding or the line endings all the same, the reply says so, as in `EUC-KR -> UTF-8, LF -> CRLF`.
     - Calls that write the same file (`write-file`, `replace-text-block`, `edit-lines-by-number`, `replace-pattern-in-files`) run one at a time, also when they come from different servers or reach the file through different links, so no update is lost; a wait of more than 30 seconds is an error, and `dryRun` previews take no lock.
     - When another program changes the file between the read and the write, the call fails with `the file changed on disk after it was read; nothing was written, retry`.
     - A write replaces the file in one atomic step and keeps its permissions (ACL), attributes, alternate data streams, and creation time. Under heavy disk load on Windows, another program can get "file not found" for some tens of milliseconds during the replacement; the content is not lost, and a second try finds the file.

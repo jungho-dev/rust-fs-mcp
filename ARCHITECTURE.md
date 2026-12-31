@@ -29,7 +29,7 @@ rust-fs-mcp/
 │   │   │   ├── mod.rs : fs domain gateway, cross-handler tests
 │   │   │   ├── read.rs : read-whole-files, encodings, images (converted and downscaled through convert.rs), PDF text, isUrl reads
 │   │   │   ├── lines.rs : read-file-lines
-│   │   │   ├── write.rs : write-file, atomic commit that keeps links, permissions, and attributes, changed-on-disk check
+│   │   │   ├── write.rs : write-file, atomic commit that keeps links, permissions, attributes, and CRLF line endings, changed-on-disk check
 │   │   │   ├── dir.rs : create-folder, show-folder-tree, links shown but not entered, exclude patterns
 │   │   │   ├── path_ops.rs : copy-path, move-path with staged moves across volumes that keep read-only items, delete-path-permanently, get-path-info
 │   │   │   ├── edit.rs : replace-text-block, edit-lines-by-number, dryRun previews

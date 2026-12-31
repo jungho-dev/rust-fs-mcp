@@ -53,7 +53,8 @@
 3. **write-file**
     - 덮어쓰기 또는 이어쓰기(`mode`), 큰 내용은 `content_path`로 전달 가능
     - 이어쓰기는 파일의 기존 인코딩과 줄바꿈 형식을 따르며, 그 인코딩으로 표현할 수 없는 문자가 있거나 UTF-8, UTF-16, EUC-KR로 올바르게 읽히지 않는 파일에 ASCII가 아닌 글을 덧붙이면 아무것도 쓰지 않고 오류
-    - 덮어쓰기는 UTF-8로 쓰며, 그래서 16 MiB 이하 텍스트 파일의 인코딩이나 줄바꿈 형식이 바뀌면 응답에 `EUC-KR -> UTF-8, CRLF -> LF`처럼 표시
+    - 덮어쓰기는 UTF-8로 쓰며, 내용이 LF로만 오면 16 MiB 이하 CRLF 텍스트 파일의 줄바꿈 형식을 유지함. CRLF가 들어 있거나 `#!`로 시작하는 내용은 보낸 그대로 씀
+    - 그래도 인코딩이나 줄바꿈 형식이 바뀌면 응답에 `EUC-KR -> UTF-8, LF -> CRLF`처럼 표시
     - 같은 파일에 쓰는 호출(`write-file`, `replace-text-block`, `edit-lines-by-number`, `replace-pattern-in-files`)은 서로 다른 서버에서 오거나 다른 링크로 접근해도 하나씩 실행되어 변경이 유실되지 않음. 30초 넘게 기다리면 오류이고, `dryRun` 미리보기는 잠그지 않음
     - 읽은 뒤 쓰기 전에 다른 프로그램이 파일을 바꾸면 `the file changed on disk after it was read; nothing was written, retry`로 실패
     - 쓰기는 파일을 한 번에 원자적으로 교체하며 권한(ACL), 속성, 대체 데이터 스트림, 생성 시각을 유지. Windows에서 디스크 부하가 크면 교체하는 수십 밀리초 동안 다른 프로그램에 "파일 없음"이 나올 수 있으나 내용은 사라지지 않으며, 다시 열면 열림

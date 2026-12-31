@@ -2,16 +2,19 @@
 
 ## 최근 변경
 
-1. **0.5.5**
+1. **0.5.6**
+    - `write-file`이 LF로만 온 내용으로 파일을 덮어쓸 때 그 파일의 CRLF 줄바꿈을 유지함. 전에는 파일 전체가 LF로 바뀌었음. CRLF가 들어 있거나 `#!`로 시작하는 내용은 전처럼 보낸 그대로 씀
+    - Claude Code 안내서에 Git Bash 함정 두 가지를 추가함. `/`로 시작하는 인자는 모두 경로로 바뀌고, `sed`와 `awk`는 CRLF 파일의 CR을 지움
+2. **0.5.5** (crates.io에는 없으며 변경 내용은 0.5.6에 포함됨)
     - `search-file-contents`가 `outputMode`를 받음. `files_with_matches`(`rg -l`), `count`(`rg -c`), `only_matching`(`rg -o`)은 줄 전체 대신 경로, 줄 수, 일치한 부분을 반환함
     - `search-file-contents`가 `invertMatch`(`rg -v`)를 받아 패턴이 없는 줄을 반환함
     - 상세 설명서와 에이전트 안내서를 소스와 현재의 Claude Code, Codex, Copilot, Gemini CLI, OpenCode에 맞췄으며, 2027-01-01에 끝나는 Google 웹 전체 검색도 상세 설명서에 적음
-2. **0.5.4**
+3. **0.5.4**
     - `search-file-contents`가 파일마다 붙이는 제목을 찾은 폴더 아래의 경로(`./src/main.rs`)로 줄이고, 파일 하나를 찾으면 제목을 붙이지 않음. 폴더나 파일의 이름은 항목 줄에 이미 있음
     - 실패한 `search-web`은 바꿔 볼 엔진이 남았을 때만 엔진 변경을 권하고, 연결하지 못한 엔진의 이름을 알림
     - README를 짧은 시작 문서로 줄이고, 자세한 내용은 `docs/reference-ko.md`, `docs/development-ko.md`, `CHANGELOG-ko.md`로 옮김
     - Codex, GitHub Copilot, Gemini CLI, OpenCode 안내서가 0.5.3의 도구 이름을 씀. 이전 버전에서 복사한 안내서에는 없어진 도구 이름이 남아 있음
-3. **0.5.3**
+4. **0.5.3**
     - 모든 도구 이름을 동사로 시작하고 대상을 밝히는 이름으로 바꿈. 옛 이름은 없어져 `Unknown tool`로 답하므로 권한 규칙, 차단 목록, 훅 matcher, `defer`에 새 이름을 적어야 함
         1) 파일: `file-read` → `read-whole-files`, `file-read-line-range` → `read-file-lines`, `file-write` → `write-file`, `file-edit` → `replace-text-block`, `file-edit-lines` → `edit-lines-by-number`, `file-replace` → `replace-pattern-in-files`, `file-diff` → `compare-two-files`
         2) 폴더와 경로: `dir-create` → `create-folder`, `dir-list` → `show-folder-tree`, `path-copy` → `copy-path`, `path-move` → `move-path`, `path-remove` → `delete-path-permanently`, `path-stat` → `get-path-info`
@@ -22,7 +25,7 @@
     - 인자와 결과는 그대로임. 아래 항목은 새 이름으로 적음
     - 라이브러리 crate의 공개 처리 함수도 새 이름을 따름. 예: `handle_file_edit` → `handle_replace_text_block`
     - 읽기, 검색, 쓰기, 폴더 트리 도구의 설명이 한 단계에 필요한 것을 한 호출에 모두 담고, 폴더 목록보다 검색을 먼저 하도록 안내함
-4. **0.5.2**
+5. **0.5.2**
     - 도구 설명에 대신하는 명령, 묶음 호출법, 실패 조건, 더 맞는 이웃 도구를 적고, 이름만으로 뜻을 알기 어려운 매개변수에 설명을 붙임
     - 읽기, 검색, 편집(`replace-pattern-in-files` 제외), 쓰기, `get-path-info` 도구에서 `root`로 한 호출의 상대 경로 전체에 기준 폴더를 한 번만 지정
     - `search-file-contents`가 `beforeLines`, `afterLines`를 받고, 잘린 결과는 전체 매치 줄 중 몇 줄을 보여 줬는지 알림. 이때 `totalCount`는 전체 수이며, 하한값이면 `totalAtLeast: true` 표시
@@ -30,12 +33,12 @@
     - `get-path-info`는 수정 시각을 본문에 로컬 시간으로 표시. `modified`, `isDirectory`, `isSymlink`, `linkTarget`, `targetError` 필드는 없어졌으므로 이를 읽는 스크립트는 수정 필요
     - 고쳐서 실행하는 인자 실수 추가: `-A`, `-B`, `-C`, 목록 자리에 온 문자열 하나, `run-sqlite-sql`의 `path` 대신 쓴 `database`
     - `create-folder`와 `copy-path`는 더 이상 `anthropic/alwaysLoad`로 표시하지 않음
-5. **0.5.1**
+6. **0.5.1**
     - `fetch-page-text`, `search-web`, `read-whole-files`의 `isUrl`이 `pdftotext`로 PDF 본문을 읽음
     - 손상된 로그처럼 NUL byte가 섞인 텍스트를 바이너리로 거부하지 않고 검색하고 읽음
     - 한 작업 트리에 대한 git 쓰기는 차례로 실행하고, `commit-git-staged`가 git 프로세스를 더 적게 띄움
     - 프로토콜 버전 `2025-11-25` 지원
-6. **0.5.0**
+7. **0.5.0**
     - 0.4.16 다음 버전. 기존 호출에 영향을 주는 변경은 [0.4.x에서 올라올 때](#04x에서-올라올-때) 참고
 
 ---
@@ -85,5 +88,3 @@
     - 쓰기 도구의 성공 항목은 짧은 한 줄로 돌아오고 lossless 모드에서는 `[meta]` 필드가 없으므로, 그 줄을 파싱하는 스크립트는 고쳐야 함
     - `list-processes`의 텍스트는 헤더 줄 위에 `200 of 340 processes` 같은 개수 줄로 시작함
     - `tools/list`는 `args_path`, `content_offset`처럼 드물게 쓰는 키를 싣지 않으며, 그 키를 보내는 호출은 전과 같이 동작함
-
----

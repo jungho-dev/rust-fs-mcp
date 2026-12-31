@@ -169,7 +169,7 @@ fn build_tool_catalog(with_mysql: bool, with_redis: bool) -> Vec<Value> {
         tool(
             "write-file",
             "Write Files",
-            r#"Create, overwrite, or append to text files; use instead of a heredoc or echo. Put all files of one step in items[], such as {"items":[{"path":"C:/repo/a.md","content":"text"},{"path":"C:/repo/b.md","content":"text"}]}. No prior read is needed, and missing parent folders are created. The default mode rewrite replaces the whole file without asking. To change a part of a file, use replace-text-block."#,
+            r#"Create, overwrite, or append to text files; use instead of a heredoc or echo. Put all files of one step in items[], such as {"items":[{"path":"C:/repo/a.md","content":"text"},{"path":"C:/repo/b.md","content":"text"}]}. No prior read is needed, and missing parent folders are created. The default mode rewrite replaces the whole file without asking and keeps its CRLF line ends. To change a part of a file, use replace-text-block."#,
             write_schema(),
             false,
             Some(true),

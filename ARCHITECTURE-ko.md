@@ -29,7 +29,7 @@ rust-fs-mcp/
 │   │   │   ├── mod.rs : fs 도메인 묶음, 핸들러 교차 테스트
 │   │   │   ├── read.rs : read-whole-files, 인코딩, 이미지(convert.rs로 변환·축소), PDF 텍스트, isUrl 읽기
 │   │   │   ├── lines.rs : read-file-lines
-│   │   │   ├── write.rs : write-file, 링크·권한·속성을 유지하는 원자적 쓰기, 디스크 변경 검사
+│   │   │   ├── write.rs : write-file, 링크·권한·속성·CRLF 줄바꿈을 유지하는 원자적 쓰기, 디스크 변경 검사
 │   │   │   ├── dir.rs : create-folder, show-folder-tree, 링크는 표시만 하고 들어가지 않음, 제외 패턴
 │   │   │   ├── path_ops.rs : copy-path, 읽기 전용 항목을 유지하는 볼륨 간 단계적 이동을 포함한 move-path, delete-path-permanently, get-path-info
 │   │   │   ├── edit.rs : replace-text-block, edit-lines-by-number, dryRun 미리보기

@@ -7,7 +7,7 @@
     - No Node, Python, or `rg` needed.
 2. **Why use it**
     - Batch first: one call reads, searches, or edits many files in parallel.
-    - Safe edits: atomic writes, `dryRun` previews, and automatic UTF-16 and EUC-KR/CP949 handling.
+    - Safe edits: atomic writes, `dryRun` previews, kept CRLF line endings, and automatic UTF-16 and EUC-KR/CP949 handling.
     - Bounded replies: a long result is cut to fit the client's limit and says where to continue.
     - Web access with Chrome-like requests, fallbacks for refused pages, and a guard against private addresses.
 3. **Supported agents**

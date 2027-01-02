@@ -22,7 +22,7 @@ pub(super) fn search_yandex(
     backends: &SearchBackends,
     request: SearchRequest,
 ) -> Result<Vec<SearchHit>, EngineFailure> {
-    let query = percent_encode(request.query);
+    let query = percent_encode(&translate_or(request.query));
 
     // 1) 사이트 검색창
     let mut site_failure = EngineFailure::from("no search box id works".to_string());
@@ -59,6 +59,23 @@ pub(super) fn search_yandex(
             kind: failure.kind,
         }),
     }
+}
+// Yandex 는 OR 를 모르므로 따옴표 밖의 OR 를 같은 뜻의 | 로
+pub(super) fn translate_or(query: &str) -> String {
+    let mut parts = Vec::new();
+    for (index, part) in query.split('"').enumerate() {
+        let is_quoted = index % 2 == 1;
+        if is_quoted {
+            parts.push(part.to_string());
+            continue;
+        }
+        let words: Vec<&str> = part
+            .split(' ')
+            .map(|word| if word == "OR" { "|" } else { word })
+            .collect();
+        parts.push(words.join(" "));
+    }
+    parts.join("\"")
 }
 // 없는 검색창 id는 None
 fn fetch_hits(url: &str, request: SearchRequest) -> Result<Option<Vec<SearchHit>>, EngineFailure> {

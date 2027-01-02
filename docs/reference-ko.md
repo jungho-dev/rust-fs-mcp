@@ -42,7 +42,9 @@
     - `allowMissing: true`를 호출 전체나 `items[]` 항목 하나에 주면 없는 경로를 실패 대신 없음으로 보고
     - `isUrl: true`면 공유 웹 클라이언트로 HTTP/HTTPS URL을 가져와 읽을 수 있는 텍스트 페이지나 PDF의 텍스트만 돌려줌: 2xx가 아닌 상태, 봇 챌린지, 로그인 페이지로 가는 redirect, 그 밖의 바이너리, 빈 본문은 오류이며, 도움이 되는 경우 `fetch-page-text`나 `download-url-to-file`을 쓰라고 알려 줌
     - 이미지: `png`, `jpg`, `gif`, `webp`는 image 블록으로 반환하고, `avif`, `heic`, `heif`, `bmp`, `tif`, `tiff`, `ico`, `jxl`은 `magick`으로 lossless `webp`로 변환(최대 2000x2000, lossless 결과가 3.5 MB를 넘으면 quality 90으로 다시 변환). 5 MB를 넘는 `png`, `jpg`, `gif`, `webp` 원본도 같은 방식으로 축소하고(`downscaledFrom`에 원본 크기), `magick`이 없으면 원본 그대로 보냄. `.jpeg`를 포함해 이런 이름의 파일은 이름이 아니라 첫 바이트로 형식을 정하며, 이름만 이미지인 파일은 텍스트나 바이너리로 읽음
-    - 한 호출의 이미지 합계가 9,000,000 byte를 넘는 동안 가장 큰 원본부터 한 번에 최대 4개씩 같은 방식으로 축소
+    - 300,000 byte를 넘는 `png`와 정지 lossless `webp`는 `magick`으로 만든 사본을 보내며 디스크의 파일은 바꾸지 않음. lossless `webp`가 픽셀당 0.4 byte, 또는 `png`의 빠른 lossless 사본이 0.6 byte를 넘으면 사진(렌더, 게임 화면)으로 보고 원래 픽셀 크기의 quality 90 `webp`를 보냄. 이때 `lossyFrom`에 원본 크기가 남고 항목 줄에 `lossy copy of N bytes`가 붙음. 그 밖(글, UI, 평면 그림)은 원래 크기의 무손실로 보냄. `webp`는 그대로, `png`는 더 작아질 때 lossless `webp`로 보냄(`reencodedFrom`, `sourceBytes`)
+    - 사본이 더 작지 않거나 `magick`이 없거나 실패하면 원본을 보냄. 5 MB 이하의 `jpg`, `gif`, 손실 `webp`, 애니메이션 이미지는 다시 인코딩하지 않음. 색이나 픽셀을 정확히 재려면 파일 자체를 다룸
+    - 한 호출의 이미지 합계가 9,000,000 byte를 넘는 동안 가장 큰 이미지부터 한 번에 최대 4개씩 원본 파일에서 축소하며, 손실 사본은 그대로 둠
     - PDF: `pdftotext` 텍스트를 반환하며, `items[].pages`는 `"N"` 또는 `"N-M"`(1-based)을 받고, 쪽마다 `--- page N ---` 줄로 시작하며, PDF가 아닌 파일에 `pages`를 주면 오류
     - `isUrl: true`로 읽은 PDF 주소도 같은 쪽별 텍스트를 주고 `pages`, `offset`, `length`를 받음. 다운로드와 텍스트 추출이 20초를 나눠 쓰며, `pdftotext`가 없거나 PDF에 텍스트가 없으면 `download-url-to-file`과 사유를 알려 주는 오류
     - `magick`, `pdftotext`는 `RUST_FS_MCP_MAGICK`, `RUST_FS_MCP_PDFTOTEXT`(절대 경로), 그다음 `PATH`의 절대 경로 항목 순으로 찾으며, 셸 없이 파일 경로를 argv 항목 하나로 넘겨 실행하고 60초가 지나면 멈춤
@@ -271,11 +273,11 @@
 1. **search-web**
     - query 하나, `queries[]`, `items[]`(병렬)를 검색해 번호 붙은 제목, URL, snippet을 돌려줌; `maxResults` 기본 10, 최대 20
     - `engine`은 `auto`(기본), `google`, `duckduckgo`, `yandex`, `seznam`이며, 어느 것도 계정이나 키가 필요 없음
-    - `auto`는 Google, DuckDuckGo, Yandex, Seznam 순으로 묻고 결과가 처음 나온 엔진에서 멈춤. Seznam은 한국어 페이지를 찾지 못하므로 한글 query면 건너뜀
-    - 1순위인 Google Programmable Search는 `cse.google.com` element endpoint를 쓰므로 Google 도메인만 열린 망에서도 동작함. DuckDuckGo는 HTML 페이지(form POST), Yandex와 Seznam은 공개 결과 페이지를 읽음
+    - `auto`는 Yandex, DuckDuckGo, Seznam, Google 순으로 묻고 결과가 처음 나온 엔진에서 멈춤. Seznam은 한국어 페이지를 찾지 못하므로 한글 query면 건너뜀
+    - 마지막 순위인 Google Programmable Search는 `cse.google.com` element endpoint를 쓰므로 Google 도메인만 열린 망에서도 답함. DuckDuckGo는 HTML 페이지(form POST), Yandex와 Seznam은 공개 결과 페이지를 읽음
     - 헤더 줄에 답한 엔진과 앞선 엔진이 답하지 못한 이유를 적고, structured `fallbackFrom`에도 같은 이유를 담음
-    - Google은 공개 웹 전체 검색 엔진 id와 캐시한 `cse_token`(10분)을 쓰고, Google이 거부하면 1회 새로 받음. 여기 엔진은 모두 바뀔 수 있는 비공식 경로라 나머지 엔진이 뒤를 받침
-    - Google은 이런 id의 웹 전체 검색을 2027-01-01까지만 제공한다고 공지함. 그 뒤에는 `auto`가 다른 엔진으로 넘어가거나 Google이 더 적은 사이트만 돌려줄 수 있으며, `engine`으로 다른 엔진을 고를 수 있음
+    - Google은 공개 웹 전체 검색 엔진 id와 캐시한 `cse_token`(10분)을 쓰고, Google이 거부하면 1회 새로 받음. 여기 엔진은 모두 바뀔 수 있는 비공식 경로라 `auto`가 나머지 엔진으로 넘어감
+    - Google은 이런 id의 웹 전체 검색을 2027-01-01까지만 제공한다고 공지함. 그래서 `auto`가 마지막에 물으며, 그 뒤에는 실패하거나 더 적은 사이트만 돌려줄 수 있음
     - `fetchTop: N`(최대 5)은 상위 N개 결과의 readability 본문을 `fetchChars`(기본 3000)씩, 페이지당 10초와 5,000,000 byte 안에서 병렬로 함께 돌려줌. 이 읽기는 fallback 단계를 쓰지 않으며, 막힌 페이지는 한 줄 `(fetch failed: ...)` 메모로 대신함. 상위 결과의 PDF도 `pdftotext`가 있으면 텍스트를 돌려줌
     - `lang`은 Google의 인터페이스 언어이고, `ko`면 DuckDuckGo의 한국 지역도 고름. 한글 query면 기본 `ko`, 아니면 `en`. Yandex와 Seznam은 쓰지 않음
     - query 하나의 엔진 요청들은 `timeoutMs`(기본 15000) 예산 하나를 나눠 쓰고, `auto`에서는 남은 시간을 아직 물을 엔진 수로 똑같이 나눔. `fetchTop` 페이지 읽기는 그 뒤에 자체 제한으로 실행됨
@@ -614,7 +616,7 @@
 3. **Batch 결과**
     - batch 도구는 항목별 `{index, ok, data}`와 `succeededCount`, `failedCount`, `totalCount`를 추가
     - 모든 항목이 실패할 때만 batch 전체를 오류로 표시
-    - batch의 image 블록(`read-whole-files` 이미지, 변환된 이미지 포함)은 최상위 `content`에 항목 순서대로 붙고, 그 항목의 본문 줄은 `- [i] OK <path> (<mime>, N bytes)` 형태
+    - batch의 image 블록(`read-whole-files` 이미지, 변환된 이미지 포함)은 최상위 `content`에 항목 순서대로 붙고, 그 항목의 본문 줄은 `- [i] OK <path> (<mime>, N bytes)` 형태이며, 손실 사본은 괄호 안에 `, lossy copy of N bytes`, 축소본은 `, fit within 2000x2000 from N bytes`가 붙음
     - `write-file`, `replace-text-block`, `edit-lines-by-number`, `create-folder`, `copy-path`, `move-path`, `delete-path-permanently`는 성공 항목마다 한 줄에 요청이 말하지 않은 것만 담음: 1이 아닌 치환 수, 줄 범위와 새 줄 수, 쓴 byte 수, 레거시 인코딩, 바뀐 인코딩이나 줄바꿈 형식, `already absent`
     - lossless 모드에서는 요청한 경로가 상대 경로이거나 `~`로 시작하거나 Git Bash 경로면 이 줄과 없는 경로의 `get-path-info` 줄에 `at <resolved path>`를 덧붙임
     - 경로와 메모가 같은 이웃 성공 항목은 `- [1-3] OK <path>`처럼 한 줄로 합치며, 실패 항목은 항상 자기 줄에 전체 사유를 담음
@@ -793,7 +795,7 @@ defer = ["show-git-revision", "compare-two-files"] # 필요할 때 불러옴, �
     - 서버는 호출이 요구할 때만 접속함: `search-web`, `fetch-page-text`, `download-url-to-file`, `isUrl`을 쓴 `read-whole-files`, `query-mysql-readonly`, `run-redis-command`
     - 사용 정보를 보내지 않고, 웹 도구에는 계정이나 API 키가 필요 없음. 사이트가 설정한 쿠키는 메모리에만 두며 서버가 끝나면 사라짐
 2. **검색 엔진**
-    - `search-web`은 query 문장을 외부 검색 엔진에 보냄: Google(`cse.google.com`)이 먼저이고, DuckDuckGo(`html.duckduckgo.com`), Yandex(`yandex.com`), Seznam(`search.seznam.cz`)은 앞선 엔진에서 결과가 없을 때만 차례로 보냄
+    - `search-web`은 query 문장을 외부 검색 엔진에 보냄: Yandex(`yandex.com`)가 먼저이고, DuckDuckGo(`html.duckduckgo.com`), Seznam(`search.seznam.cz`), Google(`cse.google.com`)은 앞선 엔진에서 결과가 없을 때만 차례로 보냄
     - 따라서 query 하나가 최대 네 서비스에 갈 수 있으며, `engine`을 지정하면 그 엔진에만 감
     - 엔진 하나가 실패하면 연결할 수 있는 곳을 알아보려고 뒤 엔진들에 query 없이 빈 연결을 엶
     - `fetchTop`은 상위 결과의 페이지에도 요청함

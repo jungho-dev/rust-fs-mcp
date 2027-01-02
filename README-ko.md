@@ -87,7 +87,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 5. **Git**
     - `show-git-status`, `show-git-diff`, `show-git-revision`, `stage-git-changes`, `commit-git-staged`, `amend-git-commit`
 6. **웹**
-    - `search-web`: API 키 없이 Google, DuckDuckGo, Yandex, Seznam 검색
+    - `search-web`: API 키 없이 Yandex, DuckDuckGo, Seznam, Google 검색
     - `fetch-page-text`: 페이지나 PDF를 읽기 쉬운 텍스트로 가져옴
     - `convert-html-to-text`: 이미 가진 HTML을 오프라인으로 변환
     - `download-url-to-file`: URL을 파일로 저장

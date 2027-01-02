@@ -154,8 +154,8 @@ fn describe_hint(engine: SearchEngine, unreachable: &[&str]) -> String {
         );
     }
 
-    // 2. 모두 물은 auto 와 Google 은 바꿀 곳 없음
-    if matches!(engine, SearchEngine::Auto | SearchEngine::Google) {
+    // 2. 모두 물은 auto 는 바꿀 곳 없음
+    if engine == SearchEngine::Auto {
         return "Hint: retry later or use fetch-page-text on a known URL.".to_string();
     }
     "Hint: retry later, switch engine, or use fetch-page-text on a known URL.".to_string()
@@ -317,11 +317,11 @@ mod tests {
     #[test]
     fn failure_hint_names_only_the_useful_steps() {
         assert_eq!(
-            describe_hint(SearchEngine::Google, &[]),
+            describe_hint(SearchEngine::Auto, &[]),
             "Hint: retry later or use fetch-page-text on a known URL."
         );
         assert_eq!(
-            describe_hint(SearchEngine::Yandex, &[]),
+            describe_hint(SearchEngine::Google, &[]),
             "Hint: retry later, switch engine, or use fetch-page-text on a known URL."
         );
         assert_eq!(

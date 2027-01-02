@@ -42,7 +42,9 @@
     - `allowMissing: true`, for the whole call or on one `items[]` entry, reports a missing path instead of failing.
     - `isUrl: true` fetches an HTTP/HTTPS URL through the shared web client and returns only a readable text page or the text of a PDF: a status outside 2xx, a bot challenge, a redirect to a login page, another binary, or an empty body is an error, which names `fetch-page-text` or `download-url-to-file` when that tool can help.
     - Images: `png`, `jpg`, `gif`, and `webp` return as image blocks; `avif`, `heic`, `heif`, `bmp`, `tif`, `tiff`, `ico`, and `jxl` are converted to lossless `webp` through `magick`, at most 2000x2000, redone at quality 90 when the lossless result passes 3.5 MB. A `png`, `jpg`, `gif`, or `webp` original over 5 MB is downscaled the same way (`downscaledFrom` reports the original size); without `magick` it goes out unchanged. The first bytes of a file with one of these names, `.jpeg` included, not the name, decide the type, and a file that only has such a name is read as text or binary.
-    - While the images of one call add up to more than 9,000,000 bytes, the largest originals are downscaled the same way, up to 4 at a time.
+    - A PNG or lossless still WebP over 300,000 bytes goes out as a copy through `magick`, and the file on disk is never written. It counts as a photograph (render, game frame) when a lossless WebP holds more than 0.4 bytes per pixel, or a PNG's fast lossless copy more than 0.6: then it goes out as quality 90 WebP at its own pixel size, `lossyFrom` reports the original size, and the item line says `lossy copy of N bytes`. Otherwise (text, UI, flat art) it stays lossless at its own size: a WebP as it is, a PNG as lossless WebP when that is smaller (`reencodedFrom`, `sourceBytes`).
+    - A copy that is not smaller, or a missing or failed `magick`, sends the original. JPEG, GIF, lossy WebP, and animated pictures are never re-encoded below 5 MB. To measure colours or exact pixels, work on the file itself.
+    - While the images of one call add up to more than 9,000,000 bytes, the largest ones are downscaled from their files, up to 4 at a time; lossy copies are left as they are.
     - PDF: returns the text from `pdftotext`; `items[].pages` takes `"N"` or `"N-M"` (1-based), each page starts with a `--- page N ---` line, and `pages` on a non-PDF file is an error.
     - A PDF address read with `isUrl: true` gives the same page text and takes `pages`, `offset`, and `length`; download and text extraction share 20 seconds, and without `pdftotext`, or when the PDF holds no text, it is an error that names `download-url-to-file` and the reason.
     - `magick` and `pdftotext` resolve through `RUST_FS_MCP_MAGICK` and `RUST_FS_MCP_PDFTOTEXT` (an absolute path), then absolute `PATH` entries; each runs without a shell with the file path as one argv item, and is stopped after 60 seconds.
@@ -271,11 +273,11 @@
 1. **search-web**
     - Runs one query, `queries[]`, or `items[]` (parallel) and returns numbered title, URL, and snippet hits; `maxResults` default 10, max 20.
     - `engine` is `auto` (default), `google`, `duckduckgo`, `yandex`, or `seznam`; none of them needs an account or a key.
-    - `auto` asks Google, DuckDuckGo, Yandex, and Seznam in that order and stops at the first one with hits; Seznam is skipped for a Korean query, because it finds no Korean pages.
-    - Google Programmable Search comes first through the `cse.google.com` element endpoint, so the tool works where only Google domains are reachable; DuckDuckGo is its HTML page (form POST), and Yandex and Seznam are read from their public result pages.
+    - `auto` asks Yandex, DuckDuckGo, Seznam, and Google in that order and stops at the first one with hits; Seznam is skipped for a Korean query, because it finds no Korean pages.
+    - Google Programmable Search comes last, through the `cse.google.com` element endpoint, and still answers where only Google domains are reachable; DuckDuckGo is its HTML page (form POST), and Yandex and Seznam are read from their public result pages.
     - The header line names the engine that answered and why the earlier ones did not, and the structured `fallbackFrom` carries the same reasons.
-    - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; every engine here is an unofficial route that can change, so the others stay behind it.
-    - Google has announced that such ids search the whole web only until 2027-01-01. After that day `auto` may move on to the other engines, or Google may return fewer sites; `engine` picks another engine for a call.
+    - Google uses public whole-web search-engine ids with a cached `cse_token` (10 minutes), refreshed once when Google rejects it; every engine here is an unofficial route that can change, so `auto` has the others to fall back on.
+    - Google has announced that such ids search the whole web only until 2027-01-01. This is why `auto` asks it last; after that day it may fail or return fewer sites.
     - `fetchTop: N` (max 5) also returns the readability text of the top N hits, `fetchChars` (default 3000) each, fetched in parallel within 10 seconds and 5,000,000 bytes per page; these reads use no fallback step, and a blocked page becomes a one-line `(fetch failed: ...)` note. A PDF among the top hits gives its text too when `pdftotext` is available.
     - `lang` sets the interface language at Google, and `ko` sets the Korean region at DuckDuckGo; default `ko` for a Korean query, else `en`. Yandex and Seznam do not use it.
     - The engine requests of one query share one `timeoutMs` budget (default 15000), and under `auto` the time left is divided evenly among the engines still to ask; `fetchTop` page reads run after it under their own limit.
@@ -614,7 +616,7 @@
 3. **Batch results**
     - Batch tools add per-item `{index, ok, data}` entries plus `succeededCount`, `failedCount`, and `totalCount`.
     - A batch is marked as an error only when every item fails.
-    - Image blocks of a batch (`read-whole-files` images, converted ones included) are appended to the top-level `content` in item order, and the item's body line reads `- [i] OK <path> (<mime>, N bytes)`.
+    - Image blocks of a batch (`read-whole-files` images, converted ones included) are appended to the top-level `content` in item order, and the item's body line reads `- [i] OK <path> (<mime>, N bytes)`, with `, lossy copy of N bytes` inside the parentheses for a lossy copy and `, fit within 2000x2000 from N bytes` for a downscaled one.
     - `write-file`, `replace-text-block`, `edit-lines-by-number`, `create-folder`, `copy-path`, `move-path`, and `delete-path-permanently` return one line per successful item, with only what the request did not say: a replacement count other than 1, the line range and the new line count, the bytes written, a legacy encoding, a change of encoding or line endings, or `already absent`.
     - In lossless mode these lines, and the `get-path-info` lines of missing paths, add `at <resolved path>` when the requested path was relative, started with `~`, or was a Git Bash path.
     - Neighboring successful items with the same path and note share one line, such as `- [1-3] OK <path>`; a failed item always has its own line with the full reason.
@@ -793,7 +795,7 @@ defer = ["show-git-revision", "compare-two-files"] # loaded on demand; unset kee
     - The server connects only while a call asks for it: `search-web`, `fetch-page-text`, `download-url-to-file`, `read-whole-files` with `isUrl`, `query-mysql-readonly`, and `run-redis-command`.
     - It sends no telemetry, and the web tools need no account or API key; cookies that sites set stay in memory and are gone when the server exits.
 2. **Search engines**
-    - `search-web` sends your query text to an outside search engine: Google (`cse.google.com`) first, then DuckDuckGo (`html.duckduckgo.com`), Yandex (`yandex.com`), and Seznam (`search.seznam.cz`), each only when the ones before it gave no hits.
+    - `search-web` sends your query text to an outside search engine: Yandex (`yandex.com`) first, then DuckDuckGo (`html.duckduckgo.com`), Seznam (`search.seznam.cz`), and Google (`cse.google.com`), each only when the ones before it gave no hits.
     - One query can therefore reach up to four services; a named `engine` keeps it to that one.
     - When an engine fails, the later ones get an empty connection without the query, to find out which of them can be reached.
     - `fetchTop` also requests the pages of the top hits.

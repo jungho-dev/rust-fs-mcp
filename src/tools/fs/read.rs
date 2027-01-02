@@ -6,7 +6,7 @@
 //! (non-2xx, challenge, other binary, empty) is an error.
 //!
 
-use super::convert::{image_to_webp, parse_pages, pdf_text};
+use super::convert::{image_to_webp, light_image, parse_pages, pdf_text};
 use super::shared::{OpenFailure, open_regular_file, read_items, usize_field, window_line_count};
 use crate::core::batch::{
     BatchItem, BatchPlan, READ_PLAN, create_batch_response, run_batch_parallel,
@@ -91,17 +91,20 @@ fn fit_image_budget(results: &mut [BatchItem]) {
         return;
     }
 
-    // 2. 큰 순서의 축소 대상 (이미 축소·변환된 이미지 제외)
-    let mut order: Vec<usize> = (0..results.len())
-        .filter(|&index| {
-            let structured = results[index].result.structured.as_ref();
-            image_bytes(&results[index]) > 0
-                && structured.is_some_and(|structured| {
-                    structured.get("downscaledFrom").is_none()
-                        && structured.get("convertedFrom").is_none()
-                })
-        })
-        .collect();
+    // 2. 큰 순서의 축소 대상 (이미 축소·변환했거나 손실 사본인 이미지 제외)
+    let mut order = Vec::new();
+    for (index, item) in results.iter().enumerate() {
+        let Some(structured) = item.result.structured.as_ref() else {
+            continue;
+        };
+        if image_bytes(item) > 0
+            && structured["downscaledFrom"].is_null()
+            && structured["convertedFrom"].is_null()
+            && structured["lossyFrom"].is_null()
+        {
+            order.push(index);
+        }
+    }
     order.sort_by_key(|&index| std::cmp::Reverse(image_bytes(&results[index])));
 
     // 3. 절반으로 준다고 보고 모자란 만큼 함께 변환, 상한에 들 때까지 큰 순서로 반영
@@ -143,20 +146,26 @@ fn fit_image_budget(results: &mut [BatchItem]) {
             total = total - before + after;
             let result = &mut results[index].result;
             result.content = shrunk.result.content;
-            if let Some(structured) = result.structured.as_mut() {
-                structured["downscaledFrom"] = json!(before);
-                structured["bytes"] = json!(after);
-                structured["mimeType"] = json!("image/webp");
-            }
+            let Some(structured) = result.structured.as_mut() else {
+                continue;
+            };
+            let source_bytes = structured["sourceBytes"].as_u64();
+            structured["downscaledFrom"] = json!(source_bytes.unwrap_or(before as u64));
+            structured["bytes"] = json!(after);
+            structured["mimeType"] = json!("image/webp");
         }
     }
 }
-// 이미지 항목의 구조화 결과(path, mimeType)를 받아 줄인 이미지 블록을 만든다
+// 이미지 항목의 구조화 결과(path, mimeType, reencodedFrom)를 받아 줄인 이미지 블록을 만든다
 fn shrink_item(item: &Value) -> RawResult {
     let (Some(path), Some(mime_type)) = (item["path"].as_str(), item["mimeType"].as_str()) else {
         return RawResult::error("image path is missing");
     };
-    let webp = match image_to_webp(Path::new(path), mime_type.trim_start_matches("image/")) {
+    // 디스크의 원본 형식 (무손실 사본은 보낸 형식과 다름)
+    let coder = item["reencodedFrom"]
+        .as_str()
+        .unwrap_or(mime_type.trim_start_matches("image/"));
+    let webp = match image_to_webp(Path::new(path), coder) {
         Ok(webp) => webp,
         Err(error) => return RawResult::error(format!("{path}: {error}")),
     };
@@ -217,39 +226,7 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
         }
     };
     if let Some(ImageKind::Sent(mime_type)) = image {
-        let mut bytes = Vec::new();
-        let read = file
-            .seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_to_end(&mut bytes));
-        if let Err(error) = read {
-            return RawResult::error(format!("Failed to read {}: {error}", path.display()));
-        }
-        // 큰 원본 축소, magick 이 없거나 실패하면 원본 그대로
-        let shrunk = (bytes.len() > NATIVE_IMAGE_MAX_BYTES)
-            .then(|| image_to_webp(&path, mime_type.trim_start_matches("image/")).ok())
-            .flatten();
-        let (data, sent_mime) = match &shrunk {
-            Some(webp) => (webp.as_slice(), "image/webp"),
-            None => (bytes.as_slice(), mime_type),
-        };
-        let mut structured = json!({
-            "path": path.display().to_string(),
-            "bytes": data.len(),
-            "mimeType": sent_mime
-        });
-        if shrunk.is_some() {
-            structured["downscaledFrom"] = json!(bytes.len());
-        }
-        return RawResult {
-            content: vec![json!({
-                "type": "image",
-                "data": general_purpose::STANDARD.encode(data),
-                "mimeType": sent_mime
-            })],
-            structured: Some(structured),
-            is_error: false,
-            meta: Map::new(),
-        };
+        return read_sent_image(&path, &mut file, mime_type);
     }
 
     // 변환 대상: 웹 밖 이미지 → WebP (magick), PDF → 쪽별 텍스트 (pdftotext)
@@ -526,6 +503,59 @@ pub(super) fn read_item(item: &Value, allow_missing: bool) -> RawResult {
     };
 
     RawResult::structured(body, structured)
+}
+// 그대로 보내는 형식의 이미지 (가벼운 사본, 큰 원본 축소)
+fn read_sent_image(path: &Path, file: &mut fs::File, mime_type: &str) -> RawResult {
+    // 1. 원본 판독
+    let mut bytes = Vec::new();
+    let read = file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_to_end(&mut bytes));
+    if let Err(error) = read {
+        return RawResult::error(format!("Failed to read {}: {error}", path.display()));
+    }
+
+    // 2. 가벼운 사본, 아니면 큰 원본 축소 (magick 이 없거나 실패하면 원본 그대로)
+    let format = mime_type.trim_start_matches("image/");
+    let light = light_image(path, &bytes)
+        .filter(|light| light.is_lossy || bytes.len() <= NATIVE_IMAGE_MAX_BYTES);
+    let is_oversized = light.is_none() && bytes.len() > NATIVE_IMAGE_MAX_BYTES;
+    let shrunk = is_oversized
+        .then(|| image_to_webp(path, format).ok())
+        .flatten();
+    let (data, sent_mime) = if let Some(light) = &light {
+        (light.webp.as_slice(), "image/webp")
+    } else if let Some(webp) = &shrunk {
+        (webp.as_slice(), "image/webp")
+    } else {
+        (bytes.as_slice(), mime_type)
+    };
+
+    // 3. 원본과 다른 사본의 표시
+    let mut structured = json!({
+        "path": path.display().to_string(),
+        "bytes": data.len(),
+        "mimeType": sent_mime
+    });
+    if shrunk.is_some() {
+        structured["downscaledFrom"] = json!(bytes.len());
+    }
+    if light.as_ref().is_some_and(|light| light.is_lossy) {
+        structured["lossyFrom"] = json!(bytes.len());
+    } else if light.is_some() {
+        structured["reencodedFrom"] = json!(format);
+        structured["sourceBytes"] = json!(bytes.len());
+    }
+    RawResult {
+        content: vec![json!({
+            "type": "image",
+            "data": general_purpose::STANDARD.encode(data),
+            "mimeType": sent_mime
+        })],
+        structured: Some(structured),
+        is_error: false,
+        meta: Map::new(),
+    }
 }
 // isUrl routes through core::web: TLS-capable (HTTPS works), SSRF-guarded, and body-capped.
 // Only a 2xx text or PDF body is a result; anything else is an error that names the next step.
@@ -932,6 +962,42 @@ mod tests {
     use crate::tools::fs::make_temp_dir;
     use crate::tools::web::two_page_pdf;
     use encoding_rs::EUC_KR;
+
+    // magick 으로 시험 그림 생성 (magick 미설치 시 false)
+    fn write_picture(args: &str, path: &std::path::Path) -> bool {
+        std::process::Command::new("magick")
+            .args(args.split_whitespace())
+            .arg(path)
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    // 이미지 항목의 전송 바이트
+    fn decode_image(result: &RawResult) -> Vec<u8> {
+        general_purpose::STANDARD
+            .decode(result.content[0]["data"].as_str().unwrap())
+            .unwrap()
+    }
+    // 10 MB 로 적은 WebP 전송 이미지의 배치 항목
+    fn create_copy_item(path: &std::path::Path, mark: &str, value: Value) -> BatchItem {
+        let mut structured = json!({
+            "path": path.display().to_string(),
+            "bytes": 10_000_000,
+            "mimeType": "image/webp",
+            "sourceBytes": 123
+        });
+        structured[mark] = value;
+        BatchItem {
+            index: 1,
+            summary: String::new(),
+            input: None,
+            result: RawResult {
+                content: vec![json!({ "type": "image", "data": "" })],
+                structured: Some(structured),
+                is_error: false,
+                meta: Map::new(),
+            },
+        }
+    }
 
     #[test]
     fn char_offset_after_leading_non_ascii_returns_correct_window() {
@@ -1383,19 +1449,16 @@ mod tests {
     }
     #[test]
     fn large_images_shrink_together_until_they_fit() {
+        // 1. 큰 JPEG 세 장
         let dir = make_temp_dir("rust-fs-mcp-image-budget");
-        let paths: Vec<String> = [1100, 1150, 1200]
-            .map(|size| (size, dir.join(format!("{size}.png")).display().to_string()))
-            .into_iter()
-            .filter(|(size, path)| {
-                std::process::Command::new("magick")
-                    .args(["-size", &format!("{size}x{size}"), "xc:orange"])
-                    .args(["-seed", "7", "+noise", "Random", "-depth", "8", path])
-                    .status()
-                    .is_ok_and(|status| status.success())
-            })
-            .map(|(_, path)| path)
-            .collect();
+        let mut paths = Vec::new();
+        for size in [1150, 1200, 1250] {
+            let path = dir.join(format!("{size}.jpg"));
+            let args = format!("-size {size}x{size} xc:orange -seed 7 +noise Random -quality 100");
+            if write_picture(&args, &path) {
+                paths.push(path.display().to_string());
+            }
+        }
         // magick 미설치 시 생략
         if paths.len() < 3 {
             eprintln!("skip large_images_shrink_together_until_they_fit: magick not available");
@@ -1463,5 +1526,156 @@ mod tests {
             assert!(text.contains(shown), "{other:?}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // 1. 사진 그림의 손실 사본 ------------------------------------------------
+    #[test]
+    fn photographic_pictures_go_out_as_a_lossy_copy() {
+        // 1. 잡음 PNG 두 장(알파, 2000px 초과)과 무손실 WebP
+        let dir = make_temp_dir("rust-fs-mcp-image-lossy");
+        let noise = "-size 900x600 xc:gray -seed 7 +noise Random -depth 8";
+        let sheet = "-seed 7 -size 2400x1600 plasma:fractal -depth 8";
+        let is_made = write_picture(noise, &dir.join("photo.png"))
+            && write_picture(
+                &format!("{noise} -define webp:lossless=true"),
+                &dir.join("photo.webp"),
+            )
+            && write_picture(
+                &format!("{noise} -alpha set -channel A -evaluate set 50%"),
+                &dir.join("alpha.png"),
+            )
+            && write_picture(sheet, &dir.join("sheet.png"));
+        if !is_made {
+            eprintln!("skip photographic_pictures_go_out_as_a_lossy_copy: magick not available");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+
+        // 2. 픽셀 크기와 알파를 지킨 quality 90 사본, 원본은 그대로
+        for (name, shown) in [
+            ("photo.png", "900x600 WEBP False"),
+            ("photo.webp", "900x600 WEBP False"),
+            ("alpha.png", "900x600 WEBP True"),
+            ("sheet.png", "2400x1600 WEBP False"),
+        ] {
+            let path = dir.join(name);
+            let source = std::fs::read(&path).unwrap();
+            let read = read_item(&json!({ "path": path.display().to_string() }), false);
+            let sent = decode_image(&read);
+            let structured = read.structured.as_ref().unwrap();
+            assert_eq!(structured["lossyFrom"], json!(source.len()), "{name}");
+            assert_eq!(structured["mimeType"], "image/webp");
+            assert!(sent.len() < source.len());
+            assert_eq!(std::fs::read(&path).unwrap(), source);
+            let copy = dir.join("copy.webp");
+            std::fs::write(&copy, sent).unwrap();
+            let identified = std::process::Command::new("magick")
+                .args(["identify", "-format", "%wx%h %m %A"])
+                .arg(&copy)
+                .output()
+                .unwrap();
+            let identified = String::from_utf8_lossy(&identified.stdout).replace("Blend", "True");
+            assert_eq!(identified.replace("Undefined", "False"), shown, "{name}");
+        }
+
+        // 3. 항목 줄의 손실 사본 표시
+        let path = dir.join("photo.png");
+        let source_bytes = std::fs::metadata(&path).unwrap().len();
+        let reply = handle_read_whole_files(&json!({ "paths": [path.display().to_string()] }));
+        let text = reply.content[0]["text"].as_str().unwrap();
+        let note = format!(" bytes, lossy copy of {source_bytes} bytes)");
+        assert!(text.contains(&note), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // 2. 글 그림의 무손실 전송 ------------------------------------------------
+    #[test]
+    fn flat_pictures_stay_lossless() {
+        // 1. 흰 바탕에 흑백 점무늬를 얹은 PNG 와 그 무손실 WebP (300 KB 초과, 낮은 밀도)
+        let dir = make_temp_dir("rust-fs-mcp-image-flat");
+        let png = dir.join("shot.png");
+        let webp = dir.join("shot.webp");
+        let canvas = "-size 2560x1600 xc:white ( -size 1800x1500 xc:gray -seed 7 +noise Random -monochrome ) -composite -depth 8";
+        let is_made = write_picture(&format!("{canvas} -define png:color-type=2"), &png)
+            && write_picture(&format!("{canvas} -define webp:lossless=true"), &webp);
+        if !is_made {
+            eprintln!("skip flat_pictures_stay_lossless: magick not available");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        assert!(std::fs::metadata(&png).unwrap().len() > 300_000);
+        assert!(std::fs::metadata(&webp).unwrap().len() > 300_000);
+
+        // 2. PNG 는 같은 픽셀의 무손실 WebP 사본
+        let read = read_item(&json!({ "path": png.display().to_string() }), false);
+        let structured = read.structured.as_ref().unwrap();
+        assert_eq!(structured["reencodedFrom"], "png");
+        assert!(structured["lossyFrom"].is_null());
+        let copy = dir.join("copy.webp");
+        std::fs::write(&copy, decode_image(&read)).unwrap();
+        let compared = std::process::Command::new("magick")
+            .args(["compare", "-metric", "AE"])
+            .args([&png, &copy])
+            .arg("null:")
+            .output()
+            .unwrap();
+        assert!(compared.status.success(), "{compared:?}");
+
+        // 3. 무손실 WebP 는 원본 그대로
+        let read = read_item(&json!({ "path": webp.display().to_string() }), false);
+        assert_eq!(decode_image(&read), std::fs::read(&webp).unwrap());
+        assert!(read.structured.as_ref().unwrap()["lossyFrom"].is_null());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // 3. 손실·애니메이션 형식의 원본 전송 -------------------------------------
+    #[test]
+    fn lossy_and_animated_pictures_go_out_unchanged() {
+        let dir = make_temp_dir("rust-fs-mcp-image-asis");
+        let noise = "-size 900x900 xc:gray -seed 7 +noise Random -depth 8";
+        for (name, args) in [
+            ("photo.jpg", format!("{noise} -quality 100")),
+            (
+                "photo.webp",
+                format!("{noise} -quality 100 -define webp:lossless=false"),
+            ),
+            (
+                "moving.webp",
+                format!("{noise} ( +clone -negate ) -define webp:lossless=true"),
+            ),
+            ("photo.gif", noise.to_string()),
+        ] {
+            let path = dir.join(name);
+            if !write_picture(&args, &path) {
+                eprintln!(
+                    "skip lossy_and_animated_pictures_go_out_unchanged: magick not available"
+                );
+                break;
+            }
+            let source = std::fs::read(&path).unwrap();
+            assert!(source.len() > 300_000, "{name}");
+            let read = read_item(&json!({ "path": path.display().to_string() }), false);
+            assert_eq!(decode_image(&read), source, "{name}");
+            assert!(read.structured.as_ref().unwrap()["lossyFrom"].is_null());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // 4. 손실 사본과 무손실 사본의 합계 축소 ----------------------------------
+    #[test]
+    fn image_budget_shrinks_lossless_copies_only() {
+        let dir = make_temp_dir("rust-fs-mcp-image-copies");
+        let path = dir.join("shot.png");
+        if !write_picture("-size 64x64 xc:orange", &path) {
+            eprintln!("skip image_budget_shrinks_lossless_copies_only: magick not available");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let mut results = vec![
+            create_copy_item(&path, "lossyFrom", json!(20_000_000)),
+            create_copy_item(&path, "reencodedFrom", json!("png")),
+        ];
+        fit_image_budget(&mut results);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let lossy = results[0].result.structured.as_ref().unwrap();
+        let lossless = results[1].result.structured.as_ref().unwrap();
+        assert_eq!(lossy["bytes"], 10_000_000);
+        assert_eq!(lossless["downscaledFrom"], 123);
     }
 }

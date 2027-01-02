@@ -881,24 +881,35 @@ fn item_label(item: &BatchItem, full: bool) -> String {
         .iter()
         .find_map(|block| block.get("text").and_then(Value::as_str))
         .unwrap_or("");
-    // 경로 헤더 중복 라벨 생략
+    // 1. 경로 헤더 중복 라벨 생략
     if full && same_path_label(&item.summary, first_text.lines().next().unwrap_or("")) {
         return format!("- [{}] {status}", item.index);
     }
-    // 이미지 항목 요약 (블록은 최상위 content로 이동)
-    let image_note = item
+
+    // 2. 손실 사본과 줄인 사본의 원본 크기
+    let structured = item.result.structured.as_ref();
+    let mut lossy_note = String::new();
+    if let Some(source_bytes) = structured.and_then(|data| data["lossyFrom"].as_u64()) {
+        lossy_note = format!(", lossy copy of {source_bytes} bytes");
+    }
+    if let Some(source_bytes) = structured.and_then(|data| data["downscaledFrom"].as_u64()) {
+        lossy_note = format!(", fit within 2000x2000 from {source_bytes} bytes");
+    }
+
+    // 3. 이미지 항목 요약 (블록은 최상위 content로 이동)
+    let mut image_note = String::new();
+    let image = item
         .result
         .content
         .iter()
-        .find(|block| block.get("type").and_then(Value::as_str) == Some("image"))
-        .map(|block| {
-            let data = block.get("data").and_then(Value::as_str).unwrap_or("");
-            let padding = data.bytes().rev().take_while(|byte| *byte == b'=').count();
-            let bytes = (data.len() / 4 * 3).saturating_sub(padding);
-            let mime = block.get("mimeType").and_then(Value::as_str).unwrap_or("");
-            format!(" ({mime}, {bytes} bytes)")
-        })
-        .unwrap_or_default();
+        .find(|block| block.get("type").and_then(Value::as_str) == Some("image"));
+    if let Some(block) = image {
+        let data = block.get("data").and_then(Value::as_str).unwrap_or("");
+        let padding = data.bytes().rev().take_while(|byte| *byte == b'=').count();
+        let bytes = (data.len() / 4 * 3).saturating_sub(padding);
+        let mime = block.get("mimeType").and_then(Value::as_str).unwrap_or("");
+        image_note = format!(" ({mime}, {bytes} bytes{lossy_note})");
+    }
     format!("- [{}] {status} {}{image_note}", item.index, item.summary)
 }
 // 2a-3. Short success line ----------------------------------------------------

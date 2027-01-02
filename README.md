@@ -87,7 +87,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 5. **Git**
     - `show-git-status`, `show-git-diff`, `show-git-revision`, `stage-git-changes`, `commit-git-staged`, `amend-git-commit`
 6. **Web**
-    - `search-web`: Google, DuckDuckGo, Yandex, or Seznam, without an API key
+    - `search-web`: Yandex, DuckDuckGo, Seznam, or Google, without an API key
     - `fetch-page-text`: a page or PDF as readable text
     - `convert-html-to-text`: HTML you already have, offline
     - `download-url-to-file`: save a URL to disk

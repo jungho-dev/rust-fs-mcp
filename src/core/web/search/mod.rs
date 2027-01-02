@@ -1,8 +1,8 @@
 //! mod.rs
 //! core::web::search::mod
 //!
-//! Search-engine backends for search-web. Auto asks Google Programmable Search, DuckDuckGo HTML,
-//! Yandex, and Seznam in turn until one has hits; none needs a key. Every request of one search
+//! Search-engine backends for search-web. Auto asks Yandex, DuckDuckGo HTML, Seznam, and
+//! Google Programmable Search in turn until one has hits; none needs a key. Every request of one search
 //! shares one deadline, split evenly over the engines still to come.
 //! Auto rests an engine that refused and a Google whose every id failed (REFUSAL_PAUSE), unless each
 //! id only turned the query down (HTTP 400). It tries one that could not be reached
@@ -43,12 +43,12 @@ const DUCKDUCKGO_URL: &str = "https://html.duckduckgo.com/html/";
 const YANDEX_URL: &str = "https://yandex.com";
 const SEZNAM_URL: &str = "https://search.seznam.cz";
 const UNRECOGNIZED_PAGE: &str = "unrecognized page (consent page or changed layout)";
-// Google 전용망 우선, 이후 색인 품질 순
+// 색인 품질 순, 웹 전체 검색이 2027-01-01 에 끝나는 Google 은 마지막
 const AUTO_ORDER: [SearchEngine; 4] = [
-    SearchEngine::Google,
-    SearchEngine::DuckDuckGo,
     SearchEngine::Yandex,
+    SearchEngine::DuckDuckGo,
     SearchEngine::Seznam,
+    SearchEngine::Google,
 ];
 
 static BACKENDS: OnceLock<SearchBackends> = OnceLock::new();
@@ -99,6 +99,7 @@ struct CseToken {
 }
 // 엔진 주소와 프로세스 수명 상태
 struct SearchBackends {
+    auto_order: [SearchEngine; 4],
     google_url: String,
     duckduckgo_url: String,
     yandex_url: String,
@@ -181,6 +182,7 @@ pub fn web_search(
 ) -> Result<SearchOutcome, SearchFailure> {
     // 1. 요청 조건
     let backends = BACKENDS.get_or_init(|| SearchBackends {
+        auto_order: AUTO_ORDER,
         google_url: GOOGLE_CSE_URL.to_string(),
         duckduckgo_url: DUCKDUCKGO_URL.to_string(),
         yandex_url: YANDEX_URL.to_string(),
@@ -329,7 +331,7 @@ fn plan_auto(backends: &SearchBackends, query: &str) -> AutoPlan {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let (mut queue, mut resting, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
-    for candidate in AUTO_ORDER {
+    for candidate in backends.auto_order {
         let label = candidate.label();
 
         // 한국어 색인 없음
@@ -398,7 +400,7 @@ fn list_unreachable(
 
     // 2. 연결하지 못한 엔진
     let mut labels = Vec::new();
-    for engine in AUTO_ORDER {
+    for engine in backends.auto_order {
         // 2-1. 이번 검색의 실패 사유
         let label = engine.label();
         let own_note = failures.iter().find(|note| note.starts_with(label));
@@ -486,7 +488,7 @@ mod tests {
     use super::duckduckgo::{parse_duckduckgo, percent_decode};
     use super::google::GOOGLE_CSE_IDS;
     use super::seznam::parse_seznam;
-    use super::yandex::{SITE_SEARCH_IDS, parse_yandex};
+    use super::yandex::{SITE_SEARCH_IDS, parse_yandex, translate_or};
     use super::*;
     use crate::core::cancel::enter_cancel_scope;
     use std::io::{Read, Write};
@@ -534,6 +536,13 @@ mod tests {
         "text/html",
         "<div class=\"no-results__message\"><h1>No results found</h1></div>",
     );
+    // 휴지·인계 규칙을 재는 고정 순서 (실제 순서는 auto_asks_yandex_first_and_google_last)
+    const TEST_ORDER: [SearchEngine; 4] = [
+        SearchEngine::Google,
+        SearchEngine::DuckDuckGo,
+        SearchEngine::Yandex,
+        SearchEngine::Seznam,
+    ];
     // 상태 0은 무응답 정지
     const STALL: Reply = (0, "", "");
     const DUCK_BLOCK: Reply = (202, "text/html", "<script src=\"anomaly.js\"></script>");
@@ -636,6 +645,7 @@ mod tests {
                 }
             });
             let backends = SearchBackends {
+                auto_order: TEST_ORDER,
                 google_url: base.clone(),
                 duckduckgo_url: format!("{base}/html/"),
                 yandex_url: base.clone(),
@@ -965,7 +975,7 @@ mod tests {
     fn auto_names_why_every_engine_refused() {
         let engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
         let failures = engines.search(SearchEngine::Auto).unwrap_err();
-        assert_eq!(failures.len(), AUTO_ORDER.len(), "{failures:?}");
+        assert_eq!(failures.len(), TEST_ORDER.len(), "{failures:?}");
         for (failure, expected) in failures.iter().zip([
             "Google: element search returned HTTP 403 (block page)",
             "DuckDuckGo: HTTP 202 with a bot challenge",
@@ -979,7 +989,7 @@ mod tests {
         engines.take_paths();
         let failures = engines.search(SearchEngine::Auto).unwrap_err();
         assert_eq!(engines.take_paths(), ["/seznam/"]);
-        assert_eq!(failures.len(), AUTO_ORDER.len(), "{failures:?}");
+        assert_eq!(failures.len(), TEST_ORDER.len(), "{failures:?}");
         assert!(failures[0].contains("s more after: element search returned HTTP 403"));
         assert!(failures[2].contains("captcha page"), "{failures:?}");
     }
@@ -988,12 +998,12 @@ mod tests {
         let hits = [GOOGLE_HIT, DUCK_HIT, YANDEX_HIT, SEZNAM_HIT];
         let timeout_ms = 6_000;
         for failure in ["refused", "stalled", "unreachable"] {
-            for (failing, next) in AUTO_ORDER.into_iter().enumerate().skip(1) {
+            for (failing, next) in TEST_ORDER.into_iter().enumerate().skip(1) {
                 let mut engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
-                for (engine, hit) in AUTO_ORDER.into_iter().zip(hits).skip(failing) {
+                for (engine, hit) in TEST_ORDER.into_iter().zip(hits).skip(failing) {
                     engines.set_engine(engine, hit);
                 }
-                for engine in AUTO_ORDER.into_iter().take(failing) {
+                for engine in TEST_ORDER.into_iter().take(failing) {
                     match failure {
                         "stalled" => engines.set_engine(engine, STALL),
                         "unreachable" => engines.disconnect(engine),
@@ -1299,5 +1309,49 @@ mod tests {
             .unwrap_err();
         assert!(!engines.take_paths().contains(&"/seznam/".to_string()));
         assert!(failures.iter().any(|note| note.starts_with("Seznam: ")));
+    }
+
+    // 3. 엔진 순서와 검색어 -----------------------------------------------------
+    #[test]
+    fn auto_asks_yandex_first_and_google_last() {
+        let mut engines = FakeEngines::start(GOOGLE_HIT, DUCK_HIT);
+        engines.backends.auto_order = AUTO_ORDER;
+        engines.set_engine(SearchEngine::Yandex, YANDEX_HIT);
+        engines.set_engine(SearchEngine::Seznam, SEZNAM_HIT);
+
+        for (expected, refusal) in [
+            ("Yandex", YANDEX_CAPTCHA),
+            ("DuckDuckGo", DUCK_BLOCK),
+            ("Seznam", SEZNAM_CAPTCHA),
+            ("Google", SORRY_403),
+        ] {
+            let outcome = engines.search(SearchEngine::Auto).unwrap();
+            assert_eq!(outcome.engine, expected, "{:?}", outcome.failures);
+            let paths = engines.take_paths();
+            let has_google = paths.iter().any(|path| path.starts_with("/cse"));
+            assert_eq!(has_google, expected == "Google", "{paths:?}");
+            engines.set_engine(parse_engine(expected).unwrap(), refusal);
+        }
+        engines.search(SearchEngine::Auto).unwrap_err();
+    }
+    #[test]
+    fn yandex_gets_its_own_or_operator() {
+        for (query, expected) in [
+            ("a site:x.com OR site:y.com", "a site:x.com | site:y.com"),
+            ("a OR b OR c", "a | b | c"),
+            ("\"this OR that\" OR b", "\"this OR that\" | b"),
+            ("ORM or order", "ORM or order"),
+            ("러스트 비동기", "러스트 비동기"),
+        ] {
+            assert_eq!(translate_or(query), expected);
+        }
+
+        let engines = FakeEngines::start(SORRY_403, DUCK_BLOCK);
+        engines.set_engine(SearchEngine::Yandex, YANDEX_HIT);
+        engines
+            .search_within(SearchEngine::Yandex, 20_000, "a OR b")
+            .unwrap();
+        let requests = engines.requests.lock().unwrap();
+        assert!(requests[0].contains("text=a%20%7C%20b "), "{requests:?}");
     }
 }

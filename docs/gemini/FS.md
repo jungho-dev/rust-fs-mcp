@@ -92,7 +92,7 @@ gemini mcp add -s user rust-fs-mcp /absolute/path/to/rust-fs-mcp
 1. **Read**
     - File read, single or many: `read-whole-files` with `paths[]` or `items[]`.
     - Line-range read: `read-file-lines` with `start_line` and `line_count`; the last N lines: `tail_lines`, which returns real line numbers plus `totalLines` and cannot be combined with a `start_line` above 1.
-    - Image or PDF: `read-whole-files`; png, jpg, gif, and webp return as image blocks, avif, heic, heif, bmp, tif, tiff, ico, and jxl are converted to webp through `magick` (fit within 2000x2000), a png, jpg, gif, or webp over 5 MB is shrunk the same way, and a PDF returns its `pdftotext` text, with `items[].pages` (`"N"` or `"N-M"`) picking pages. For a png, jpg, gif, or webp name the file's bytes decide the type, and a file that only has such a name is read as text or binary. A PDF address works the same way with `isUrl: true` in the `items[]` entry.
+    - Image or PDF: `read-whole-files`; png, jpg, gif, and webp return as image blocks, avif, heic, heif, bmp, tif, tiff, ico, and jxl are converted to webp through `magick` (fit within 2000x2000), a png, jpg, gif, or webp over 5 MB is shrunk the same way, a photographic png or lossless webp over 300 KB goes out as a quality 90 copy whose item line says `lossy copy of N bytes` (text and UI pictures stay lossless; measure colours on the file itself), and a PDF returns its `pdftotext` text, with `items[].pages` (`"N"` or `"N-M"`) picking pages. For a png, jpg, gif, or webp name the file's bytes decide the type, and a file that only has such a name is read as text or binary. A PDF address works the same way with `isUrl: true` in the `items[]` entry.
     - Line count, CRLF and LF counts, final newline, encoding, or SHA-256 of a file: `get-path-info` with `lines: true` or `hash: "sha256"`, which also marks a binary file with `binary: true`; across a tree (`find | xargs wc -l`), `find-paths-by-attributes` with `lines: true` or `sortBy: "lines"`.
     - Metadata or existence probe: `get-path-info`, or `read-whole-files` with `allowMissing: true`.
     - Encoding: reads and edits decode UTF-16 (BOM) and EUC-KR/CP949 files automatically, and edits write back in the original encoding; an edit with a character that encoding cannot hold is refused, and the error names the character.
@@ -128,7 +128,7 @@ gemini mcp add -s user rust-fs-mcp /absolute/path/to/rust-fs-mcp
     - Two local files, or a file against inline text, without git: `compare-two-files`; `show-git-diff` stays the route for repository revisions.
     - `show-git-diff` and `show-git-revision` decode EUC-KR/CP949 file contents, so encode the patch of such a file back to EUC-KR before `git apply`.
 6. **Web**
-    - Search-engine query, single or batch (`queries[]`): `search-web`; `auto` asks Google, DuckDuckGo, Yandex, and Seznam in turn until one has hits; `fetchTop: N` (max 5) adds readable text of the top N hits, replacing a follow-up `fetch-page-text` round.
+    - Search-engine query, single or batch (`queries[]`): `search-web`; `auto` asks Yandex, DuckDuckGo, Seznam, and Google in turn until one has hits; `fetchTop: N` (max 5) adds readable text of the top N hits, replacing a follow-up `fetch-page-text` round.
     - `search-web` options: `maxResults` (default 10, max 20), `engine` (`auto`, `google`, `duckduckgo`, `yandex`, `seznam`), `lang`, `fetchChars` (default 3000 per page), `timeoutMs` (default 15000); Google operators such as `site:` work inside `query`.
     - URL fetch, single or batch: `fetch-page-text`; a PDF returns its page text through `pdftotext`, while another binary, or a PDF without readable text, is an error there, so use `download-url-to-file`, then `read-whole-files`.
     - Held HTML to text, markdown, links, or readability: `convert-html-to-text`.
@@ -244,7 +244,7 @@ gemini mcp add -s user rust-fs-mcp /absolute/path/to/rust-fs-mcp
     - `details` still prints modification times in UTC RFC 3339.
 6. **Image and PDF conversion**
     - `read-whole-files` converts non-web images through `magick`, and `read-whole-files`, `fetch-page-text`, and `fetchTop` read PDF text through `pdftotext`; the server finds each in `RUST_FS_MCP_MAGICK` or `RUST_FS_MCP_PDFTOTEXT` (an absolute path), then in absolute `PATH` entries.
-    - Without `magick`, a png, jpg, gif, or webp over 5 MB goes out unchanged and a non-web format returns an error; without `pdftotext`, a PDF read returns an error; every other tool keeps working, and each program runs without a shell, with the file path as one argv item.
+    - Without `magick`, a png, jpg, gif, or webp goes out unchanged and a non-web format returns an error; without `pdftotext`, a PDF read returns an error; every other tool keeps working, and each program runs without a shell, with the file path as one argv item.
 7. **Database**
     - `run-sqlite-sql` opens its own connection per call, so `BEGIN` and `COMMIT` sit in one call; `maxRows` defaults to 1000 (cap 10000) and `timeout_ms` to 30000 (cap 600000), and there is no statement gate.
     - `readOnly: true` opens the file read-only, so SQLite refuses every write to it; `VACUUM` (including `VACUUM INTO`, which would write a new file) is refused, while TEMP tables and query-form `PRAGMA`s still work.

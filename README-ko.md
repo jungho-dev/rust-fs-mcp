@@ -32,7 +32,7 @@ cargo install rust-fs-mcp --no-default-features
 
 2. **빌드된 실행 파일**
     - Windows, macOS, Linux용(x86_64, ARM64) 압축 파일과 `.sha256sum` 파일이 [릴리스 페이지](https://github.com/jungho-dev/rust-fs-mcp/releases/latest)에 있음
-    - 릴리스는 [crates.io](https://crates.io/crates/rust-fs-mcp)의 버전보다 오래된 것일 수 있으므로 버전을 먼저 비교함. 0.5.3 이전 릴리스는 [옛 도구 이름](CHANGELOG-ko.md#최근-변경)을 씀
+    - 릴리스는 [crates.io](https://crates.io/crates/rust-fs-mcp)의 버전보다 오래된 것일 수 있으므로 버전을 먼저 비교함. 0.5.7 이전 릴리스는 [옛 도구 이름](CHANGELOG-ko.md#최근-변경)을 씀
 
 ### 2. 등록
 
@@ -71,36 +71,36 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 ## 도구
 
 1. **읽기와 쓰기**
-    - `read-whole-files`: 텍스트, 이미지, PDF 텍스트를 여러 파일씩 읽음
-    - `read-file-lines`: 줄 범위나 마지막 N줄을 읽음
-    - `write-file`: 새로 만들기, 덮어쓰기, 이어 쓰기
+    - `fs-read`: 텍스트, 이미지, PDF 텍스트를 여러 파일씩 읽음
+    - `fs-lines`: 줄 범위나 마지막 N줄을 읽음
+    - `fs-write`: 새로 만들기, 덮어쓰기, 이어 쓰기
 2. **편집과 비교**
-    - `replace-text-block`: 정확히 일치하는 텍스트 교체
-    - `edit-lines-by-number`: 줄 교체, 삽입, 삭제
-    - `replace-pattern-in-files`: 정규식, 문자 그대로, 구문 트리 기준 치환
-    - `compare-two-files`: git 없이 만드는 unified diff
+    - `fs-edit`: 정확히 일치하는 텍스트 교체
+    - `fs-edit-lines`: 줄 교체, 삽입, 삭제
+    - `fs-replace`: 정규식, 문자 그대로, 구문 트리 기준 치환
+    - `fs-diff`: git 없이 만드는 unified diff
 3. **검색**
-    - `search-file-contents`: ripgrep 방식 내용 검색. 줄, 파일 이름, 개수, 일치한 부분 중 하나로 반환
-    - `find-paths-by-attributes`: 이름, 크기, 시간, 종류로 찾기
+    - `fs-search`: ripgrep 방식 내용 검색. 줄, 파일 이름, 개수, 일치한 부분 중 하나로 반환
+    - `fs-find`: 이름, 크기, 시간, 종류로 찾기
 4. **폴더와 경로**
-    - `show-folder-tree`, `create-folder`, `get-path-info`, `copy-path`, `move-path`, `delete-path-permanently`
+    - `fs-tree`, `fs-mkdir`, `fs-info`, `fs-copy`, `fs-move`, `fs-delete`
 5. **Git**
-    - `show-git-status`, `show-git-diff`, `show-git-revision`, `stage-git-changes`, `commit-git-staged`, `amend-git-commit`
+    - `git-status`, `git-diff`, `git-show`, `git-add`, `git-commit`, `git-amend`
 6. **웹**
-    - `search-web`: API 키 없이 Yandex, DuckDuckGo, Seznam, Google 검색
-    - `fetch-page-text`: 페이지나 PDF를 읽기 쉬운 텍스트로 가져옴
-    - `convert-html-to-text`: 이미 가진 HTML을 오프라인으로 변환
-    - `download-url-to-file`: URL을 파일로 저장
+    - `web-search`: API 키 없이 Yandex, DuckDuckGo, Seznam, Google 검색
+    - `web-fetch`: 페이지나 PDF를 읽기 쉬운 텍스트로 가져옴
+    - `web-extract`: 이미 가진 HTML을 오프라인으로 변환
+    - `web-download`: URL을 파일로 저장
 7. **데이터베이스와 프로세스**
-    - `run-sqlite-sql`: 로컬 SQLite 파일에 모든 SQL 실행
-    - `query-mysql-readonly`: config.toml에 `[mysql]` 절이 있을 때만 노출
-    - `run-redis-command`: config.toml에 `[redis]` 절이 있을 때만 노출
-    - `list-processes`: Windows 전용
+    - `db-sqlite`: 로컬 SQLite 파일에 모든 SQL 실행
+    - `db-mysql`: config.toml에 `[mysql]` 절이 있을 때만 노출
+    - `db-redis`: config.toml에 `[redis]` 절이 있을 때만 노출
+    - `os-processes`: Windows 전용
 8. **호출 예시**
     - 도구별 인자, 기본값, 한도: [상세 설명서](docs/reference-ko.md#도구)
 
 ```json
-{"name": "read-whole-files", "arguments": {"paths": ["src/main.rs", "src/lib.rs", "Cargo.toml"]}}
+{"name": "fs-read", "arguments": {"paths": ["src/main.rs", "src/lib.rs", "Cargo.toml"]}}
 ```
 
 ---
@@ -115,7 +115,7 @@ claude mcp add --scope user rust-fs-mcp -- /absolute/path/to/rust-fs-mcp
 [web]
 browser = true # 거부당했거나 스크립트로 그리는 페이지를 설치된 Chromium 계열 브라우저로 엶
 
-[mysql] # query-mysql-readonly를 켬
+[mysql] # db-mysql를 켬
 host = "db.example.invalid"
 user = "reader"
 password_env = "SAMPLE_DB_PASSWORD" # 환경 변수 이름
@@ -130,10 +130,10 @@ password_env = "SAMPLE_DB_PASSWORD" # 환경 변수 이름
 
 1. **로컬 접근**
     - 서버는 사용자 계정이 접근할 수 있는 모든 경로에 접근하며, 폴더 제한이 없음
-    - 삭제는 되돌릴 수 없고, `run-sqlite-sql`과 `run-redis-command`의 쓰기는 바로 적용됨. 도구를 제한하려면 클라이언트의 권한 규칙을 사용함
+    - 삭제는 되돌릴 수 없고, `db-sqlite`와 `db-redis`의 쓰기는 바로 적용됨. 도구를 제한하려면 클라이언트의 권한 규칙을 사용함
 2. **네트워크**
     - 사용 정보를 수집하지 않으며, 호출에 필요할 때만 접속함
-    - `search-web`은 검색어를 검색 엔진에 보내고, `fetch-page-text`는 거부당한 페이지의 주소를 Wayback Machine에 보낼 수 있음. `fallback: false`로 끔
+    - `web-search`는 검색어를 검색 엔진에 보내고, `web-fetch`는 거부당한 페이지의 주소를 Wayback Machine에 보낼 수 있음. `fallback: false`로 끔
     - MySQL과 Redis 연결에는 TLS가 없으므로 신뢰할 수 있는 네트워크에서 권한이 적은 계정으로만 사용함
     - 호출이 접속할 수 있는 모든 곳: [네트워크와 개인정보](docs/reference-ko.md#네트워크와-개인정보)
 
@@ -143,7 +143,7 @@ password_env = "SAMPLE_DB_PASSWORD" # 환경 변수 이름
 
 1. **사용**
     - [상세 설명서](docs/reference-ko.md): 도구, 파라미터, 응답, 설정, 한계
-    - [변경 기록](CHANGELOG-ko.md): 최근 버전, 0.5.3에서 바뀐 도구 이름, 0.4.x 이후 달라진 점
+    - [변경 기록](CHANGELOG-ko.md): 최근 버전, 0.5.3과 0.5.7에서 바뀐 도구 이름, 0.4.x 이후 달라진 점
 2. **개발**
     - [개발 안내](docs/development-ko.md): 빌드, 검사, 테스트
     - [소스 구조](ARCHITECTURE-ko.md): 소스 트리

@@ -312,7 +312,7 @@ impl FileState {
             && metadata.len() > limit
         {
             return Err(format!(
-                "{} is {} bytes; replace-pattern-in-files edits files up to {} MiB",
+                "{} is {} bytes; fs-replace edits files up to {} MiB",
                 path.display(),
                 metadata.len(),
                 limit >> 20
@@ -1175,8 +1175,7 @@ mod tests {
     fn every_tool_reports_a_file_another_server_holds() {
         // 기한(30초)이 끝나면 항목마다 오류. 빈 응답은 쓰인 것으로 읽힌다.
         use crate::tools::fs::{
-            handle_edit_lines_by_number, handle_replace_pattern_in_files,
-            handle_replace_text_block, handle_write_file,
+            handle_fs_edit, handle_fs_edit_lines, handle_fs_replace, handle_fs_write,
         };
         use serde_json::json;
         let dir = make_temp_dir("rust-fs-mcp-lock-held");
@@ -1192,16 +1191,16 @@ mod tests {
                 let text = &text;
                 scope.spawn(move || {
                     let result = match tool {
-                        "write" => handle_write_file(&json!({ "items": [
+                        "write" => handle_fs_write(&json!({ "items": [
                             { "path": text, "content": "two\n" }
                         ] })),
-                        "edit" => handle_replace_text_block(&json!({ "items": [
+                        "edit" => handle_fs_edit(&json!({ "items": [
                             { "file_path": text, "old_string": "one", "new_string": "two" }
                         ] })),
-                        "edit-lines" => handle_edit_lines_by_number(&json!({ "items": [
+                        "edit-lines" => handle_fs_edit_lines(&json!({ "items": [
                             { "file_path": text, "start_line": 1, "replacement": "two" }
                         ] })),
-                        _ => handle_replace_pattern_in_files(&json!({ "items": [
+                        _ => handle_fs_replace(&json!({ "items": [
                             { "file_path": text, "pattern": "one", "replacement": "two" }
                         ] })),
                     };
@@ -1254,11 +1253,9 @@ mod tests {
             let metadata = file.metadata().unwrap();
             assert_eq!(swap_for(&path, (&file, &metadata), &staged, false), swap);
             drop(file);
-            let edited = crate::tools::fs::handle_replace_text_block(
-                &serde_json::json!({ "items": [
+            let edited = crate::tools::fs::handle_fs_edit(&serde_json::json!({ "items": [
                 { "file_path": path.display().to_string(), "old_string": "one", "new_string": "two" }
-            ] }),
-            );
+            ] }));
             assert!(!edited.is_error, "{edited:?}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
             for stream in &streams {

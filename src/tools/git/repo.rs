@@ -492,8 +492,8 @@ pub(super) fn temp_repo(prefix: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        handle_amend_git_commit, handle_commit_git_staged, handle_show_git_diff,
-        handle_show_git_revision, handle_show_git_status, handle_stage_git_changes,
+        handle_git_add, handle_git_amend, handle_git_commit, handle_git_diff, handle_git_show,
+        handle_git_status,
     };
     use super::*;
     use crate::core::response::RawResult;
@@ -881,12 +881,11 @@ mod tests {
 
             // 1. Reads answer for this repository and its own work tree
             let path = repo.display().to_string();
-            let status =
-                handle_show_git_status(&json!({ "path": path, "includeUntracked": false }));
+            let status = handle_git_status(&json!({ "path": path, "includeUntracked": false }));
             assert!(text_of(&status).ends_with("\n M a.txt"), "{status:?}");
             assert_eq!(status.structured.as_ref().unwrap()["path"], path.as_str());
             for names in [json!([]), json!([toplevel.join("a.txt")])] {
-                let diff = handle_show_git_diff(&json!({ "path": path, "paths": names }));
+                let diff = handle_git_diff(&json!({ "path": path, "paths": names }));
                 assert!(text_of(&diff).contains("-one\n+two"), "{diff:?}");
                 let structured = diff.structured.as_ref().unwrap();
                 assert_eq!(structured["path"], path.as_str());
@@ -895,24 +894,21 @@ mod tests {
                     toplevel
                 );
             }
-            let ranged = handle_show_git_diff(&json!({
+            let ranged = handle_git_diff(&json!({
                 "path": path, "source": "HEAD", "paths": [toplevel.join("a.txt")], "nameOnly": true
             }));
             assert_eq!(text_of(&ranged), "a.txt");
-            let show = handle_show_git_revision(&json!({ "path": path, "object": "HEAD:a.txt" }));
+            let show = handle_git_show(&json!({ "path": path, "object": "HEAD:a.txt" }));
             assert_eq!(text_of(&show), "one");
-            let show =
-                handle_show_git_revision(&json!({ "path": path, "object": "HEAD", "stat": true }));
+            let show = handle_git_show(&json!({ "path": path, "object": "HEAD", "stat": true }));
             assert!(text_of(&show).contains("test: tree"), "{show:?}");
 
             // 2. Writes stay refused
             let head = git(&repo, &["rev-parse", "HEAD"]);
             for refused in [
-                handle_stage_git_changes(&json!({ "path": path })),
-                handle_commit_git_staged(
-                    &json!({ "path": path, "message": "test: no", "all": true }),
-                ),
-                handle_amend_git_commit(&json!({ "path": path, "message": "test: no" })),
+                handle_git_add(&json!({ "path": path })),
+                handle_git_commit(&json!({ "path": path, "message": "test: no", "all": true })),
+                handle_git_amend(&json!({ "path": path, "message": "test: no" })),
             ] {
                 assert!(refused.is_error, "{refused:?}");
                 let error = refused.content[0]["text"].as_str().unwrap();
@@ -920,7 +916,7 @@ mod tests {
             }
             assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
         }
-        let shown = handle_show_git_revision(&json!({
+        let shown = handle_git_show(&json!({
             "path": root.join("tree").display().to_string(), "object": "HEAD"
         }));
         assert!(shown.is_error, "{shown:?}");

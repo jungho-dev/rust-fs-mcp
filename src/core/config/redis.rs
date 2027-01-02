@@ -1,7 +1,7 @@
 //! redis.rs
 //! core::config::redis
 //!
-//! `[redis]` and `[redis.<name>]` sections of config.toml: the only Redis targets run-redis-command can reach.
+//! `[redis]` and `[redis.<name>]` sections of config.toml: the only Redis targets db-redis can reach.
 //!
 
 use super::settings::parse_string;

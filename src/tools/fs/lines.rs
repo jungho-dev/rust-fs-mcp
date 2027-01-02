@@ -1,7 +1,7 @@
 //! lines.rs
 //! tools::fs::lines
 //!
-//! read-file-lines handler: 1-based numbered line windows with UTF-16 and EUC-KR decoding.
+//! fs-lines handler: 1-based numbered line windows with UTF-16 and EUC-KR decoding.
 //!
 
 use super::shared::{OpenFailure, open_regular_file, read_items, usize_field};
@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 // 1. Line range tool ----------------------------------------------------------
-pub fn handle_read_file_lines(args: &Value) -> RawResult {
+pub fn handle_fs_lines(args: &Value) -> RawResult {
     let allow_missing = bool_field(args, "allowMissing", false);
     let items = read_items(args);
     if items.is_empty() {
@@ -27,7 +27,7 @@ pub fn handle_read_file_lines(args: &Value) -> RawResult {
     let results = run_batch_parallel(&items, READ_PLAN, move |item| {
         lines_item(item, allow_missing)
     });
-    create_batch_response("read-file-lines", results, true)
+    create_batch_response("fs-lines", results, true)
 }
 pub(super) fn lines_item(item: &Value, allow_missing: bool) -> RawResult {
     let allow_missing = allow_missing || bool_field(item, "allowMissing", false);
@@ -437,7 +437,7 @@ mod tests {
         // 잘못된 값과 동시 지정은 그 항목만 오류
         let zero = lines_item(&json!({ "path": path_text, "tail_lines": 0 }), false);
         assert!(format!("{zero:?}").contains("tail_lines must be an integer >= 1"));
-        let batch = handle_read_file_lines(&json!({ "items": [
+        let batch = handle_fs_lines(&json!({ "items": [
             { "path": path_text, "tail_lines": 2, "start_line": 1 },
             { "path": path_text, "tail_lines": 2 }
         ] }));

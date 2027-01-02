@@ -39,7 +39,7 @@ const DROP_LIFETIME: Duration = Duration::from_secs(300);
 const OPEN_LIFETIME: Duration = Duration::from_secs(60);
 pub(super) const HOST_DROPPED: &str = "connect timed out (host unreachable from this network)";
 // CONNECT_SHARE, CONNECT_LIMIT, LONGEST_LIMIT 를 풀어 쓴 문장
-const CONNECT_RULE: &str = "a connection gets one eighth of the request's time limit (timeoutMs in fetch-page-text), at least 2.5 s and at most 10 s";
+const CONNECT_RULE: &str = "a connection gets one eighth of the request's time limit (timeoutMs in web-fetch), at least 2.5 s and at most 10 s";
 
 pub(super) static DIALER: Dialer = Dialer::new();
 thread_local! {
@@ -230,7 +230,7 @@ impl Dialer {
         {
             let age = since.elapsed();
             return Err(format!(
-                "{HOST_DROPPED} {} s ago; not tried again for {} s unless fetch-page-text, search-web, or download-url-to-file gets a timeoutMs above its default; {CONNECT_RULE}; or use another source",
+                "{HOST_DROPPED} {} s ago; not tried again for {} s unless web-fetch, web-search, or web-download gets a timeoutMs above its default; {CONNECT_RULE}; or use another source",
                 age.as_secs(),
                 DROP_LIFETIME.saturating_sub(age).as_secs()
             ));
@@ -558,7 +558,7 @@ mod tests {
         assert!(remembered.contains("not tried again"), "{remembered}");
         assert_eq!(CONNECT_SHARE, 8);
         let bounds = format!(
-            "one eighth of the request's time limit (timeoutMs in fetch-page-text), at least {} s and at most {} s",
+            "one eighth of the request's time limit (timeoutMs in web-fetch), at least {} s and at most {} s",
             CONNECT_LIMIT.as_secs_f64(),
             LONGEST_LIMIT.as_secs_f64()
         );
@@ -769,9 +769,7 @@ mod tests {
         };
         let error = dial(false).unwrap_err();
         assert!(
-            error.contains(
-                "unless fetch-page-text, search-web, or download-url-to-file gets a timeoutMs"
-            ),
+            error.contains("unless web-fetch, web-search, or web-download gets a timeoutMs"),
             "{error}"
         );
         assert!(dial(true).is_ok());

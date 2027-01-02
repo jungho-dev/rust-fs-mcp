@@ -201,7 +201,7 @@ fn check_kill(lap: Lap, spawn_control: thread::JoinHandle<Duration>, limit: Dura
     lap.check(lap.took, (limit + stall * 3).min(CEILING), CEILING);
 }
 
-// 4. Runaway fancy-regex replace-pattern-in-files -----------------------------
+// 4. Runaway fancy-regex fs-replace -------------------------------------------
 #[test]
 fn runaway_fancy_replace_is_killed_and_server_survives() {
     let dir = temp_dir("rust-fs-mcp-isolation-replace");
@@ -211,7 +211,7 @@ fn runaway_fancy_replace_is_killed_and_server_survives() {
     let watch = Stopwatch::start();
     let spawn_control = start_spawn_control();
     let response = server.call(
-        "replace-pattern-in-files",
+        "fs-replace",
         json!({ "items": [{
             "file_path": file.display().to_string(),
             "pattern": RUNAWAY_PATTERN,
@@ -221,7 +221,7 @@ fn runaway_fancy_replace_is_killed_and_server_survives() {
         WAIT,
     );
     let lap = watch.stop();
-    let response = response.expect("no replace-pattern-in-files answer");
+    let response = response.expect("no fs-replace answer");
     assert!(is_error(&response), "{response}");
     let text = batch_text(&response);
     assert!(text.contains("1500 ms timeout_ms budget"), "{text}");
@@ -232,7 +232,7 @@ fn runaway_fancy_replace_is_killed_and_server_survives() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-// 5. Runaway fancy-regex search-file-contents ---------------------------------
+// 5. Runaway fancy-regex fs-search --------------------------------------------
 #[test]
 fn runaway_fancy_search_is_killed_and_server_survives() {
     let dir = temp_dir("rust-fs-mcp-isolation-search");
@@ -241,7 +241,7 @@ fn runaway_fancy_search_is_killed_and_server_survives() {
     let watch = Stopwatch::start();
     let spawn_control = start_spawn_control();
     let response = server.call(
-        "search-file-contents",
+        "fs-search",
         json!({ "items": [{
             "path": dir.display().to_string(),
             "pattern": RUNAWAY_PATTERN,
@@ -251,7 +251,7 @@ fn runaway_fancy_search_is_killed_and_server_survives() {
         WAIT,
     );
     let lap = watch.stop();
-    let response = response.expect("no search-file-contents answer");
+    let response = response.expect("no fs-search answer");
     assert!(is_error(&response), "{response}");
     let text = batch_text(&response);
     assert!(text.contains("fancy-regex search stopped"), "{text}");
@@ -288,13 +288,13 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
 
     // 1. 프로세스 내 기준 결과 (스폰 미활성)
     assert!(!isolate::worker_available());
-    let search_local = dispatch_tool_call("search-file-contents", Some(fancy_search.clone()));
-    let replace_local = dispatch_tool_call("replace-pattern-in-files", Some(fancy_replace.clone()));
+    let search_local = dispatch_tool_call("fs-search", Some(fancy_search.clone()));
+    let replace_local = dispatch_tool_call("fs-replace", Some(fancy_replace.clone()));
     assert_eq!(status(&search_local), "success", "{search_local}");
     assert_eq!(status(&replace_local), "success", "{replace_local}");
     assert!(local_text(&search_local).contains("1:foobar foobaz"));
     assert!(local_text(&replace_local).contains("<한글>a"));
-    let many_local = dispatch_tool_call("replace-pattern-in-files", Some(many_replace.clone()));
+    let many_local = dispatch_tool_call("fs-replace", Some(many_replace.clone()));
     assert_eq!(status(&many_local), "success", "{many_local}");
     let many_written = std::fs::read_to_string(&many_file).unwrap();
     assert_eq!(many_written, "aab\n".repeat(MANY_LINES));
@@ -303,10 +303,10 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
     // 2. 서버 워커 결과 동일성
     let mut server = Server::start();
     let search_served = server
-        .call("search-file-contents", fancy_search.clone(), WAIT)
+        .call("fs-search", fancy_search.clone(), WAIT)
         .unwrap();
     let replace_served = server
-        .call("replace-pattern-in-files", fancy_replace.clone(), WAIT)
+        .call("fs-replace", fancy_replace.clone(), WAIT)
         .unwrap();
     for (served, local) in [
         (&search_served, &search_local),
@@ -323,9 +323,7 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
     }
     let mut applied = fancy_replace.clone();
     applied["items"][0]["dryRun"] = json!(false);
-    let written = server
-        .call("replace-pattern-in-files", applied, WAIT)
-        .unwrap();
+    let written = server.call("fs-replace", applied, WAIT).unwrap();
     assert!(!is_error(&written), "{written}");
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
@@ -339,24 +337,18 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
     ))));
     let before = isolate::spawn_count();
     for (tool, item) in [
+        ("fs-search", json!({ "path": root, "pattern": "foo" })),
         (
-            "search-file-contents",
-            json!({ "path": root, "pattern": "foo" }),
-        ),
-        (
-            "search-file-contents",
+            "fs-search",
             json!({ "path": root, "pattern": "(?=", "literal": true }),
         ),
+        ("fs-search", json!({ "path": root, "pattern": "foo(" })),
         (
-            "search-file-contents",
-            json!({ "path": root, "pattern": "foo(" }),
-        ),
-        (
-            "replace-pattern-in-files",
+            "fs-replace",
             json!({ "file_path": file_path, "pattern": r"(x)\d", "replacement": "$1", "dryRun": true }),
         ),
         (
-            "replace-pattern-in-files",
+            "fs-replace",
             json!({ "file_path": file_path, "pattern": "(?=", "replacement": "", "mode": "literal", "dryRun": true }),
         ),
     ] {
@@ -370,9 +362,9 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
         );
     }
     assert_eq!(isolate::spawn_count(), before);
-    let search_spawned = dispatch_tool_call("search-file-contents", Some(fancy_search.clone()));
+    let search_spawned = dispatch_tool_call("fs-search", Some(fancy_search.clone()));
     assert_eq!(isolate::spawn_count(), before + 1);
-    let replace_spawned = dispatch_tool_call("replace-pattern-in-files", Some(fancy_replace));
+    let replace_spawned = dispatch_tool_call("fs-replace", Some(fancy_replace));
     assert_eq!(isolate::spawn_count(), before + 2);
     assert_eq!(local_text(&search_spawned), local_text(&search_local));
     assert_eq!(local_text(&replace_spawned), local_text(&replace_local));
@@ -380,7 +372,7 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
 
     // 4. 응답 상한 초과 스팬 (출력 상한만 적용)
     let default_cap = isolate::set_reply_cap(SMALL_REPLY_CAP);
-    let many_spawned = dispatch_tool_call("replace-pattern-in-files", Some(many_replace));
+    let many_spawned = dispatch_tool_call("fs-replace", Some(many_replace));
     isolate::set_reply_cap(default_cap);
     assert_eq!(isolate::spawn_count(), before + 3);
     assert_eq!(status(&many_spawned), "success", "{many_spawned}");
@@ -406,7 +398,7 @@ fn fancy_results_match_in_process_and_only_fancy_items_spawn() {
     while isolate::count_standby_jobs() == served {
         assert!(Instant::now() < deadline, "no standby worker served a job");
         thread::sleep(Duration::from_millis(20));
-        let search_warm = dispatch_tool_call("search-file-contents", Some(fancy_search.clone()));
+        let search_warm = dispatch_tool_call("fs-search", Some(fancy_search.clone()));
         assert_eq!(local_text(&search_warm), local_text(&search_local));
         let item = "/structuredContent/data/structuredContent/results/0/data";
         let mut data = search_warm.pointer(item).cloned().unwrap_or_default();
@@ -506,11 +498,11 @@ fn crashed_worker_fails_the_item_and_server_survives() {
     let server_pid = server.child.id();
     for (tool, item) in [
         (
-            "search-file-contents",
+            "fs-search",
             json!({ "path": dir.display().to_string(), "pattern": RUNAWAY_PATTERN, "multiline": true, "timeout_ms": 600_000 }),
         ),
         (
-            "replace-pattern-in-files",
+            "fs-replace",
             json!({ "file_path": file.display().to_string(), "pattern": RUNAWAY_PATTERN, "replacement": "b", "timeout_ms": 600_000 }),
         ),
     ] {
@@ -618,15 +610,13 @@ fn standby_worker_serves_the_next_job_and_exits_with_the_server() {
     // 1. 첫 작업 뒤 예열 기동
     let early = list_workers(server_pid);
     assert!(early.is_empty(), "worker before the first job: {early:?}");
-    let first = server
-        .call("search-file-contents", search.clone(), WAIT)
-        .unwrap();
+    let first = server.call("fs-search", search.clone(), WAIT).unwrap();
     assert!(!is_error(&first), "{first}");
     assert!(batch_text(&first).contains("1:foobar foobaz"), "{first}");
     let standby = wait_standby(server_pid, None);
 
     // 2. 다음 작업의 예열 워커 인수
-    let second = server.call("search-file-contents", search, WAIT).unwrap();
+    let second = server.call("fs-search", search, WAIT).unwrap();
     assert_eq!(batch_text(&second), batch_text(&first));
     assert_eq!(item_data(&second), item_data(&first));
     assert_eq!(item_data(&second)["isolated"], json!(true), "{second}");
@@ -665,9 +655,7 @@ fn timed_out_standby_job_is_killed_and_the_next_job_works() {
     let server_pid = server.child.id();
 
     // 1. 예열 워커 준비
-    let first = server
-        .call("search-file-contents", search.clone(), WAIT)
-        .unwrap();
+    let first = server.call("fs-search", search.clone(), WAIT).unwrap();
     assert!(!is_error(&first), "{first}");
     let standby = wait_standby(server_pid, None);
 
@@ -675,7 +663,7 @@ fn timed_out_standby_job_is_killed_and_the_next_job_works() {
     let watch = Stopwatch::start();
     let spawn_control = start_spawn_control();
     let response = server.call(
-        "search-file-contents",
+        "fs-search",
         json!({ "items": [{
             "path": runaway.display().to_string(),
             "pattern": RUNAWAY_PATTERN,
@@ -685,7 +673,7 @@ fn timed_out_standby_job_is_killed_and_the_next_job_works() {
         WAIT,
     );
     let lap = watch.stop();
-    let response = response.expect("no search-file-contents answer");
+    let response = response.expect("no fs-search answer");
     assert!(is_error(&response), "{response}");
     let text = batch_text(&response);
     assert!(text.contains("fancy-regex search stopped"), "{text}");
@@ -693,7 +681,7 @@ fn timed_out_standby_job_is_killed_and_the_next_job_works() {
     assert!(!check_process_alive(standby), "standby {standby} survived");
 
     // 3. 다음 작업 정상
-    let third = server.call("search-file-contents", search, WAIT).unwrap();
+    let third = server.call("fs-search", search, WAIT).unwrap();
     assert_eq!(batch_text(&third), batch_text(&first));
     assert_eq!(item_data(&third), item_data(&first));
     server.assert_responsive();

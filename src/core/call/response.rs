@@ -187,11 +187,11 @@ fn build_envelope(tool_name: &str, result: RawResult, duration: Duration) -> Val
 // client MCP output-token cap and being dumped to a file the agent then cannot search. The client
 // cap is Claude Code's 25,000-token MAX_MCP_OUTPUT_TOKENS. Token density varies by content: ASCII
 // JSON runs ~2.4 bytes/token, but markdown/URL-heavy web bodies run ~1.4 bytes/token, so a
-// 34,932-byte fetch-page-text result was rejected while the old 52,000-byte budget (calibrated on ASCII)
+// 34,932-byte web-fetch result was rejected while the old 52,000-byte budget (calibrated on ASCII)
 // let it through. 30,000 bytes stays under 25,000 tokens even at the observed ~1.4 bytes/token.
 pub(crate) const MAX_STANDARD_BYTES: usize = 30_000;
 // Guard: keep the budget below the smallest result size observed to breach the client cap
-// (a 34,932-byte fetch-page-text result), leaving headroom for the display text and _meta wrapper.
+// (a 34,932-byte web-fetch result), leaving headroom for the display text and _meta wrapper.
 const _: () = assert!(MAX_STANDARD_BYTES < 34_000);
 // lossless가 비면 생략하는 results 필드
 const EMPTY_ROWS_BYTES: usize = 16;
@@ -311,36 +311,30 @@ pub(crate) enum TruncateScope<'a> {
     Item(&'a str),
 }
 const TOOL_HINTS: &[(&str, &str)] = &[
-    ("read-whole-files", "pass offset/length to read the rest"),
+    ("fs-read", "pass offset/length to read the rest"),
     (
-        "read-file-lines",
+        "fs-lines",
         "continue with a later start_line or a smaller line_count",
     ),
     (
-        "search-file-contents",
+        "fs-search",
         "narrow with filePattern, a deeper path, or a lower maxResults",
     ),
     (
-        "show-git-diff",
+        "git-diff",
         "scope with paths[], or start with stat:true or nameOnly:true",
     ),
+    ("git-show", "use stat:true, filePath, or fewer objects"),
+    ("git-status", "pass includeUntracked:false"),
     (
-        "show-git-revision",
-        "use stat:true, filePath, or fewer objects",
-    ),
-    ("show-git-status", "pass includeUntracked:false"),
-    (
-        "show-folder-tree",
+        "fs-tree",
         "lower depth, set maxEntries, or list a subdirectory",
     ),
     (
-        "fetch-page-text",
+        "web-fetch",
         "pass offset/maxChars to page the rendered text",
     ),
-    (
-        "convert-html-to-text",
-        "use dump:readability or fewer items",
-    ),
+    ("web-extract", "use dump:readability or fewer items"),
 ];
 fn truncation_hint(tool: &str) -> &'static str {
     TOOL_HINTS.iter().find(|(name, _)| *name == tool).map_or(
@@ -584,8 +578,8 @@ fn truncate_texts(
         CompressMode::Lossless => 1,
     };
     let notice_bytes = match scope {
-        TruncateScope::Item("read-whole-files" | "fetch-page-text") => OFFSET_NOTICE_BYTES,
-        TruncateScope::Item("read-file-lines") => LINE_NOTICE_BYTES,
+        TruncateScope::Item("fs-read" | "web-fetch") => OFFSET_NOTICE_BYTES,
+        TruncateScope::Item("fs-lines") => LINE_NOTICE_BYTES,
         _ => NOTICE_BASE_BYTES + hint.len(),
     };
     let mut sizes: Vec<usize> = content
@@ -651,20 +645,18 @@ fn continuation_cursor(
     (read_offset, first_line): (u64, Option<u64>),
 ) -> Option<String> {
     match tool {
-        "read-whole-files" | "fetch-page-text" => {
+        "fs-read" | "web-fetch" => {
             // 경로·URL 헤더 제외
             let header_end = kept.find('\n')? + 1;
             let body = &kept[header_end..];
             let offset = read_offset + body.chars().count() as u64;
-            let line = first_line
-                .filter(|_| tool == "read-whole-files")
-                .map(|first| {
-                    let passed = memchr::memchr_iter(b'\n', body.as_bytes()).count() as u64;
-                    format!(" or start_line={}", first + passed)
-                });
+            let line = first_line.filter(|_| tool == "fs-read").map(|first| {
+                let passed = memchr::memchr_iter(b'\n', body.as_bytes()).count() as u64;
+                format!(" or start_line={}", first + passed)
+            });
             Some(format!("offset={offset}{}", line.unwrap_or_default()))
         }
-        "read-file-lines" => {
+        "fs-lines" => {
             let whole = kept.ends_with('\n');
             let mut lines = kept.trim_end_matches('\n').rsplit('\n');
             let line_number = |line: &str| {
@@ -675,7 +667,7 @@ fn continuation_cursor(
                 Some(number) if whole => Some(format!("start_line={}", number + 1)),
                 // 잘린 줄은 같은 줄부터 다시 읽도록 안내
                 Some(number) => Some(format!(
-                    "start_line={number} (line {number} was cut; read it with read-whole-files offset/length)"
+                    "start_line={number} (line {number} was cut; read it with fs-read offset/length)"
                 )),
                 None => Some(format!("start_line={}", line_number(lines.next()?)? + 1)),
             }
@@ -803,11 +795,11 @@ const META_ECHO_KEYS: &[&str] = &[
 const META_FLAG_KEYS: &[&str] = &["truncated", "limitReached", "timedOut", "readonly"];
 // 도구 본문에 이미 있는 필드
 const META_TEXT_KEYS: &[(&str, &[&str])] = &[
-    ("read-file-lines", &["returned"]),
-    ("replace-pattern-in-files", &["replacements", "dryRun"]),
-    ("list-processes", &["processes"]),
+    ("fs-lines", &["returned"]),
+    ("fs-replace", &["replacements", "dryRun"]),
+    ("os-processes", &["processes"]),
     (
-        "get-path-info",
+        "fs-info",
         &[
             "path",
             "len",
@@ -825,9 +817,9 @@ const META_TEXT_KEYS: &[(&str, &[&str])] = &[
 ];
 // dryRun 첫 줄에만 있는 필드 (실제 편집의 배치 본문은 경로뿐)
 const META_PREVIEW_KEYS: &[(&str, &[&str])] = &[
-    ("replace-text-block", &["replacements", "dryRun"]),
+    ("fs-edit", &["replacements", "dryRun"]),
     (
-        "edit-lines-by-number",
+        "fs-edit-lines",
         &["action", "start_line", "end_line", "dryRun"],
     ),
 ];
@@ -1085,7 +1077,7 @@ mod tests {
         let controls: String = (0u8..=127).map(char::from).collect();
         let payload = format!("{controls}한글🙂\r\t").repeat(500);
         let response = normalize_tool_result(
-            "read-whole-files",
+            "fs-read",
             RawResult::structured(payload, json!({ "bytes": 1 })),
             Duration::ZERO,
         );
@@ -1102,7 +1094,7 @@ mod tests {
         // 이스케이프 과다 본문 0바이트 회귀
         let payload = "let path = \"C:\\\\dir\\\\file\";\n".repeat(8_000);
         let response = normalize_tool_result(
-            "read-whole-files",
+            "fs-read",
             RawResult::structured(payload, json!({ "bytes": 1 })),
             Duration::ZERO,
         );
@@ -1139,7 +1131,7 @@ mod tests {
     fn item_scope_reports_exact_continuation_cursor() {
         let body = format!("C:/tmp/a.txt:\n{}", "abcdefghi\n".repeat(5_000));
         let mut raw = RawResult::structured(body, json!({ "path": "C:/tmp/a.txt", "offset": 100 }));
-        let scope = TruncateScope::Item("read-whole-files");
+        let scope = TruncateScope::Item("fs-read");
         enforce_payload_budget(&mut raw, 10_000, 1, CompressMode::Off, scope);
         let text = raw.content[0]["text"].as_str().unwrap();
         let kept_chars = text
@@ -1168,7 +1160,7 @@ mod tests {
             10_000,
             1,
             CompressMode::Off,
-            TruncateScope::Item("read-file-lines"),
+            TruncateScope::Item("fs-lines"),
         );
         let text = ranged.content[0]["text"].as_str().unwrap();
         let last = text
@@ -1196,7 +1188,7 @@ mod tests {
             10_000,
             1,
             CompressMode::Off,
-            TruncateScope::Item("read-file-lines"),
+            TruncateScope::Item("fs-lines"),
         );
         let text = cut.content[0]["text"].as_str().unwrap();
         assert!(
@@ -1210,7 +1202,7 @@ mod tests {
         let next = |structured: Value| {
             let body = format!("C:/a.txt:\n{}", "abcdefghi\n".repeat(5_000));
             let mut read = RawResult::structured(body, structured);
-            let scope = TruncateScope::Item("read-whole-files");
+            let scope = TruncateScope::Item("fs-read");
             enforce_payload_budget(&mut read, 10_000, 1, CompressMode::Lossless, scope);
             let text = read.content[0]["text"].as_str().unwrap();
             let (kept, notice) = text.split_once("\n[truncated: ").unwrap();
@@ -1300,16 +1292,16 @@ mod tests {
     }
     #[test]
     fn lossless_envelope_sends_plain_text_without_structured_content() {
-        let body = "read-whole-files: 1/1 succeeded\n\n- [1] OK\nC:\\tmp\\a.txt:\nline \"one\"\r\n";
+        let body = "fs-read: 1/1 succeeded\n\n- [1] OK\nC:\\tmp\\a.txt:\nline \"one\"\r\n";
         let structured = json!({
           "failedCount": 0,
           "results": [{ "data": { "backend": "native-rust", "bytes": 12, "path": "C:\\tmp\\a.txt" }, "index": 1, "ok": true }],
           "succeededCount": 1,
-          "toolName": "read-whole-files",
+          "toolName": "fs-read",
           "totalCount": 1
         });
         let result = build_text_envelope(
-            "read-whole-files",
+            "fs-read",
             RawResult::structured(body, structured),
             Duration::from_millis(3),
         );
@@ -1327,7 +1319,7 @@ mod tests {
     fn lossless_envelope_omits_meta_line_when_text_covers_it() {
         let structured = json!({ "results": [{ "data": { "backend": "native-grep", "path": "C:/x" }, "index": 1, "ok": true }], "totalCount": 1 });
         let result = build_text_envelope(
-            "show-folder-tree",
+            "fs-tree",
             RawResult::structured("C:/x:\na.txt", structured),
             Duration::ZERO,
         );
@@ -1337,7 +1329,7 @@ mod tests {
     fn lossless_envelope_keeps_item_positions_and_errors() {
         let structured = json!({ "results": [{ "data": { "path": "C:/a" }, "index": 1, "ok": true }, { "data": { "returned": 3 }, "index": 2, "ok": true }] });
         let result = build_text_envelope(
-            "read-whole-files",
+            "fs-read",
             RawResult::structured("C:/a:\nx", structured),
             Duration::ZERO,
         );
@@ -1359,8 +1351,8 @@ mod tests {
             let body = format!("C:/a:\n{}", "7: some text\n".repeat(400));
             let read = json!({ "path": "C:/a", "returned": 400 });
             let mut window = RawResult::structured(body, read);
-            let scope = TruncateScope::Item("read-file-lines");
-            drop_text_fields("read-file-lines", &mut window, CompressMode::Lossless);
+            let scope = TruncateScope::Item("fs-lines");
+            drop_text_fields("fs-lines", &mut window, CompressMode::Lossless);
             enforce_payload_budget(&mut window, budget, 1, CompressMode::Lossless, scope);
             let sent = content_bytes(&window, 1, CompressMode::Lossless, budget)
                 + structured_bytes(&window, budget, CompressMode::Lossless);
@@ -1378,26 +1370,23 @@ mod tests {
             summarize_structured(&result.structured.unwrap(), "C:/a")
         };
         let stat = json!({ "path": "C:/a", "isFile": true, "len": 5, "readonly": false, "created": 7, "sha256": "ab" });
-        assert_eq!(line("get-path-info", stat).unwrap(), "{\"created\":7}");
+        assert_eq!(line("fs-info", stat).unwrap(), "{\"created\":7}");
         let rows = json!({ "count": 300, "truncated": true, "processes": [{ "pid": 4 }] });
         assert_eq!(
-            line("list-processes", rows).unwrap(),
+            line("os-processes", rows).unwrap(),
             "{\"count\":300,\"truncated\":true}"
         );
         // 실제 편집의 횟수는 배치 본문에 없어 유지
         let edit = json!({ "file_path": "C:/a", "replacements": 2, "bytes": 9 });
         assert_eq!(
-            line("replace-text-block", edit.clone()).unwrap(),
+            line("fs-edit", edit.clone()).unwrap(),
             "{\"bytes\":9,\"replacements\":2}"
         );
-        assert_eq!(
-            line("replace-pattern-in-files", edit).unwrap(),
-            "{\"bytes\":9}"
-        );
+        assert_eq!(line("fs-replace", edit).unwrap(), "{\"bytes\":9}");
         // 다른 도구의 같은 이름 필드와 데이터의 false 는 유지
         let other = json!({ "returned": 3, "len": 5, "enabled": false, "timedOut": false });
         assert_eq!(
-            line("search-file-contents", other).unwrap(),
+            line("fs-search", other).unwrap(),
             "{\"enabled\":false,\"len\":5,\"returned\":3}"
         );
     }
@@ -1409,17 +1398,17 @@ mod tests {
             is_error: false,
             meta: Map::new(),
         };
-        let result = build_text_envelope("read-whole-files", raw, Duration::ZERO);
+        let result = build_text_envelope("fs-read", raw, Duration::ZERO);
         assert_eq!(result["content"][0]["text"], "[meta] {\"bytes\":3}");
         assert_eq!(result["content"][1]["type"], "image");
     }
     #[test]
     fn display_text_has_no_ansi_escape_codes() {
         let standard = json!({ "data": { "structuredContent": { "totalCount": 5 } } });
-        let display = create_display_text("read-whole-files", "success", &standard, 1, true);
+        let display = create_display_text("fs-read", "success", &standard, 1, true);
         assert_eq!(
             display,
-            "-----------------------------------\n• tool = read-whole-files\n• items = 5\n• status = success\n• truncated = true\n• duration = 0.001 sec\n-----------------------------------"
+            "-----------------------------------\n• tool = fs-read\n• items = 5\n• status = success\n• truncated = true\n• duration = 0.001 sec\n-----------------------------------"
         );
         assert!(!display.contains('\u{1b}'));
     }
@@ -1438,7 +1427,7 @@ mod tests {
     #[test]
     fn output_budget_truncates_oversized_text() {
         let mut raw = RawResult::structured("x".repeat(50_000), json!({ "totalCount": 1 }));
-        enforce_output_budget("read-whole-files", &mut raw, 10_000, CompressMode::Off);
+        enforce_output_budget("fs-read", &mut raw, 10_000, CompressMode::Off);
         let text = raw.content[0]["text"].as_str().unwrap();
         assert!(text.len() < 10_000, "{}", text.len());
         assert!(text.contains("[truncated: kept"));
@@ -1448,7 +1437,7 @@ mod tests {
     fn a_cut_body_turns_the_truncated_field_on_within_the_budget() {
         let listing = |fields: Value, budget: usize, mode: CompressMode| {
             let mut reply = RawResult::structured("C:/a/b.txt\n".repeat(300), fields);
-            let scope = TruncateScope::Item("show-folder-tree");
+            let scope = TruncateScope::Item("fs-tree");
             enforce_payload_budget(&mut reply, budget, 1, mode, scope);
             let sent = content_bytes(&reply, 1, mode, budget) + structured_bytes(&reply, 0, mode);
             assert!(sent <= budget, "{sent} > {budget} {mode:?}");
@@ -1477,27 +1466,22 @@ mod tests {
             ("가".repeat(11_000), lossless, false),
         ] {
             let args = json!({ "path": ":memory:", "sql": "SELECT ? AS a", "params": [cell] });
-            let reply = crate::tools::sqlite::handle_run_sqlite_sql(&args);
-            let sent = probe_sent_reply("run-sqlite-sql", reply, mode);
+            let reply = crate::tools::sqlite::handle_db_sqlite(&args);
+            let sent = probe_sent_reply("db-sqlite", reply, mode);
             assert_eq!(sent, [is_cut; 2], "{} {mode:?}", cell.len());
         }
     }
     #[test]
     fn output_budget_keeps_small_results_byte_identical() {
         let mut raw = RawResult::structured("small body", json!({ "totalCount": 1 }));
-        enforce_output_budget(
-            "read-whole-files",
-            &mut raw,
-            MAX_STANDARD_BYTES,
-            CompressMode::Off,
-        );
+        enforce_output_budget("fs-read", &mut raw, MAX_STANDARD_BYTES, CompressMode::Off);
         assert_eq!(raw.content[0]["text"], "small body");
         assert!(!raw.meta.contains_key("outputTruncated"));
     }
     #[test]
     fn output_budget_counts_error_text_copies() {
         let mut raw = RawResult::error("e".repeat(30_000));
-        enforce_output_budget("read-whole-files", &mut raw, 10_000, CompressMode::Off);
+        enforce_output_budget("fs-read", &mut raw, 10_000, CompressMode::Off);
         let text = raw.content[0]["text"].as_str().unwrap().to_string();
         assert!(text.contains("[truncated: kept"));
         let envelope = build_envelope("x", raw, Duration::from_millis(1));
@@ -1507,15 +1491,10 @@ mod tests {
     #[test]
     fn lossless_error_keeps_single_text_copy() {
         let mut lossless = RawResult::error("e".repeat(8_000));
-        enforce_output_budget(
-            "commit-git-staged",
-            &mut lossless,
-            9_000,
-            CompressMode::Lossless,
-        );
+        enforce_output_budget("git-commit", &mut lossless, 9_000, CompressMode::Lossless);
         assert!(!lossless.meta.contains_key("outputTruncated"));
         let mut off = RawResult::error("e".repeat(8_000));
-        enforce_output_budget("commit-git-staged", &mut off, 9_000, CompressMode::Off);
+        enforce_output_budget("git-commit", &mut off, 9_000, CompressMode::Off);
         assert_eq!(off.meta["outputTruncated"], Value::Bool(true));
     }
     #[test]
@@ -1525,7 +1504,7 @@ mod tests {
       .collect();
         let mut raw =
             RawResult::structured("list", json!({ "results": results, "totalCount": 500 }));
-        enforce_output_budget("read-whole-files", &mut raw, 8_000, CompressMode::Off);
+        enforce_output_budget("fs-read", &mut raw, 8_000, CompressMode::Off);
         let structured = raw.structured.as_ref().unwrap();
         let kept = structured["results"].as_array().unwrap().len() as u64;
         let dropped = structured["resultsDropped"].as_u64().unwrap();
@@ -1538,7 +1517,7 @@ mod tests {
             let body = "body line\n".repeat(500);
             let mut raw =
                 RawResult::structured(body.clone(), json!({ "note": "n".repeat(50_000) }));
-            enforce_output_budget("show-git-status", &mut raw, 10_000, mode);
+            enforce_output_budget("git-status", &mut raw, 10_000, mode);
             assert_eq!(raw.content[0]["text"], body);
             assert_eq!(raw.structured.unwrap()["structuredTruncated"], true);
             assert_eq!(raw.meta["outputTruncated"], true);
@@ -1554,14 +1533,14 @@ mod tests {
             is_error: false,
             meta: Map::new(),
         };
-        enforce_output_budget("read-whole-files", &mut raw, 10_000, CompressMode::Off);
+        enforce_output_budget("fs-read", &mut raw, 10_000, CompressMode::Off);
         assert_eq!(raw.content[0]["data"].as_str().unwrap().len(), 200_000);
         assert!(!raw.meta.contains_key("outputTruncated"));
     }
     #[test]
     fn normalize_tool_result_truncates_oversized_bodies_under_budget() {
         let raw = RawResult::structured("y".repeat(400_000), json!({ "totalCount": 1 }));
-        let result = normalize_tool_result("read-whole-files", raw, Duration::from_millis(1));
+        let result = normalize_tool_result("fs-read", raw, Duration::from_millis(1));
         let standard = serde_json::to_string(&result["structuredContent"]).unwrap();
         assert!(standard.len() <= max_output_bytes(), "{}", standard.len());
         assert!(standard.contains("[truncated: kept"));
@@ -1588,7 +1567,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let text_path = dir.join("a.txt");
         std::fs::write(&text_path, "hello\n").unwrap();
-        // 4x4 RGBA PNG 시그니처·IHDR·IEND 바이트 (read-whole-files는 확장자로 이미지 판정)
+        // 4x4 RGBA PNG 시그니처·IHDR·IEND 바이트 (fs-read는 확장자로 이미지 판정)
         let png: Vec<u8> = vec![
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x06, 0x00, 0x00,
@@ -1597,10 +1576,10 @@ mod tests {
         ];
         let image_path = dir.join("b.png");
         std::fs::write(&image_path, &png).unwrap();
-        let batch = crate::tools::fs::handle_read_whole_files(&json!({
+        let batch = crate::tools::fs::handle_fs_read(&json!({
             "paths": [text_path.display().to_string(), image_path.display().to_string()]
         }));
-        let envelope = build_envelope("read-whole-files", batch, Duration::ZERO);
+        let envelope = build_envelope("fs-read", batch, Duration::ZERO);
         let content = envelope["content"].as_array().unwrap();
         assert_eq!(content.len(), 2, "{envelope}");
         assert_eq!(content[1]["type"], "image");

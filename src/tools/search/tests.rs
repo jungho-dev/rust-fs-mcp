@@ -1,7 +1,7 @@
 //! tests.rs
 //! tools::search::tests
 //!
-//! End-to-end search-file-contents handler tests over temp trees outside target/.
+//! End-to-end fs-search handler tests over temp trees outside target/.
 //!
 
 use super::*;
@@ -56,18 +56,17 @@ fn search_mode(path: &std::path::Path, pattern: &str, options: Value) -> (String
 
 #[test]
 fn missing_pattern_is_error() {
-    let result = handle_search_file_contents(&json!({ "items": [{ "path": "." }] }));
+    let result = handle_fs_search(&json!({ "items": [{ "path": "." }] }));
     assert!(result.is_error);
 }
 
 #[test]
 fn line_range_args_get_targeted_hint() {
-    let result = handle_search_file_contents(
-        &json!({ "items": [{ "path": ".", "start_line": 3, "line_count": 2 }] }),
-    );
+    let result =
+        handle_fs_search(&json!({ "items": [{ "path": ".", "start_line": 3, "line_count": 2 }] }));
     assert!(result.is_error);
     let text = result.content[0]["text"].as_str().unwrap_or_default();
-    assert!(text.contains("read-file-lines"), "{text}");
+    assert!(text.contains("fs-lines"), "{text}");
 }
 
 #[test]
@@ -76,7 +75,7 @@ fn invalid_regex_falls_back_to_literal() {
     let dir = temp_dir("rust-fs-mcp-litfb");
     std::fs::write(dir.join("sample.txt"), "call sendCancel( now\n").unwrap();
 
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "sendCancel(" }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -111,7 +110,7 @@ fn groups_lines_under_file_headings_with_context() {
 
     // 2. 파일 하나는 헤딩 없이, 항목 줄이 파일 이름
     let path = file.display().to_string();
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": path, "pattern": "needle", "contextLines": 1 }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -143,7 +142,7 @@ fn default_excludes_skip_heavy_dirs() {
     std::fs::write(dir.join("target").join("out.txt"), "needle\n").unwrap();
     std::fs::write(dir.join("src").join("app.js"), "needle\n").unwrap();
 
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle" }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -153,7 +152,7 @@ fn default_excludes_skip_heavy_dirs() {
     assert!(!text.contains("out.txt"), "{text}");
 
     // noDefaultExcludes:true 면 산출물 디렉터리도 검색된다.
-    let all = handle_search_file_contents(&json!({
+    let all = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "noDefaultExcludes": true }]
     }));
     let text = all.content[0]["text"].as_str().unwrap_or_default();
@@ -170,7 +169,7 @@ fn max_results_caps_match_and_context_lines() {
         .collect();
     std::fs::write(dir.join("many.txt"), body).unwrap();
 
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "maxResults": 5, "contextLines": 0 }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -337,7 +336,7 @@ fn single_file_root_searches_that_file() {
     let file = dir.join("only.rs");
     std::fs::write(&file, "fn needle_here() {}\n").unwrap();
 
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": file.display().to_string(), "pattern": "needle_here" }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -353,7 +352,7 @@ fn file_pattern_narrows_targets() {
     std::fs::write(dir.join("a.rs"), "needle\n").unwrap();
     std::fs::write(dir.join("b.js"), "needle\n").unwrap();
 
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "filePattern": "*.rs" }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -374,7 +373,7 @@ fn lookaround_and_backreferences_match_via_fancy_engine() {
     .unwrap();
 
     // lookbehind: "foo "가 앞선 "bar"만 매치되고 접두 텍스트는 결과에 실리지 않는다.
-    let look = handle_search_file_contents(&json!({
+    let look = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "(?<=foo )bar", "contextLines": 0 }]
     }));
     assert!(!look.is_error, "{look:?}");
@@ -384,7 +383,7 @@ fn lookaround_and_backreferences_match_via_fancy_engine() {
     assert!(first_backend(&look).contains("fancy"), "{look:?}");
 
     // 부정형 lookbehind: "foo "가 앞서지 '않는' "bar"만 매치.
-    let neg = handle_search_file_contents(&json!({
+    let neg = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "(?<!foo )bar", "contextLines": 0 }]
     }));
     assert!(!neg.is_error, "{neg:?}");
@@ -393,7 +392,7 @@ fn lookaround_and_backreferences_match_via_fancy_engine() {
     assert!(!text.contains("1:foo bar"), "{text}");
 
     // backreference: 같은 단어가 반복된 줄만 매치.
-    let backref = handle_search_file_contents(&json!({
+    let backref = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": r"\b(\w+) \1\b", "contextLines": 0 }]
     }));
     assert!(!backref.is_error, "{backref:?}");
@@ -410,7 +409,7 @@ fn explicit_literal_matches_fixed_string_only() {
     // "foo.bar"는 유효한 regex이기도 해서 자동 폴백이 없다: literal:true만이 정확한 계약.
     std::fs::write(dir.join("a.txt"), "foo.bar\nfooXbar\n").unwrap();
 
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "foo.bar", "literal": true, "contextLines": 0 }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -431,7 +430,7 @@ fn word_match_bounds_ascii_and_korean_words() {
     )
     .unwrap();
 
-    let ascii = handle_search_file_contents(&json!({
+    let ascii = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "cat", "wordMatch": true, "contextLines": 0 }]
     }));
     assert!(!ascii.is_error, "{ascii:?}");
@@ -440,7 +439,7 @@ fn word_match_bounds_ascii_and_korean_words() {
     assert!(!text.contains("concatenate"), "{text}");
 
     // Rust regex의 \b는 Unicode-aware: 완성형 음절 경계도 단어 경계로 성립한다.
-    let korean = handle_search_file_contents(&json!({
+    let korean = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "가나", "wordMatch": true, "contextLines": 0 }]
     }));
     assert!(!korean.is_error, "{korean:?}");
@@ -461,14 +460,14 @@ fn multiline_lets_patterns_span_lines() {
     .unwrap();
 
     // 기본(라인 지향)에서는 `.`이 개행을 매치하지 않아 줄 경계를 넘는 매치가 없다.
-    let single = handle_search_file_contents(&json!({
+    let single = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": r"fn demo\(.*?\) -> bool", "contextLines": 0 }]
     }));
     assert!(!single.is_error, "{single:?}");
     let text = single.content[0]["text"].as_str().unwrap_or_default();
     assert!(!text.contains("fn demo"), "{text}");
 
-    let multi = handle_search_file_contents(&json!({
+    let multi = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": r"fn demo\(.*?\) -> bool", "multiline": true, "contextLines": 0 }]
     }));
     assert!(!multi.is_error, "{multi:?}");
@@ -487,10 +486,7 @@ fn missing_root_names_the_nearest_entries() {
     std::fs::create_dir_all(dir.join("render-tools")).unwrap();
     let missing = dir.join("render-tool").display().to_string();
     let item = json!({ "items": [{ "path": missing, "pattern": "x" }] });
-    for result in [
-        handle_search_file_contents(&item),
-        handle_find_paths_by_attributes(&item),
-    ] {
+    for result in [handle_fs_search(&item), handle_fs_find(&item)] {
         let text = result.content[0]["text"].as_str().unwrap_or_default();
         assert!(
             text.contains(&format!("Path does not exist: {missing}; nearest existing"))
@@ -504,7 +500,7 @@ fn missing_root_names_the_nearest_entries() {
 #[test]
 fn missing_root_is_an_error_not_zero_matches() {
     let missing = std::env::temp_dir().join("rust-fs-mcp-definitely-missing-root");
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": missing.display().to_string(), "pattern": "x" }]
     }));
     assert!(result.is_error, "{result:?}");
@@ -526,14 +522,14 @@ fn gitignore_is_respected_inside_a_repo_by_default() {
     std::fs::write(dir.join("dist").join("bundle.js"), "needle\n").unwrap();
     std::fs::write(dir.join("app.js"), "needle\n").unwrap();
 
-    let default = handle_search_file_contents(&json!({
+    let default = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     let text = default.content[0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("app.js"), "{text}");
     assert!(!text.contains("bundle.js"), "{text}");
 
-    let all = handle_search_file_contents(&json!({
+    let all = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0, "respectGitignore": false }]
     }));
     let text = all.content[0]["text"].as_str().unwrap_or_default();
@@ -552,7 +548,7 @@ fn long_lines_are_clipped_around_the_match() {
     .unwrap();
     std::fs::write(dir.join("z.js"), "needle tail\n").unwrap();
 
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -575,7 +571,7 @@ fn smart_case_applies_only_without_explicit_ignore_case() {
         if let Some(flag) = ignore_case {
             item["ignoreCase"] = json!(flag);
         }
-        let result = handle_search_file_contents(&json!({ "items": [item] }));
+        let result = handle_fs_search(&json!({ "items": [item] }));
         result.content[0]["text"]
             .as_str()
             .unwrap_or_default()
@@ -629,7 +625,7 @@ fn output_budget_stops_collection_and_flags_limit_reached() {
         .collect();
     std::fs::write(dir.join("many.txt"), body).unwrap();
 
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     assert!(!result.is_error, "{result:?}");
@@ -656,7 +652,7 @@ fn max_results_cut_reports_the_total_and_fits_the_advice() {
     let file = dir.join("server.log");
     std::fs::write(&file, "ERROR a\n".repeat(13)).unwrap();
     for path in [&file, &dir] {
-        let result = handle_search_file_contents(&json!({
+        let result = handle_fs_search(&json!({
             "items": [{ "path": path.display().to_string(), "pattern": "ERROR", "maxResults": 5 }]
         }));
         let data = &result.structured.as_ref().unwrap()["results"][0]["data"];
@@ -700,11 +696,11 @@ fn search_text(item: Value) -> String {
 fn zero_max_results_is_refused_like_path_find() {
     for (tool, item) in [
         (
-            "search-file-contents",
+            "fs-search",
             json!({ "path": ".", "pattern": "needle", "maxResults": 0 }),
         ),
         (
-            "find-paths-by-attributes",
+            "fs-find",
             json!({ "path": ".", "glob": "*.rs", "maxResults": 0 }),
         ),
     ] {
@@ -802,7 +798,7 @@ fn results_are_sorted_by_path() {
     for name in ["c.txt", "a.txt", "b.txt"] {
         std::fs::write(dir.join(name), "needle\n").unwrap();
     }
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     let text = result.content[0]["text"].as_str().unwrap_or_default();
@@ -827,13 +823,13 @@ fn euc_kr_files_are_searchable_and_readable() {
     )
     .unwrap();
 
-    let ascii = handle_search_file_contents(&json!({
+    let ascii = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "needle", "contextLines": 0 }]
     }));
     let text = ascii.content[0]["text"].as_str().unwrap_or_default();
     assert!(text.contains("1:한글 needle"), "{text}");
 
-    let korean = handle_search_file_contents(&json!({
+    let korean = handle_fs_search(&json!({
         "items": [{ "path": dir.display().to_string(), "pattern": "한글", "contextLines": 0, "encoding": "euc-kr" }]
     }));
     assert!(!korean.is_error, "{korean:?}");
@@ -845,7 +841,7 @@ fn euc_kr_files_are_searchable_and_readable() {
 
 // 공개 dispatch 경유 단일 항목 검색
 fn dispatch_search(item: Value) -> Value {
-    crate::tools::dispatch_tool_call("search-file-contents", Some(json!({ "items": [item] })))
+    crate::tools::dispatch_tool_call("fs-search", Some(json!({ "items": [item] })))
 }
 fn dispatch_status(response: &Value) -> &str {
     response["_meta"]["fsMcpResult"]["status"]
@@ -1412,7 +1408,7 @@ fn file_root_output_equals_directory_walk_output() {
     assert!(matched >= 15, "{matched}");
 
     // 파일 루트에서도 filePattern 검증 유지
-    let invalid = handle_search_file_contents(&json!({ "items": [{
+    let invalid = handle_fs_search(&json!({ "items": [{
         "path": dir.join("plain.txt").display().to_string(),
         "pattern": "needle",
         "filePattern": "{"
@@ -1447,7 +1443,7 @@ fn default_excludes_skip_only_directories_by_exact_name() {
         item["path"] = json!(root.display().to_string());
         item["pattern"] = json!("needle");
         item["contextLines"] = json!(0);
-        let result = handle_search_file_contents(&json!({ "items": [item] }));
+        let result = handle_fs_search(&json!({ "items": [item] }));
         assert!(!result.is_error, "{result:?}");
         let text = result.content[0]["text"].as_str().unwrap_or_default();
         [
@@ -2295,7 +2291,7 @@ fn batch_items_share_the_budget_and_report_totals() {
             "contextLines": 0
         })
     };
-    let result = handle_search_file_contents(&json!({
+    let result = handle_fs_search(&json!({
         "items": [item("big.txt"), item("small.txt"), item("big.txt")]
     }));
     let text = result.content[0]["text"].as_str().unwrap_or_default();

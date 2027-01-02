@@ -15,8 +15,8 @@
     - For the build, its `[env]` section sets `CC`, `CXX`, `CMAKE_GENERATOR=Ninja`, `BORING_BSSL_RUST_CPPLIB=c++`, `LIBCLANG_PATH`, `LIBSQLITE3_FLAGS`, and, for the `x86_64_pc_windows_gnullvm` target, `CC_*`, `CXX_*`, `AR_*`, and `BINDGEN_EXTRA_CLANG_ARGS_*`; an environment variable of the same name wins over each of them.
 3. **Runtime**
     - `git` on PATH, only for the git tools.
-    - The optional `ast-grep` CLI on PATH, only for `replace-pattern-in-files` `mode: "ast"`.
-    - The optional `pdftotext` program, only for PDF text in `read-whole-files`, `fetch-page-text`, and `search-web` `fetchTop`, and the optional `magick` program, only for converting and downscaling images in `read-whole-files`; set `RUST_FS_MCP_PDFTOTEXT` or `RUST_FS_MCP_MAGICK` to an absolute path, or leave them on PATH.
+    - The optional `ast-grep` CLI on PATH, only for `fs-replace` `mode: "ast"`.
+    - The optional `pdftotext` program, only for PDF text in `fs-read`, `web-fetch`, and `web-search` `fetchTop`, and the optional `magick` program, only for converting and downscaling images in `fs-read`; set `RUST_FS_MCP_PDFTOTEXT` or `RUST_FS_MCP_MAGICK` to an absolute path, or leave them on PATH.
     - Every external program runs without a shell, with each path passed as one argv item.
 
 ### 2. Host Build
@@ -43,7 +43,7 @@ cargo build --release --target aarch64-apple-darwin
 ### 4. Cargo Install
 
 1. **SQLite math functions**
-    - Set `LIBSQLITE3_FLAGS=SQLITE_ENABLE_MATH_FUNCTIONS` in the environment for that build when you want SQLite math functions such as `sqrt()`; `cargo install` does not read this repository's `.cargo/config.toml`, so without the variable `run-sqlite-sql` has none. The release archives include them.
+    - Set `LIBSQLITE3_FLAGS=SQLITE_ENABLE_MATH_FUNCTIONS` in the environment for that build when you want SQLite math functions such as `sqrt()`; `cargo install` does not read this repository's `.cargo/config.toml`, so without the variable `db-sqlite` has none. The release archives include them.
 
 ---
 
@@ -71,15 +71,15 @@ cargo test --locked
 
 1. **Test coverage**
     - Unit tests cover core behavior inside each module.
-    - `tests/tool_matrix.rs` calls all always-listed catalog tools through dispatch (26, plus `list-processes` on Windows), so the catalog and the dispatcher stay aligned, and checks that `query-mysql-readonly` and `run-redis-command` without their config.toml sections return enable-guidance errors.
+    - `tests/tool_matrix.rs` calls all always-listed catalog tools through dispatch (26, plus `os-processes` on Windows), so the catalog and the dispatcher stay aligned, and checks that `db-mysql` and `db-redis` without their config.toml sections return enable-guidance errors.
     - The MySQL client unit tests run against a test-only loopback server, so they need no database; the Redis client tests do the same with a test-only loopback Redis server.
-    - With the `ast-grep` CLI on PATH it runs the `replace-pattern-in-files` `mode: "ast"` rewrite test; without it the rewrite test is skipped.
+    - With the `ast-grep` CLI on PATH it runs the `fs-replace` `mode: "ast"` rewrite test; without it the rewrite test is skipped.
     - Argument tests send wrong keys, types, and shapes to every catalog tool through dispatch, and stdio tests check that the server exits after stdin closes.
     - Panic tests make a tool panic inside a real stdio server and check that the call gets an error reply with the tool's name, that later calls still work, and that the release profile unwinds.
     - `tests/isolation.rs` drives the real stdio server: a runaway fancy-regex search or replace is killed on time while the same server keeps answering, a crashed worker fails only its item, worker results match the in-process engine, only fancy items spawn a worker, and a worker exits when its parent goes away or its budget passes.
     - It also checks that the idle standby worker serves the next job, is killed at its job's timeout, and exits with its server.
     - `tests/web_runtime.rs` drives the real server's web tools against loopback HTTP servers: profile headers, the bare-403 retry, address and redirect rejection, unreadable pages, charsets, failed and cancelled downloads, and the `ureq` transport.
-    - `tests/sqlite_query.rs` runs `run-sqlite-sql` on temporary databases: value types, transactions, lock waits, timeouts, cancel, read-only mode, and row limits.
+    - `tests/sqlite_query.rs` runs `db-sqlite` on temporary databases: value types, transactions, lock waits, timeouts, cancel, read-only mode, and row limits.
     - `tests/process_cleanup.rs` drives the real server through a cancelled call, a closed stdin, and a killed server, and checks that every process a tool started is gone and that a stopped git write leaves no lock file.
     - Search-engine parsing is tested on saved result pages in `tests/fixtures/web-search/`.
 2. **Test isolation**

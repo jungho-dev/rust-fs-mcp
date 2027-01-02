@@ -1,7 +1,7 @@
 //! params.rs
 //! tools::sqlite::params
 //!
-//! Reads the params / namedParams arguments of run-sqlite-sql and binds them to each prepared statement.
+//! Reads the params / namedParams arguments of db-sqlite and binds them to each prepared statement.
 //! JSON null, boolean, 64-bit integer, float, and string map to SQLite NULL, 1/0, INTEGER, REAL, and TEXT.
 //!
 

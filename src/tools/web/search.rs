@@ -1,9 +1,9 @@
 //! search.rs
 //! tools::web::search
 //!
-//! search-web handler: query, queries[], or items[] through core::web::web_search (Auto asks
+//! web-search handler: query, queries[], or items[] through core::web::web_search (Auto asks
 //! the engines in turn), compact numbered hits, and optional fetchTop page text of the top hits so
-//! one call can replace a search plus several fetch-page-text rounds.
+//! one call can replace a search plus several web-fetch rounds.
 //!
 
 use super::pdf::{is_pdf, read_pdf};
@@ -39,8 +39,8 @@ struct SearchDefaults {
     timeout_ms: u64,
 }
 
-// 1. search-web ---------------------------------------------------------------
-pub fn handle_search_web(args: &Value) -> RawResult {
+// 1. web-search ---------------------------------------------------------------
+pub fn handle_web_search(args: &Value) -> RawResult {
     // 1) query / queries[] / items[] 를 항목 목록으로
     let mut items: Vec<Value> = Vec::new();
     if let Some(query) = opt_str(args, "query") {
@@ -73,7 +73,7 @@ pub fn handle_search_web(args: &Value) -> RawResult {
         return search_one(&items[0], &defaults);
     }
     let results = run_batch_parallel(&items, FETCH_PLAN, move |item| search_one(item, &defaults));
-    create_batch_response("search-web", results, true)
+    create_batch_response("web-search", results, true)
 }
 
 fn search_one(item: &Value, defaults: &SearchDefaults) -> RawResult {
@@ -114,7 +114,7 @@ fn search_one(item: &Value, defaults: &SearchDefaults) -> RawResult {
         Ok(outcome) => outcome,
         Err(failure) => {
             return RawResult::error(format!(
-                "search-web failed for \"{query}\":\n- {}\n{}",
+                "web-search failed for \"{query}\":\n- {}\n{}",
                 failure.failures.join("\n- "),
                 describe_hint(engine, &failure.unreachable)
             ));
@@ -149,16 +149,16 @@ fn describe_hint(engine: SearchEngine, unreachable: &[&str]) -> String {
     // 1. 연결하지 못한 다른 엔진
     if !unreachable.is_empty() {
         return format!(
-            "Hint: other engines could not be reached from this network just now ({}); retry later or use fetch-page-text on a known URL.",
+            "Hint: other engines could not be reached from this network just now ({}); retry later or use web-fetch on a known URL.",
             unreachable.join(", ")
         );
     }
 
     // 2. 모두 물은 auto 는 바꿀 곳 없음
     if engine == SearchEngine::Auto {
-        return "Hint: retry later or use fetch-page-text on a known URL.".to_string();
+        return "Hint: retry later or use web-fetch on a known URL.".to_string();
     }
-    "Hint: retry later, switch engine, or use fetch-page-text on a known URL.".to_string()
+    "Hint: retry later, switch engine, or use web-fetch on a known URL.".to_string()
 }
 
 fn render_hits(query: &str, outcome: &SearchOutcome) -> String {
@@ -208,7 +208,7 @@ fn fetch_pages(hits: &[SearchHit], fetch_chars: usize) -> Vec<String> {
                     let trimmed = text.trim();
                     let mut kept: String = trimmed.chars().take(fetch_chars).collect();
                     if kept.len() < trimmed.len() {
-                        kept.push_str("… [cut; fetch-page-text the URL for more]");
+                        kept.push_str("… [cut; web-fetch the URL for more]");
                     }
                     kept
                 })
@@ -225,7 +225,7 @@ fn fetch_pages(hits: &[SearchHit], fetch_chars: usize) -> Vec<String> {
     })
 }
 
-// fetch-page-text와 같은 기준: 읽을 수 있는 2xx 본문만 텍스트
+// web-fetch와 같은 기준: 읽을 수 있는 2xx 본문만 텍스트
 fn page_text(url: &str, opts: &FetchOptions) -> Result<String, String> {
     let started = Instant::now();
     let page = http_fetch(url, opts, false)?;
@@ -247,7 +247,7 @@ fn page_text(url: &str, opts: &FetchOptions) -> Result<String, String> {
         }
     }
     if let Some(kind) = binary_body(&page.content_type, &page.body) {
-        return Err(format!("{kind}; use download-url-to-file"));
+        return Err(format!("{kind}; use web-download"));
     }
     let body = page.body_text();
     let mode = if page.is_html() {
@@ -307,9 +307,9 @@ mod tests {
 
     #[test]
     fn requires_a_query() {
-        assert!(handle_search_web(&json!({})).is_error);
-        assert!(handle_search_web(&json!({ "query": "  " })).is_error);
-        let result = handle_search_web(&json!({ "query": "x", "engine": "altavista" }));
+        assert!(handle_web_search(&json!({})).is_error);
+        assert!(handle_web_search(&json!({ "query": "  " })).is_error);
+        let result = handle_web_search(&json!({ "query": "x", "engine": "altavista" }));
         assert!(result.is_error);
     }
 
@@ -318,15 +318,15 @@ mod tests {
     fn failure_hint_names_only_the_useful_steps() {
         assert_eq!(
             describe_hint(SearchEngine::Auto, &[]),
-            "Hint: retry later or use fetch-page-text on a known URL."
+            "Hint: retry later or use web-fetch on a known URL."
         );
         assert_eq!(
             describe_hint(SearchEngine::Google, &[]),
-            "Hint: retry later, switch engine, or use fetch-page-text on a known URL."
+            "Hint: retry later, switch engine, or use web-fetch on a known URL."
         );
         assert_eq!(
             describe_hint(SearchEngine::Google, &["DuckDuckGo", "Yandex"]),
-            "Hint: other engines could not be reached from this network just now (DuckDuckGo, Yandex); retry later or use fetch-page-text on a known URL."
+            "Hint: other engines could not be reached from this network just now (DuckDuckGo, Yandex); retry later or use web-fetch on a known URL."
         );
     }
 
@@ -388,7 +388,7 @@ mod tests {
             ),
             (
                 ("200 OK", "application/pdf", "%PDF-1.7 raw"),
-                "(fetch failed: a PDF document; use download-url-to-file)",
+                "(fetch failed: a PDF document; use web-download)",
             ),
             (
                 ("200 OK", "text/html", ""),

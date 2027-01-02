@@ -140,7 +140,7 @@ fn idle_server_exits_at_once_after_eof() {
 fn running_call_does_not_keep_the_server_alive() {
     let mut server = ServerChild::spawn();
     let arguments = json!({ "path": ":memory:", "sql": ENDLESS_SQL, "timeout_ms": 600_000 });
-    server.send(&tool_call(1, "run-sqlite-sql", arguments));
+    server.send(&tool_call(1, "db-sqlite", arguments));
     server.ping();
     let (lap, errors) = server.exit_after_eof();
     assert!(errors.contains(CANCEL_NOTICE), "{errors}");
@@ -151,7 +151,7 @@ fn claude_code_server_cuts_its_wait_only_before_a_forced_kill() {
     let mut server = ServerChild::spawn();
     server.greet("claude-code");
     let arguments = json!({ "path": ":memory:", "sql": ENDLESS_SQL, "timeout_ms": 600_000 });
-    server.send(&tool_call(1, "run-sqlite-sql", arguments));
+    server.send(&tool_call(1, "db-sqlite", arguments));
     server.ping();
     let (lap, errors) = server.exit_after_eof();
     assert!(errors.contains(CANCEL_NOTICE), "{errors}");
@@ -170,7 +170,7 @@ fn short_call_still_answers_after_eof() {
             let mut server = ServerChild::spawn();
             server.greet(client);
             let arguments = json!({ "path": ":memory:", "sql": "SELECT 41 + 1 AS answer" });
-            server.send(&tool_call(1, "run-sqlite-sql", arguments));
+            server.send(&tool_call(1, "db-sqlite", arguments));
             let (_, errors) = server.exit_after_eof();
             let is_answered = server
                 .lines
@@ -193,7 +193,7 @@ fn killed_file_write_is_whole_or_absent() {
         let mut server = ServerChild::spawn();
         server.greet("claude-code");
         let arguments = json!({ "path": target.to_str().unwrap(), "content": next });
-        server.send(&tool_call(1, "write-file", arguments));
+        server.send(&tool_call(1, "fs-write", arguments));
         drop(server.input.take());
         thread::sleep(kill_after);
         drop(server);
@@ -210,7 +210,7 @@ fn batch_call_answers_in_one_line() {
     assert_eq!(server.receive()["result"]["protocolVersion"], "2025-03-26");
     let arguments = json!({ "path": ":memory:", "sql": "SELECT 41 + 1 AS answer" });
     server.send(&json!([
-        tool_call(1, "run-sqlite-sql", arguments),
+        tool_call(1, "db-sqlite", arguments),
         { "jsonrpc": "2.0", "method": "notifications/initialized" },
         { "jsonrpc": "2.0", "id": 2, "method": "ping" },
     ]));
@@ -232,7 +232,7 @@ fn drain_child() {
     // 유예가 가장 짧은 호스트
     record_client("claude-code");
     // 유예와 취소 대기(1.7초)보다 긴 작업, 기다리지 않는 도구는 느린 장비에서도 남는 길이
-    let work = Duration::from_secs(if tool == "write-file" { 3 } else { 60 });
+    let work = Duration::from_secs(if tool == "fs-write" { 3 } else { 60 });
     let registration = register_request(&json!(1), &tool);
     let target = PathBuf::from(std::env::var_os(DRAIN_FILE_ENV).unwrap());
     let in_flight = Arc::new(InFlight::default());
@@ -251,11 +251,7 @@ fn drain_child() {
 }
 #[test]
 fn drain_waits_only_for_file_writers() {
-    for (tool, exit_code) in [
-        ("write-file", 0),
-        ("search-file-contents", 3),
-        ("run-sqlite-sql", 3),
-    ] {
+    for (tool, exit_code) in [("fs-write", 0), ("fs-search", 3), ("db-sqlite", 3)] {
         let target = std::env::temp_dir().join(format!("rfm-drain-{}-{tool}", std::process::id()));
         let status = child_test("drain_child")
             .env(DRAIN_TOOL_ENV, tool)

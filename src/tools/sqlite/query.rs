@@ -1,7 +1,7 @@
 //! query.rs
 //! tools::sqlite::query
 //!
-//! run-sqlite-sql handler: runs any SQL script against a local SQLite file or :memory: on a connection opened per call.
+//! db-sqlite handler: runs any SQL script against a local SQLite file or :memory: on a connection opened per call.
 //! Order per call: argument checks, open, guard and watchdog for timeout and cancel, statements in order, commit or rollback, JSON rows.
 //!
 
@@ -66,7 +66,7 @@ enum ScriptFailure {
 }
 
 // 1. SQLite query tool --------------------------------------------------------
-pub fn handle_run_sqlite_sql(args: &Value) -> RawResult {
+pub fn handle_db_sqlite(args: &Value) -> RawResult {
     // 1. 경로와 열기 옵션
     let path = args
         .get("path")
@@ -237,7 +237,7 @@ pub fn handle_run_sqlite_sql(args: &Value) -> RawResult {
     if watchdog.join().is_err() {
         let _ = writeln!(
             io::stderr().lock(),
-            "rust-fs-mcp: run-sqlite-sql watchdog thread panicked"
+            "rust-fs-mcp: db-sqlite watchdog thread panicked"
         );
     }
 
@@ -249,7 +249,7 @@ pub fn handle_run_sqlite_sql(args: &Value) -> RawResult {
         if let Err(error) = conn.execute_batch("ROLLBACK") {
             let _ = writeln!(
                 io::stderr().lock(),
-                "rust-fs-mcp: run-sqlite-sql ROLLBACK failed: {error}"
+                "rust-fs-mcp: db-sqlite ROLLBACK failed: {error}"
             );
         }
     };
@@ -538,7 +538,7 @@ mod tests {
         ))
     }
     fn run_sql(args: Value) -> (RawResult, String) {
-        let result = handle_run_sqlite_sql(&args);
+        let result = handle_db_sqlite(&args);
         let text = result.content[0]["text"]
             .as_str()
             .unwrap_or_default()

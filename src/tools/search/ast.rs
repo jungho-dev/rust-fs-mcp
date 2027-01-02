@@ -1,7 +1,7 @@
 //! ast.rs
 //! tools::search::ast
 //!
-//! Rewrite edits from the ast-grep CLI (--json=stream output) that replace-pattern-in-files mode "ast" applies.
+//! Rewrite edits from the ast-grep CLI (--json=stream output) that fs-replace mode "ast" applies.
 //! Byte offsets are raw UTF-8 file offsets (BOM and CRLF included); edit lines are reported 1-based.
 //! The file's folder is the ast-grep cwd, so the project's sgconfig.yml (languageGlobs, customLanguages) applies.
 //! A lang the extension does not map to is applied through a one-off languageGlobs config, and only when the whole file parses as that lang.

@@ -65,7 +65,7 @@ impl LineReply {
     }
 }
 // 1. Run server ---------------------------------------------------------------
-// tools/call은 요청별 워커 스레드로 디스패치해 느린 도구(fetch-page-text, 대형 검색, git)가
+// tools/call은 요청별 워커 스레드로 디스패치해 느린 도구(web-fetch, 대형 검색, git)가
 // 다른 요청을 막지 않는다. 응답 쓰기는 공유 뮤텍스로 직렬화하고(JSON-RPC는 id 매칭이라
 // 순서 무관), 가베운 메서드(initialize, tools/list 등)는 기존처럼 인라인 즉답한다.
 type SharedWriter = Arc<Mutex<io::BufWriter<io::Stdout>>>;
@@ -75,7 +75,7 @@ const MAX_WAITING_CALLS: usize = 256;
 const MAX_WAITING_BYTES: usize = 64 * 1024 * 1024;
 const SERVER_BUSY: i64 = -32000;
 // 상주 디스패치 워커 수: 요청당 thread::spawn(~130µs 실측)을 짧은 호출에서 제거한다.
-// 워커가 전부 장기 작업(fetch-page-text, git 등)에 점유되면 spawn으로 폴백해 동시성을 유지한다.
+// 워커가 전부 장기 작업(web-fetch, git 등)에 점유되면 spawn으로 폴백해 동시성을 유지한다.
 const DISPATCH_WORKERS: usize = 4;
 // 응답 한 줄 상한: Claude Code 는 16 MiB 넘는 stdout 한 줄을 받으면 연결을 끊는다
 const WIRE_LINE_MAX_BYTES: usize = 15 * 1024 * 1024;
@@ -88,11 +88,7 @@ const CLAUDE_EOF_GRACE: Duration = Duration::from_millis(100);
 const CANCEL_WAIT: Duration = Duration::from_millis(700);
 const WRITE_POLL: Duration = Duration::from_millis(20);
 // 쓰기 도구 중 도중 종료에도 기존 데이터가 남는 것 (저널, 서버 측 실행, 임시 파일)
-const EXIT_SAFE_TOOLS: [&str; 3] = [
-    "run-sqlite-sql",
-    "run-redis-command",
-    "download-url-to-file",
-];
+const EXIT_SAFE_TOOLS: [&str; 3] = ["db-sqlite", "db-redis", "web-download"];
 
 #[derive(Default)]
 pub(super) struct InFlight {
@@ -808,8 +804,8 @@ mod tests {
     }
     #[test]
     fn cancel_notification_flips_registered_request() {
-        let target = register_request(&json!("cancel-target-1"), "search-file-contents");
-        let bystander = register_request(&json!("cancel-bystander-1"), "search-file-contents");
+        let target = register_request(&json!("cancel-target-1"), "fs-search");
+        let bystander = register_request(&json!("cancel-bystander-1"), "fs-search");
         let notice = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-target-1","reason":"user"}}"#;
         assert!(handle_line(notice).is_none());
         assert!(target.is_cancelled());
@@ -901,7 +897,7 @@ mod tests {
         let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
         for value in [r#""\ud83d""#, r#""\udca9 x""#, "1e999", &deep] {
             let line = format!(
-                r#"{{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"write-file","arguments":{{"content":{value}}}}},"id":"a7"}}"#
+                r#"{{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"fs-write","arguments":{{"content":{value}}}}},"id":"a7"}}"#
             );
             let reply = handle_line(&line).unwrap();
             assert_eq!(reply["id"], "a7", "{reply}");

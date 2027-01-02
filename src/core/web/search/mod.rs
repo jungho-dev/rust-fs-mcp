@@ -1,7 +1,7 @@
 //! mod.rs
 //! core::web::search::mod
 //!
-//! Search-engine backends for search-web. Auto asks Yandex, DuckDuckGo HTML, Seznam, and
+//! Search-engine backends for web-search. Auto asks Yandex, DuckDuckGo HTML, Seznam, and
 //! Google Programmable Search in turn until one has hits; none needs a key. Every request of one search
 //! shares one deadline, split evenly over the engines still to come.
 //! Auto rests an engine that refused and a Google whose every id failed (REFUSAL_PAUSE), unless each

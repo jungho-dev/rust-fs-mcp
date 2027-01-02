@@ -1,7 +1,7 @@
 //! gate.rs
 //! tools::sql::gate
 //!
-//! Read-only gate for query-mysql-readonly: accepts exactly one SELECT, SHOW, DESCRIBE, EXPLAIN, or WITH ... SELECT statement.
+//! Read-only gate for db-mysql: accepts exactly one SELECT, SHOW, DESCRIBE, EXPLAIN, or WITH ... SELECT statement.
 //! Rejects multiple statements, executable comments, timeout-lifting hints, writes behind WITH, locking reads,
 //! blocking, server-file, sequence, or server administration functions, EXPLAIN ANALYZE, and INTO OUTFILE / DUMPFILE.
 //! The scanner splits tokens where the MySQL and MariaDB lexers do and refuses control characters outside quotes.

@@ -75,7 +75,7 @@ fn call(name: &str, args: Value) -> Reply {
 }
 
 fn sqlite(args: Value) -> Reply {
-    call("run-sqlite-sql", args)
+    call("db-sqlite", args)
 }
 
 fn shown(path: &Path) -> String {
@@ -84,11 +84,11 @@ fn shown(path: &Path) -> String {
 
 fn sha256_of(path: &Path) -> String {
     let reply = call(
-        "get-path-info",
+        "fs-info",
         json!({ "paths": [shown(path)], "hash": "sha256" }),
     );
     let Some((_, tail)) = reply.text.split_once("sha256=") else {
-        panic!("no sha256 in get-path-info output: {}", reply.text);
+        panic!("no sha256 in fs-info output: {}", reply.text);
     };
     tail.chars().take(64).collect()
 }
@@ -106,7 +106,7 @@ fn create_table(path: &Path, sql: &str) {
 // 지연 뒤 취소되는 호출
 fn cancelled_sqlite(id: &str, delay_ms: u64, args: Value) -> (Reply, Duration, Lap) {
     let request_id = json!(id);
-    let registration = register_request(&request_id, "run-sqlite-sql");
+    let registration = register_request(&request_id, "db-sqlite");
     let _scope = enter_cancel_scope(Some(registration.flag()));
     let canceller = thread::spawn(move || {
         thread::sleep(Duration::from_millis(delay_ms));
@@ -552,7 +552,7 @@ fn cancelled_call_starts_no_statement() {
     let dir = TestDir::new("cancelled");
     let db = dir.db("t.db");
     create_table(&db, "CREATE TABLE t(a)");
-    let registration = register_request(&json!("cancelled-before-start"), "run-sqlite-sql");
+    let registration = register_request(&json!("cancelled-before-start"), "db-sqlite");
     cancel_request(&json!("cancelled-before-start"));
     let _scope = enter_cancel_scope(Some(registration.flag()));
 

@@ -25,24 +25,21 @@ use crate::core::args_ref::resolve_tool_args;
 use crate::core::response::{RawResult, normalize_tool_result};
 use crate::tools::args::arg_shape::absorb_arg_shape;
 use crate::tools::fs::{
-    handle_compare_two_files, handle_copy_path, handle_create_folder,
-    handle_delete_path_permanently, handle_edit_lines_by_number, handle_get_path_info,
-    handle_move_path, handle_read_file_lines, handle_read_whole_files,
-    handle_replace_pattern_in_files, handle_replace_text_block, handle_show_folder_tree,
-    handle_write_file,
+    handle_fs_copy, handle_fs_delete, handle_fs_diff, handle_fs_edit, handle_fs_edit_lines,
+    handle_fs_info, handle_fs_lines, handle_fs_mkdir, handle_fs_move, handle_fs_read,
+    handle_fs_replace, handle_fs_tree, handle_fs_write,
 };
 use crate::tools::git::{
-    handle_amend_git_commit, handle_commit_git_staged, handle_show_git_diff,
-    handle_show_git_revision, handle_show_git_status, handle_stage_git_changes,
+    handle_git_add, handle_git_amend, handle_git_commit, handle_git_diff, handle_git_show,
+    handle_git_status,
 };
-use crate::tools::redis::handle_run_redis_command;
-use crate::tools::search::{handle_find_paths_by_attributes, handle_search_file_contents};
-use crate::tools::sql::handle_query_mysql_readonly;
-use crate::tools::sqlite::handle_run_sqlite_sql;
-use crate::tools::sys::handle_list_processes;
+use crate::tools::redis::handle_db_redis;
+use crate::tools::search::{handle_fs_find, handle_fs_search};
+use crate::tools::sql::handle_db_mysql;
+use crate::tools::sqlite::handle_db_sqlite;
+use crate::tools::sys::handle_os_processes;
 use crate::tools::web::{
-    handle_convert_html_to_text, handle_download_url_to_file, handle_fetch_page_text,
-    handle_search_web,
+    handle_web_download, handle_web_extract, handle_web_fetch, handle_web_search,
 };
 use serde_json::Value;
 use std::time::Instant;
@@ -59,35 +56,35 @@ pub fn dispatch_tool_call(tool_name: &str, args: Option<Value>) -> Value {
 }
 fn dispatch_resolved(tool_name: &str, args: &Value) -> RawResult {
     match tool_name {
-        "read-whole-files" => handle_read_whole_files(args),
-        "read-file-lines" => handle_read_file_lines(args),
-        "write-file" => handle_write_file(args),
-        "create-folder" => handle_create_folder(args),
-        "show-folder-tree" => handle_show_folder_tree(args),
-        "copy-path" => handle_copy_path(args),
-        "move-path" => handle_move_path(args),
-        "delete-path-permanently" => handle_delete_path_permanently(args),
-        "search-file-contents" => handle_search_file_contents(args),
-        "find-paths-by-attributes" => handle_find_paths_by_attributes(args),
-        "get-path-info" => handle_get_path_info(args),
-        "replace-text-block" => handle_replace_text_block(args),
-        "edit-lines-by-number" => handle_edit_lines_by_number(args),
-        "replace-pattern-in-files" => handle_replace_pattern_in_files(args),
-        "compare-two-files" => handle_compare_two_files(args),
-        "stage-git-changes" => handle_stage_git_changes(args),
-        "amend-git-commit" => handle_amend_git_commit(args),
-        "commit-git-staged" => handle_commit_git_staged(args),
-        "show-git-diff" => handle_show_git_diff(args),
-        "show-git-revision" => handle_show_git_revision(args),
-        "show-git-status" => handle_show_git_status(args),
-        "search-web" => handle_search_web(args),
-        "fetch-page-text" => handle_fetch_page_text(args),
-        "convert-html-to-text" => handle_convert_html_to_text(args),
-        "download-url-to-file" => handle_download_url_to_file(args),
-        "query-mysql-readonly" => handle_query_mysql_readonly(args),
-        "run-redis-command" => handle_run_redis_command(args),
-        "run-sqlite-sql" => handle_run_sqlite_sql(args),
-        "list-processes" => handle_list_processes(args),
+        "fs-read" => handle_fs_read(args),
+        "fs-lines" => handle_fs_lines(args),
+        "fs-write" => handle_fs_write(args),
+        "fs-mkdir" => handle_fs_mkdir(args),
+        "fs-tree" => handle_fs_tree(args),
+        "fs-copy" => handle_fs_copy(args),
+        "fs-move" => handle_fs_move(args),
+        "fs-delete" => handle_fs_delete(args),
+        "fs-search" => handle_fs_search(args),
+        "fs-find" => handle_fs_find(args),
+        "fs-info" => handle_fs_info(args),
+        "fs-edit" => handle_fs_edit(args),
+        "fs-edit-lines" => handle_fs_edit_lines(args),
+        "fs-replace" => handle_fs_replace(args),
+        "fs-diff" => handle_fs_diff(args),
+        "git-add" => handle_git_add(args),
+        "git-amend" => handle_git_amend(args),
+        "git-commit" => handle_git_commit(args),
+        "git-diff" => handle_git_diff(args),
+        "git-show" => handle_git_show(args),
+        "git-status" => handle_git_status(args),
+        "web-search" => handle_web_search(args),
+        "web-fetch" => handle_web_fetch(args),
+        "web-extract" => handle_web_extract(args),
+        "web-download" => handle_web_download(args),
+        "db-mysql" => handle_db_mysql(args),
+        "db-redis" => handle_db_redis(args),
+        "db-sqlite" => handle_db_sqlite(args),
+        "os-processes" => handle_os_processes(args),
         _ => RawResult::error(format!("Unknown tool: {tool_name}")),
     }
 }

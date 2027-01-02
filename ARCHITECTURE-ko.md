@@ -16,7 +16,7 @@ rust-fs-mcp/
 │   │   │   └── stdio_tests.rs : stdin이 닫힌 뒤 종료, 배열 호출, 큰 줄의 메모리 테스트
 │   │   └── catalog/
 │   │       ├── mod.rs : 도구 catalog 묶음
-│   │       └── tools.rs : 도구 이름, title, 도구별 설명, 이름만으로 뜻을 알 수 없는 매개변수에 설명을 붙인 입력 스키마, 드물게 쓰는 키를 뺀 공개 스키마, annotation, [tools] defer를 뺀 항상 로드 집합, list-processes는 Windows에서만, run-sqlite-sql은 항상, query-mysql-readonly와 run-redis-command는 설정 시에만 노출
+│   │       └── tools.rs : 도구 이름, title, 도구별 설명, 이름만으로 뜻을 알 수 없는 매개변수에 설명을 붙인 입력 스키마, 드물게 쓰는 키를 뺀 공개 스키마, annotation, [tools] defer를 뺀 항상 로드 집합, os-processes는 Windows에서만, db-sqlite은 항상, db-mysql와 db-redis는 설정 시에만 노출
 │   ├── tools/
 │   │   ├── mod.rs : 도구 이름 분기, 기존 모듈 경로 alias
 │   │   ├── args/
@@ -27,59 +27,59 @@ rust-fs-mcp/
 │   │   │   └── common.rs : 도메인 공통 인자 읽기, 경로 규칙
 │   │   ├── fs/
 │   │   │   ├── mod.rs : fs 도메인 묶음, 핸들러 교차 테스트
-│   │   │   ├── read.rs : read-whole-files, 인코딩, 이미지(convert.rs로 변환·축소), PDF 텍스트, isUrl 읽기
-│   │   │   ├── lines.rs : read-file-lines
-│   │   │   ├── write.rs : write-file, 링크·권한·속성·CRLF 줄바꿈을 유지하는 원자적 쓰기, 디스크 변경 검사
-│   │   │   ├── dir.rs : create-folder, show-folder-tree, 링크는 표시만 하고 들어가지 않음, 제외 패턴
-│   │   │   ├── path_ops.rs : copy-path, 읽기 전용 항목을 유지하는 볼륨 간 단계적 이동을 포함한 move-path, delete-path-permanently, get-path-info
-│   │   │   ├── edit.rs : replace-text-block, edit-lines-by-number, dryRun 미리보기
+│   │   │   ├── read.rs : fs-read, 인코딩, 이미지(convert.rs로 변환·축소), PDF 텍스트, isUrl 읽기
+│   │   │   ├── lines.rs : fs-lines
+│   │   │   ├── write.rs : fs-write, 링크·권한·속성·CRLF 줄바꿈을 유지하는 원자적 쓰기, 디스크 변경 검사
+│   │   │   ├── dir.rs : fs-mkdir, fs-tree, 링크는 표시만 하고 들어가지 않음, 제외 패턴
+│   │   │   ├── path_ops.rs : fs-copy, 읽기 전용 항목을 유지하는 볼륨 간 단계적 이동을 포함한 fs-move, fs-delete, fs-info
+│   │   │   ├── edit.rs : fs-edit, fs-edit-lines, dryRun 미리보기
 │   │   │   ├── edit_hint.rs : old_string을 못 찾았을 때 가장 가까운 텍스트와 재시도 방법 안내
-│   │   │   ├── replace.rs : replace-pattern-in-files, sd 방식 regex·literal·ast 치환, 전체 성공 시에만 쓰기, 대형 파일 diff용 편집 스팬
-│   │   │   ├── compare.rs : compare-two-files, git 없는 unified diff
+│   │   │   ├── replace.rs : fs-replace, sd 방식 regex·literal·ast 치환, 전체 성공 시에만 쓰기, 대형 파일 diff용 편집 스팬
+│   │   │   ├── compare.rs : fs-diff, git 없는 unified diff
 │   │   │   ├── convert.rs : pdftotext로 PDF 텍스트, magick으로 웹 밖 이미지를 WebP로 변환, 셸 없이 실행
 │   │   │   └── shared.rs : 항목 읽기, 변경 경로 추출, 서버 간에도 통하는 실제 파일별 쓰기 잠금
 │   │   ├── search/
-│   │   │   ├── mod.rs : search-file-contents 핸들러, 엔진 선택, 출력 방식, 방식별 단위의 totalCount, 검색하지 않은 대상 안내
+│   │   │   ├── mod.rs : fs-search 핸들러, 엔진 선택, 출력 방식, 방식별 단위의 totalCount, 검색하지 않은 대상 안내
 │   │   │   ├── matcher.rs : regex, fancy-regex 매처, smart-case
 │   │   │   ├── walk.rs : 경로순 병렬 탐색, 줄·파일 이름·개수·일치 부분을 모으는 grep sink, 예산, 잘린 뒤까지 세기, 건너뛴 대상 기록
-│   │   │   ├── find.rs : find-paths-by-attributes, fd 방식 이름·타입·크기·시간 필터, pattern의 glob 해석, 0건일 때 건너뛴 항목 다시 확인
-│   │   │   ├── passed.rs : find-paths-by-attributes 탐색 필터, 건너뛴 숨김·기본 제외 항목 기록
-│   │   │   ├── ast.rs : ast-grep CLI 기반 replace-pattern-in-files mode "ast" 용 재작성 편집, 확장자와 무관한 lang
-│   │   │   └── tests.rs : search-file-contents 종단 테스트
+│   │   │   ├── find.rs : fs-find, fd 방식 이름·타입·크기·시간 필터, pattern의 glob 해석, 0건일 때 건너뛴 항목 다시 확인
+│   │   │   ├── passed.rs : fs-find 탐색 필터, 건너뛴 숨김·기본 제외 항목 기록
+│   │   │   ├── ast.rs : ast-grep CLI 기반 fs-replace mode "ast" 용 재작성 편집, 확장자와 무관한 lang
+│   │   │   └── tests.rs : fs-search 종단 테스트
 │   │   ├── git/
 │   │   │   ├── mod.rs : git 도메인 묶음
 │   │   │   ├── repo.rs : git CLI 실행, 조상 탐색 toplevel 해석과 rev-parse 폴백, 분리된 작업 트리는 읽기 전용
 │   │   │   ├── scope.rs : 요청 폴더 기준 이름 해석, pathspec, 한 작업 트리를 바꾸는 호출의 순번
 │   │   │   ├── snapshot.rs : git 실행 없이 git 폴더에서 읽는 index 목록과 HEAD 커밋, 그 밖의 형태는 git에 물음
-│   │   │   ├── worktree.rs : show-git-status, stage-git-changes
-│   │   │   ├── commit.rs : commit-git-staged, amend-git-commit, 메시지 검사, BOM을 뺀 messagePath
+│   │   │   ├── worktree.rs : git-status, git-add
+│   │   │   ├── commit.rs : git-commit, git-amend, 메시지 검사, BOM을 뺀 messagePath
 │   │   │   ├── content.rs : 파일 내용이 든 git 출력, 파일별 UTF-8 또는 EUC-KR/CP949 디코딩
-│   │   │   └── inspect.rs : show-git-diff, show-git-revision
+│   │   │   └── inspect.rs : git-diff, git-show
 │   │   ├── web/
 │   │   │   ├── mod.rs : web 도메인 묶음, 공통 필드 읽기
-│   │   │   ├── search.rs : search-web, 엔진 선택, fetchTop 페이지 읽기
-│   │   │   ├── fetch.rs : fetch-page-text, fallback과 페이지 완성, 거의 빈 페이지의 안내, offset용 텍스트 캐시
-│   │   │   ├── pdf.rs : 가져온 PDF의 텍스트를 pdftotext로 읽음, 끝나면 지우는 임시 파일, search-web과 read-whole-files도 함께 씀, 강제 종료된 서버가 남긴 파일 삭제
-│   │   │   ├── extract.rs : convert-html-to-text
-│   │   │   └── download.rs : download-url-to-file, 강제 종료된 서버가 남긴 임시 파일 삭제
+│   │   │   ├── search.rs : web-search, 엔진 선택, fetchTop 페이지 읽기
+│   │   │   ├── fetch.rs : web-fetch, fallback과 페이지 완성, 거의 빈 페이지의 안내, offset용 텍스트 캐시
+│   │   │   ├── pdf.rs : 가져온 PDF의 텍스트를 pdftotext로 읽음, 끝나면 지우는 임시 파일, web-search과 fs-read도 함께 씀, 강제 종료된 서버가 남긴 파일 삭제
+│   │   │   ├── extract.rs : web-extract
+│   │   │   └── download.rs : web-download, 강제 종료된 서버가 남긴 임시 파일 삭제
 │   │   ├── sys/
 │   │   │   ├── mod.rs : 시스템 도구 도메인 묶음
-│   │   │   └── proc.rs : list-processes, wtsapi32로 프로세스 내에서 읽는 프로세스 표, 이름·PID 필터, 나열한 수와 일치한 수를 적은 첫 줄, Windows 전용
+│   │   │   └── proc.rs : os-processes, wtsapi32로 프로세스 내에서 읽는 프로세스 표, 이름·PID 필터, 나열한 수와 일치한 수를 적은 첫 줄, Windows 전용
 │   │   ├── sql/
 │   │   │   ├── mod.rs : sql 도메인 묶음
-│   │   │   ├── query.rs : query-mysql-readonly 핸들러, 설정값 이내로 제한하는 행 수·시간 상한
+│   │   │   ├── query.rs : db-mysql 핸들러, 설정값 이내로 제한하는 행 수·시간 상한
 │   │   │   ├── gate.rs : 읽기 전용 문장 게이트, 대기·잠금·서버 상태 변경 함수 차단
 │   │   │   ├── session.rs : 캐시된 연결 1개, READ ONLY 트랜잭션, 호출당 마감 하나, 시간 초과·취소 시 KILL QUERY
 │   │   │   └── render.rs : 결과 행 JSON 객체 렌더링
 │   │   ├── sqlite/
 │   │   │   ├── mod.rs : sqlite 도메인 묶음
-│   │   │   ├── query.rs : 내장 SQLite(rusqlite, C로 컴파일) 기반 run-sqlite-sql 핸들러, 호출당 연결, 시간 제한·취소용 interrupt 감시, 선택적 트랜잭션 감싸기, 행 수·시간 상한
+│   │   │   ├── query.rs : 내장 SQLite(rusqlite, C로 컴파일) 기반 db-sqlite 핸들러, 호출당 연결, 시간 제한·취소용 interrupt 감시, 선택적 트랜잭션 감싸기, 행 수·시간 상한
 │   │   │   ├── guard.rs : 마감·취소 시 끝나는 잠금 대기, 읽기 전용 VACUUM과 프로세스 전역 PRAGMA 값 거부
 │   │   │   ├── params.rs : params, namedParams 바인딩
 │   │   │   └── render.rs : 결과 행 JSON 객체 렌더링, BLOB은 hex
 │   │   └── redis/
 │   │       ├── mod.rs : redis 도메인 묶음
-│   │       ├── command.rs : run-redis-command 핸들러, config.toml 대상만, 대상 설정값 이내로 제한하는 상한
+│   │       ├── command.rs : db-redis 핸들러, config.toml 대상만, 대상 설정값 이내로 제한하는 상한
 │   │       ├── gate.rs : 서버 탈출·관리 변경, 스트리밍, 연결 상태, Lua 스크립팅, 차단 대기, MULTI 짝을 검사하는 명령 게이트
 │   │       ├── session.rs : 직렬 실행, 대상별 유휴 연결 1개, 재사용 전 PING, 유휴 정리 스레드
 │   │       └── render.rs : 명령별 JSON 한 줄 응답 렌더링
@@ -155,7 +155,7 @@ rust-fs-mcp/
 │   ├── isolation.rs : 실제 바이너리 기준 fancy-regex 폭주 kill·워커 크래시 검증
 │   ├── process_cleanup.rs : 호출 취소, stdin 종료, 서버 강제 종료 뒤 프로세스와 git 잠금 파일이 남지 않는지 검증
 │   ├── web_runtime.rs : loopback 서버 상대로 실제 바이너리의 웹 도구, 프로파일 헤더, SSRF 거부, 읽을 수 없는 페이지와 로그인 페이지, 실패한 다운로드 검증
-│   ├── sqlite_query.rs : 실제 데이터베이스 파일로 run-sqlite-sql, 트랜잭션, 잠금 대기, 취소, 읽기 전용, 행 상한 검증
+│   ├── sqlite_query.rs : 실제 데이터베이스 파일로 db-sqlite, 트랜잭션, 잠금 대기, 취소, 읽기 전용, 행 상한 검증
 │   ├── performance.rs : 기본 제외된 로컬 시간 측정
 │   ├── support/disk_watch.rs : stopwatch.rs의 디스크판, 디스크가 파일 작업을 붙잡은 시간 측정
 │   └── fixtures/web-search/ : 파서 테스트용으로 저장한 Yandex, Seznam 결과 페이지

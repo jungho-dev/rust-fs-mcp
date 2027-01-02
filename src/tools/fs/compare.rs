@@ -1,7 +1,7 @@
 //! compare.rs
 //! tools::fs::compare
 //!
-//! compare-two-files handler: git-free unified diff between two files or a file and inline text.
+//! fs-diff handler: git-free unified diff between two files or a file and inline text.
 //! Both sides decode through the edit pipeline's rules (UTF-8, UTF-16 BOM, EUC-KR); binary input is refused.
 //! The diff text is cut at a line boundary near the output budget while the counts stay exact.
 //!
@@ -25,7 +25,7 @@ const MAX_SIDE_BYTES: u64 = 64 * 1024 * 1024;
 const INLINE_LABEL: &str = "<content>";
 
 // 1. File diff tool -----------------------------------------------------------
-pub fn handle_compare_two_files(args: &Value) -> RawResult {
+pub fn handle_fs_diff(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -33,7 +33,7 @@ pub fn handle_compare_two_files(args: &Value) -> RawResult {
     };
 
     let results = run_batch_parallel(items, READ_PLAN, file_diff_item);
-    create_batch_response("compare-two-files", results, true)
+    create_batch_response("fs-diff", results, true)
 }
 fn file_diff_item(item: &Value) -> RawResult {
     let Some(path) = item.get("path").and_then(Value::as_str) else {
@@ -103,7 +103,7 @@ fn file_diff_item(item: &Value) -> RawResult {
                 .map_or(0, |metadata| metadata.len());
             if size > MAX_SIDE_BYTES {
                 return RawResult::error(format!(
-                    "content_path is {size} bytes; compare-two-files compares at most {MAX_SIDE_BYTES} bytes per side"
+                    "content_path is {size} bytes; fs-diff compares at most {MAX_SIDE_BYTES} bytes per side"
                 ));
             }
         }
@@ -113,7 +113,7 @@ fn file_diff_item(item: &Value) -> RawResult {
         };
         if content.len() as u64 > MAX_SIDE_BYTES {
             return RawResult::error(format!(
-                "content is {} bytes; compare-two-files compares at most {MAX_SIDE_BYTES} bytes per side",
+                "content is {} bytes; fs-diff compares at most {MAX_SIDE_BYTES} bytes per side",
                 content.len()
             ));
         }
@@ -198,7 +198,7 @@ fn read_diff_side(path: &Path) -> Result<DecodedText, String> {
     };
     if metadata.len() > MAX_SIDE_BYTES {
         return Err(format!(
-            "{} is {} bytes; compare-two-files compares at most {MAX_SIDE_BYTES} bytes per side",
+            "{} is {} bytes; fs-diff compares at most {MAX_SIDE_BYTES} bytes per side",
             path.display(),
             metadata.len()
         ));
@@ -493,7 +493,7 @@ mod tests {
         let left = dir.join("a.txt");
         std::fs::write(&left, "one\ntwo\n").unwrap();
 
-        let batch = handle_compare_two_files(&json!({"items": [
+        let batch = handle_fs_diff(&json!({"items": [
             { "path": left.display().to_string(), "content": "one\nTWO\n" }
         ]}));
         let text = batch.content[0]["text"].as_str().unwrap();

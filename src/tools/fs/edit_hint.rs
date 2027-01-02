@@ -1,7 +1,7 @@
 //! edit_hint.rs
 //! tools::fs::edit_hint
 //!
-//! Not-found hint of replace-text-block: the nearest text in the file, what differs, and a range for edit-lines-by-number.
+//! Not-found hint of fs-edit: the nearest text in the file, what differs, and a range for fs-edit-lines.
 //! The search is approximate substring matching (Myers bit-parallel blocks with an Ukkonen cutoff) over characters.
 //! Each whitespace run counts as one space, so indentation never hides a typo.
 //! The hint stays on one line because batch summaries fold newlines; file text is quoted as a JSON string.
@@ -145,7 +145,7 @@ pub(super) fn describe_missing_old(text: &str, old: &str, new: &str, limit: Dura
             })
             .collect();
         return format!(
-            "{hint}; ambiguous: {total} places are equally near, {amount}{caution}: {}{}; choose one and use edit-lines-by-number with its line range",
+            "{hint}; ambiguous: {total} places are equally near, {amount}{caution}: {}{}; choose one and use fs-edit-lines with its line range",
             spots.join(", "),
             if total > spots.len() { ", ..." } else { "" }
         );
@@ -184,13 +184,13 @@ pub(super) fn describe_missing_old(text: &str, old: &str, new: &str, limit: Dura
     let shown_region = &text[place.region.clone()];
     if shown_lines.len() > MAX_SHOWN_BYTES && shown_region.len() <= MAX_SHOWN_BYTES {
         hint.push_str(&format!(
-            "; the file has {}; retry replace-text-block with it as old_string",
+            "; the file has {}; retry fs-edit with it as old_string",
             Value::from(shown_region)
         ));
         return hint;
     }
     let call = format!(
-        "edit-lines-by-number start_line:{first} end_line:{last} expected_lines:{}",
+        "fs-edit-lines start_line:{first} end_line:{last} expected_lines:{}",
         window_line_count(text)
     );
     if shown_lines.len() <= MAX_SHOWN_BYTES {
@@ -570,7 +570,7 @@ fn scan_chars(
 }
 #[cfg(test)]
 mod tests {
-    use super::super::edit::{edit_item, handle_edit_lines_by_number};
+    use super::super::edit::{edit_item, handle_fs_edit_lines};
     use super::super::make_temp_dir;
     use super::*;
     use serde_json::json;
@@ -578,7 +578,7 @@ mod tests {
     fn hint(text: &str, old: &str, new: &str) -> String {
         describe_missing_old(text, old, new, Duration::from_secs(10))
     }
-    // 제시된 범위와 본문으로 edit-lines-by-number 재시도
+    // 제시된 범위와 본문으로 fs-edit-lines 재시도
     fn retry_from_hint(file: &str, old: &str, new: &str, wrong: &str, right: &str) -> String {
         let dir = make_temp_dir("rust-fs-mcp-edit-hint");
         let path = dir.join("sample.txt");
@@ -601,7 +601,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(lines.contains(wrong), "{lines}");
-        let applied = handle_edit_lines_by_number(&json!({ "items": [{
+        let applied = handle_fs_edit_lines(&json!({ "items": [{
             "file_path": path.display().to_string(),
             "start_line": number("start_line:"),
             "end_line": number("end_line:"),
@@ -626,7 +626,7 @@ mod tests {
             assert_eq!(
                 hint(text, old, "새 문장"),
                 format!(
-                    "; closest text is line 2, 1 character differs; line 2 has \"완료하겠습니다.\" where old_string has {word:?}; line 2 in full: \"작업을 완료하겠습니다.\"; retry edit-lines-by-number start_line:2 end_line:2 expected_lines:3 with new_string, corrected the same way, as replacement"
+                    "; closest text is line 2, 1 character differs; line 2 has \"완료하겠습니다.\" where old_string has {word:?}; line 2 in full: \"작업을 완료하겠습니다.\"; retry fs-edit-lines start_line:2 end_line:2 expected_lines:3 with new_string, corrected the same way, as replacement"
                 )
             );
         }
@@ -658,7 +658,7 @@ mod tests {
         let shown = hint(&text, "const limlt = 100;", "const limit = 200;");
         assert!(
             shown.ends_with(
-                "; the file has \"const limit = 100;\"; retry replace-text-block with it as old_string"
+                "; the file has \"const limit = 100;\"; retry fs-edit with it as old_string"
             ),
             "{shown}"
         );
@@ -670,7 +670,7 @@ mod tests {
         let text = "let alpha = 1;\nkeep\nlet alphb = 1;\n";
         assert_eq!(
             hint(text, "let alphc = 1;", "zzz"),
-            "; ambiguous: 2 places are equally near, 1 character differs: line 1 \"let alpha = 1;\", line 3 \"let alphb = 1;\"; choose one and use edit-lines-by-number with its line range"
+            "; ambiguous: 2 places are equally near, 1 character differs: line 1 \"let alpha = 1;\", line 3 \"let alphb = 1;\"; choose one and use fs-edit-lines with its line range"
         );
         let shown = hint(&"value = 1\n".repeat(40), "valve = 1", "zzz");
         assert!(

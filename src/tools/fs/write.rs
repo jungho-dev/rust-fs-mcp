@@ -1,7 +1,7 @@
 //! write.rs
 //! tools::fs::write
 //!
-//! write-file handler plus the staged commit step shared with the edit tools.
+//! fs-write handler plus the staged commit step shared with the edit tools.
 //! A commit swaps one complete file into the name; staged files of killed servers are swept later.
 //!
 
@@ -53,7 +53,7 @@ const LEFTOVER_AGE: Duration = Duration::from_secs(600);
 static SWEPT_FOLDERS: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 
 // 1. File write tool ----------------------------------------------------------
-pub fn handle_write_file(args: &Value) -> RawResult {
+pub fn handle_fs_write(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -62,7 +62,7 @@ pub fn handle_write_file(args: &Value) -> RawResult {
 
     // 독립 경로만 건드리는 mutation 배치는 병렬(충돌·조상 관계는 순차 폴백).
     let results = run_batch_mutation(items, write_touched, write_item);
-    create_batch_response("write-file", results, false)
+    create_batch_response("fs-write", results, false)
 }
 fn write_item(item: &Value) -> RawResult {
     let Some(path) = item.get("path").and_then(Value::as_str) else {
@@ -623,8 +623,7 @@ fn hash_file_name(name: &str) -> u64 {
 mod tests {
     use super::*;
     use crate::tools::fs::{
-        handle_edit_lines_by_number, handle_read_whole_files, handle_replace_pattern_in_files,
-        handle_replace_text_block, make_temp_dir,
+        handle_fs_edit, handle_fs_edit_lines, handle_fs_read, handle_fs_replace, make_temp_dir,
     };
     use std::time::SystemTime;
 
@@ -633,7 +632,7 @@ mod tests {
         let dir = make_temp_dir("rust-fs-mcp-atomic-write");
         let path = dir.join("sample.txt");
         std::fs::write(&path, "old").unwrap();
-        let result = handle_write_file(&json!({
+        let result = handle_fs_write(&json!({
             "items": [{ "path": path.display().to_string(), "content": "new content" }]
         }));
         assert!(!result.is_error, "{result:?}");
@@ -662,7 +661,7 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
             return;
         }
-        let result = handle_write_file(&json!({
+        let result = handle_fs_write(&json!({
             "items": [{ "path": link.display().to_string(), "content": "new" }]
         }));
         assert!(!result.is_error, "{result:?}");
@@ -690,17 +689,17 @@ mod tests {
 
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sample.txt");
-        let write = handle_write_file(&json!({
+        let write = handle_fs_write(&json!({
             "items": [{ "path": path.display().to_string(), "content": "abc" }]
         }));
         assert!(!write.is_error, "{write:?}");
 
-        let read = handle_read_whole_files(&json!({ "paths": [path.display().to_string()] }));
+        let read = handle_fs_read(&json!({ "paths": [path.display().to_string()] }));
         assert!(!read.is_error);
         fs::remove_dir_all(&dir).unwrap();
     }
     fn write_items(items: Value) -> RawResult {
-        handle_write_file(&json!({ "items": items }))
+        handle_fs_write(&json!({ "items": items }))
     }
     fn temp_files(dir: &Path) -> Vec<PathBuf> {
         std::fs::read_dir(dir)
@@ -785,13 +784,13 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
             }
             for result in [
-                handle_replace_text_block(&json!({ "items": [
+                handle_fs_edit(&json!({ "items": [
                     { "file_path": path, "old_string": "one", "new_string": "1" }
                 ] })),
-                handle_edit_lines_by_number(&json!({ "items": [
+                handle_fs_edit_lines(&json!({ "items": [
                     { "file_path": path, "start_line": 2, "end_line": 2, "replacement": "2" }
                 ] })),
-                handle_replace_pattern_in_files(&json!({ "items": [
+                handle_fs_replace(&json!({ "items": [
                     { "file_path": path, "pattern": "(\\d)\\n", "replacement": "$1;" }
                 ] })),
             ] {
@@ -912,10 +911,10 @@ mod tests {
             }
             let results = [
                 write_items(json!([{ "path": typed, "content": "two\n" }])),
-                handle_replace_text_block(&json!({ "items": [
+                handle_fs_edit(&json!({ "items": [
                     { "file_path": typed, "old_string": "two", "new_string": "three" }
                 ] })),
-                handle_replace_pattern_in_files(&json!({ "items": [
+                handle_fs_replace(&json!({ "items": [
                     { "file_path": typed, "pattern": "three", "replacement": "four" }
                 ] })),
             ];
@@ -940,7 +939,7 @@ mod tests {
             assert!(!result.is_error, "{result:?}");
             assert_eq!(std::fs::read_to_string(&stream).unwrap(), content);
         }
-        let result = handle_replace_text_block(&json!({ "items": [
+        let result = handle_fs_edit(&json!({ "items": [
             { "file_path": stream, "old_string": "one", "new_string": "two" }
         ] }));
         assert!(!result.is_error, "{result:?}");
@@ -1213,26 +1212,21 @@ mod tests {
         let text = path.display().to_string();
         let old = "one\n".repeat(400);
         for stream in [false, cfg!(windows)] {
-            for tool in [
-                "write-file",
-                "replace-text-block",
-                "edit-lines-by-number",
-                "replace-pattern-in-files",
-            ] {
+            for tool in ["fs-write", "fs-edit", "fs-edit-lines", "fs-replace"] {
                 std::fs::write(&path, &old).unwrap();
                 if stream {
                     std::fs::write(format!("{text}:meta"), "meta").unwrap();
                 }
                 let mut reader = File::open(&path).unwrap();
                 let result = match tool {
-                    "write-file" => write_items(json!([{ "path": text, "content": "two\n" }])),
-                    "replace-text-block" => handle_replace_text_block(&json!({ "items": [{
+                    "fs-write" => write_items(json!([{ "path": text, "content": "two\n" }])),
+                    "fs-edit" => handle_fs_edit(&json!({ "items": [{
                         "file_path": text, "old_string": old, "new_string": "two\n"
                     }] })),
-                    "edit-lines-by-number" => handle_edit_lines_by_number(&json!({ "items": [{
+                    "fs-edit-lines" => handle_fs_edit_lines(&json!({ "items": [{
                         "file_path": text, "start_line": 1, "end_line": 400, "replacement": "two"
                     }] })),
-                    _ => handle_replace_pattern_in_files(&json!({ "items": [{
+                    _ => handle_fs_replace(&json!({ "items": [{
                         "file_path": text, "pattern": "(one\\n)+", "replacement": "two\n"
                     }] })),
                 };

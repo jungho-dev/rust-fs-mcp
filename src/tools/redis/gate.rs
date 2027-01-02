@@ -1,7 +1,7 @@
 //! gate.rs
 //! tools::redis::gate
 //!
-//! run-redis-command gate: every command of a call is checked before anything is sent.
+//! db-redis gate: every command of a call is checked before anything is sent.
 //! Rejects server escape, admin changes, and commands that stall or swap data for every client (R1),
 //! streaming (R2), connection state changes (R3), Lua scripting (R4),
 //! blocking waits outside 1 ms to timeout_ms minus 500 ms (R5), and unpaired MULTI.
@@ -199,14 +199,14 @@ pub(super) fn check_command_batch(commands: &[Vec<String>], timeout_ms: u64) -> 
         };
         if let Some(reason) = reason {
             return Err(format!(
-                "Rejected by the run-redis-command gate (command {number}): {reason}"
+                "Rejected by the db-redis gate (command {number}): {reason}"
             ));
         }
 
         // 3. MULTI 짝
         if name == "MULTI" && open_multi.is_some() {
             return Err(format!(
-                "Rejected by the run-redis-command gate (command {number}): nested MULTI at command {number}"
+                "Rejected by the db-redis gate (command {number}): nested MULTI at command {number}"
             ));
         }
         match name.as_str() {
@@ -219,7 +219,7 @@ pub(super) fn check_command_batch(commands: &[Vec<String>], timeout_ms: u64) -> 
     // 4. 닫히지 않은 MULTI
     if let Some(number) = open_multi {
         return Err(format!(
-            "Rejected by the run-redis-command gate (command {number}): MULTI at command {number} has no EXEC or DISCARD later in this call"
+            "Rejected by the db-redis gate (command {number}): MULTI at command {number} has no EXEC or DISCARD later in this call"
         ));
     }
     Ok(())
@@ -242,7 +242,7 @@ mod tests {
     fn rejects_server_escape_and_admin_changes() {
         assert_eq!(
             rejection(&[&["GET", "k"], &["MIGRATE", "h", "1", "k", "0", "5"]]),
-            "Rejected by the run-redis-command gate (command 2): `MIGRATE` can make the server reach an address outside config.toml or change the server itself; run it with redis-cli outside this tool"
+            "Rejected by the db-redis gate (command 2): `MIGRATE` can make the server reach an address outside config.toml or change the server itself; run it with redis-cli outside this tool"
         );
         assert!(rejection(&[&["config", "set", "dir", "/tmp"]]).contains("`CONFIG SET` can make"));
         assert!(rejection(&[&["CONFIG"]]).contains("`CONFIG` can make"));
@@ -251,7 +251,7 @@ mod tests {
         assert!(rejection(&[&["replicaof", "h", "1"]]).contains("`REPLICAOF`"));
         assert_eq!(
             rejection(&[&["sentinel", "set", "m", "k", "v"]]),
-            "Rejected by the run-redis-command gate (command 1): `SENTINEL SET` can make the server reach an address outside config.toml or change the server itself; run it with redis-cli outside this tool"
+            "Rejected by the db-redis gate (command 1): `SENTINEL SET` can make the server reach an address outside config.toml or change the server itself; run it with redis-cli outside this tool"
         );
         assert!(
             rejection(&[&["SENTINEL", "MONITOR", "m", "10.0.0.9", "6379", "2"]])
@@ -314,21 +314,21 @@ mod tests {
     fn rejects_streaming_state_and_scripting() {
         assert_eq!(
             rejection(&[&["subscribe", "c"]]),
-            "Rejected by the run-redis-command gate (command 1): `SUBSCRIBE` streams messages without end; this tool runs request-reply commands only (PUBLISH and PUBSUB work)"
+            "Rejected by the db-redis gate (command 1): `SUBSCRIBE` streams messages without end; this tool runs request-reply commands only (PUBLISH and PUBSUB work)"
         );
         assert_eq!(
             rejection(&[&["select", "1"]]),
-            "Rejected by the run-redis-command gate (command 1): `SELECT` would switch the cached connection's database; pass the db argument instead"
+            "Rejected by the db-redis gate (command 1): `SELECT` would switch the cached connection's database; pass the db argument instead"
         );
         assert_eq!(
             rejection(&[&["Hello", "3"]]),
-            "Rejected by the run-redis-command gate (command 1): `HELLO` changes the connection's identity, protocol, or reply flow, which come from config.toml"
+            "Rejected by the db-redis gate (command 1): `HELLO` changes the connection's identity, protocol, or reply flow, which come from config.toml"
         );
         assert!(rejection(&[&["client", "reply", "off"]]).contains("`CLIENT REPLY` changes"));
         assert!(rejection(&[&["AUTH", "pw"]]).contains("`AUTH` changes"));
         assert_eq!(
             rejection(&[&["eval", "return 1", "0"]]),
-            "Rejected by the run-redis-command gate (command 1): `EVAL` runs server-side Lua, which can call MIGRATE and reach other addresses, so scripting is off"
+            "Rejected by the db-redis gate (command 1): `EVAL` runs server-side Lua, which can call MIGRATE and reach other addresses, so scripting is off"
         );
         assert!(rejection(&[&["function", "load", "x"]]).contains("`FUNCTION LOAD` runs"));
         assert!(rejection(&[&["FCALL_RO", "f", "0"]]).contains("`FCALL_RO` runs"));
@@ -337,7 +337,7 @@ mod tests {
     fn bounds_blocking_waits_by_the_call_timeout() {
         assert_eq!(
             rejection(&[&["blpop", "k", "0"]]),
-            "Rejected by the run-redis-command gate (command 1): `BLPOP` blocks for 0 ms (0 = forever); use 1 to 2500 ms (timeout_ms minus 500) so the reply arrives before the call times out"
+            "Rejected by the db-redis gate (command 1): `BLPOP` blocks for 0 ms (0 = forever); use 1 to 2500 ms (timeout_ms minus 500) so the reply arrives before the call times out"
         );
         assert!(rejection(&[&["BLPOP", "k", "3"]]).contains("blocks for 3000 ms"));
         assert!(
@@ -364,7 +364,7 @@ mod tests {
         assert!(rejection(&[&["WAITAOF", "1", "0", "0"]]).contains("`WAITAOF` blocks"));
         assert_eq!(
             rejection(&[&["BLPOP", "k", "0x0"]]),
-            "Rejected by the run-redis-command gate (command 1): `BLPOP` block time `0x0` must be a plain decimal number"
+            "Rejected by the db-redis gate (command 1): `BLPOP` block time `0x0` must be a plain decimal number"
         );
         assert!(rejection(&[&["BLPOP", "k", "1e3"]]).contains("block time `1e3`"));
         assert!(rejection(&[&["WAIT", "1", "-1"]]).contains("block time `-1`"));
@@ -434,7 +434,7 @@ mod tests {
     fn truncates_second_block_times_to_whole_milliseconds() {
         assert_eq!(
             rejection(&[&["BLPOP", "k", "0.0001"]]),
-            "Rejected by the run-redis-command gate (command 1): `BLPOP` blocks for 0 ms (0 = forever); use 1 to 2500 ms (timeout_ms minus 500) so the reply arrives before the call times out"
+            "Rejected by the db-redis gate (command 1): `BLPOP` blocks for 0 ms (0 = forever); use 1 to 2500 ms (timeout_ms minus 500) so the reply arrives before the call times out"
         );
         assert_eq!(check_rows(&[&["BLPOP", "k", "0.001"]], 3_000), Ok(()));
     }
@@ -450,11 +450,11 @@ mod tests {
         assert_eq!(check_rows(paired, 3_000), Ok(()));
         assert_eq!(
             rejection(&[&["MULTI"], &["multi"], &["EXEC"]]),
-            "Rejected by the run-redis-command gate (command 2): nested MULTI at command 2"
+            "Rejected by the db-redis gate (command 2): nested MULTI at command 2"
         );
         assert_eq!(
             rejection(&[&["GET", "k"], &["MULTI"], &["SET", "k", "v"]]),
-            "Rejected by the run-redis-command gate (command 2): MULTI at command 2 has no EXEC or DISCARD later in this call"
+            "Rejected by the db-redis gate (command 2): MULTI at command 2 has no EXEC or DISCARD later in this call"
         );
     }
 }

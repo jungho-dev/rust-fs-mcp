@@ -15,8 +15,8 @@
     - 빌드용으로 그 `[env]` 절은 `CC`, `CXX`, `CMAKE_GENERATOR=Ninja`, `BORING_BSSL_RUST_CPPLIB=c++`, `LIBCLANG_PATH`, `LIBSQLITE3_FLAGS`와, `x86_64_pc_windows_gnullvm` 타깃용 `CC_*`, `CXX_*`, `AR_*`, `BINDGEN_EXTRA_CLANG_ARGS_*`를 설정하며, 같은 이름의 환경 변수가 있으면 그 값이 우선함
 3. **런타임**
     - git 도구를 쓸 때만 PATH의 `git` 필요
-    - `replace-pattern-in-files` `mode: "ast"`를 쓸 때만 선택 설치인 `ast-grep` CLI가 PATH에 필요
-    - 선택 설치인 `pdftotext`는 `read-whole-files`, `fetch-page-text`, `search-web` `fetchTop`의 PDF 텍스트에만, `magick`은 `read-whole-files`의 이미지 변환과 축소에만 필요하며, `RUST_FS_MCP_PDFTOTEXT`, `RUST_FS_MCP_MAGICK`에 절대 경로를 주거나 PATH에 둠
+    - `fs-replace` `mode: "ast"`를 쓸 때만 선택 설치인 `ast-grep` CLI가 PATH에 필요
+    - 선택 설치인 `pdftotext`는 `fs-read`, `web-fetch`, `web-search` `fetchTop`의 PDF 텍스트에만, `magick`은 `fs-read`의 이미지 변환과 축소에만 필요하며, `RUST_FS_MCP_PDFTOTEXT`, `RUST_FS_MCP_MAGICK`에 절대 경로를 주거나 PATH에 둠
     - 외부 프로그램은 모두 셸 없이 실행하며 경로는 argv 항목 하나로 전달
 
 ### 2. 호스트 빌드
@@ -43,7 +43,7 @@ cargo build --release --target aarch64-apple-darwin
 ### 4. cargo install
 
 1. **SQLite 수학 함수**
-    - SQLite 수학 함수(`sqrt()` 등)가 필요하면 그 빌드의 환경 변수에 `LIBSQLITE3_FLAGS=SQLITE_ENABLE_MATH_FUNCTIONS`를 설정함. `cargo install`은 이 저장소의 `.cargo/config.toml`을 읽지 않으므로 변수가 없으면 `run-sqlite-sql`에 수학 함수가 없음. 릴리스 아카이브에는 들어 있음
+    - SQLite 수학 함수(`sqrt()` 등)가 필요하면 그 빌드의 환경 변수에 `LIBSQLITE3_FLAGS=SQLITE_ENABLE_MATH_FUNCTIONS`를 설정함. `cargo install`은 이 저장소의 `.cargo/config.toml`을 읽지 않으므로 변수가 없으면 `db-sqlite`에 수학 함수가 없음. 릴리스 아카이브에는 들어 있음
 
 ---
 
@@ -71,15 +71,15 @@ cargo test --locked
 
 1. **테스트 범위**
     - 각 모듈 안의 unit test가 핵심 동작을 검증
-    - `tests/tool_matrix.rs`가 항상 노출되는 catalog 도구 전부(26개, Windows는 `list-processes` 포함)를 dispatch로 호출해 catalog와 dispatcher의 일치를 확인하고, config.toml 절이 없는 `query-mysql-readonly`와 `run-redis-command`가 켜는 방법 안내 오류를 반환하는지 확인
+    - `tests/tool_matrix.rs`가 항상 노출되는 catalog 도구 전부(26개, Windows는 `os-processes` 포함)를 dispatch로 호출해 catalog와 dispatcher의 일치를 확인하고, config.toml 절이 없는 `db-mysql`과 `db-redis`가 켜는 방법 안내 오류를 반환하는지 확인
     - MySQL 클라이언트 unit test는 테스트 전용 loopback 서버를 상대로 실행되므로 데이터베이스가 필요 없으며, Redis 클라이언트 테스트도 테스트 전용 loopback Redis 서버로 같은 방식임
-    - PATH에 `ast-grep` CLI가 있으면 `replace-pattern-in-files` `mode: "ast"` 치환 테스트를 실행하고, 없으면 치환 테스트를 건너뜀
+    - PATH에 `ast-grep` CLI가 있으면 `fs-replace` `mode: "ast"` 치환 테스트를 실행하고, 없으면 치환 테스트를 건너뜀
     - 인자 테스트는 모든 catalog 도구에 잘못된 키, 타입, 형태를 dispatch로 보내고, stdio 테스트는 stdin이 닫힌 뒤 서버가 종료되는지 확인
     - panic 테스트는 실제 stdio 서버 안에서 도구에 panic을 일으켜, 그 호출이 도구 이름을 담은 오류를 받는지, 뒤 호출이 계속 동작하는지, release 프로필이 unwind하는지 확인
     - `tests/isolation.rs`는 실제 stdio 서버로 확인: 폭주하는 fancy-regex 검색·치환이 제때 kill되고 같은 서버가 계속 응답하며, crash한 worker는 그 항목만 실패시키고, worker 결과가 프로세스 내 엔진과 같고, fancy 항목만 worker를 띄우며, worker는 부모가 사라지거나 예산이 지나면 종료됨
     - 유휴 대기 worker가 다음 작업을 처리하고, 작업 timeout에 kill되며, 서버와 함께 종료되는지도 확인
     - `tests/web_runtime.rs`는 실제 서버의 웹 도구를 loopback HTTP 서버 상대로 확인: 프로파일 헤더, 순수 403 재시도, 주소와 redirect 거부, 읽을 수 없는 페이지, charset, 실패하거나 취소된 다운로드, `ureq` 전송
-    - `tests/sqlite_query.rs`는 임시 데이터베이스에서 `run-sqlite-sql`을 실행: 값 타입, 트랜잭션, 잠금 대기, 시간 초과, 취소, 읽기 전용 모드, 행 상한
+    - `tests/sqlite_query.rs`는 임시 데이터베이스에서 `db-sqlite`를 실행: 값 타입, 트랜잭션, 잠금 대기, 시간 초과, 취소, 읽기 전용 모드, 행 상한
     - `tests/process_cleanup.rs`는 실제 서버로 호출 취소, stdin 종료, 서버 강제 종료를 실행해, 도구가 시작한 프로세스가 모두 사라지고 멈춘 git 쓰기가 잠금 파일을 남기지 않는지 확인
     - 검색 엔진 파싱은 `tests/fixtures/web-search/`에 저장한 결과 페이지로 검사
 2. **테스트 격리**

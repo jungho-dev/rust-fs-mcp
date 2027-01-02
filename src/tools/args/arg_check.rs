@@ -212,17 +212,17 @@ fn describe_unknown_key(
     known.sort_unstable();
     known.dedup();
     if let Some(close) = get_close_matches(key, &known, 1, CLOSE_KEY_RATIO).first() {
-        return format!("{key} is not a {tool_name} option; did you mean {close}?");
+        return format!("{key} is not an option of {tool_name}; did you mean {close}?");
     }
-    let line_range = matches!(tool_name, "read-whole-files" | "search-file-contents")
+    let line_range = matches!(tool_name, "fs-read" | "fs-search")
         && LINE_KEYS.iter().any(|name| same_name(name, key));
     let advice = if line_range {
-        "for a line range use read-file-lines; "
+        "for a line range use fs-lines; "
     } else {
         ""
     };
     format!(
-        "{key} is not a {tool_name} option; {advice}accepted: {}",
+        "{key} is not an option of {tool_name}; {advice}accepted: {}",
         known.join(", ")
     )
 }

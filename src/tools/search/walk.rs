@@ -133,10 +133,10 @@ pub(super) enum WalkWorkload {
 const WALK_PROBE_ENTRIES: usize = 256;
 const WALK_PROBE_LIMIT_MS: u64 = 2;
 // 내용 스캔 중간 구간: 실측(2026-11, Windows) 90파일 12.6→8.8ms, 200파일 25.6→14.0ms(1→4스레드),
-// 10~32파일은 단일 스레드가 최선. 이름 스캔(find-paths-by-attributes)은 4스레드 이득이 없다(6.40 대 6.59ms).
+// 10~32파일은 단일 스레드가 최선. 이름 스캔(fs-find)은 4스레드 이득이 없다(6.40 대 6.59ms).
 const WALK_MID_ENTRIES: usize = 48;
 const WALK_MID_THREADS: usize = 4;
-// search-file-contents 단독 구간: 흔한 패턴의 상한 검색은 이 안에 끝나 프로브·스레드 기동이 없다.
+// fs-search 단독 구간: 흔한 패턴의 상한 검색은 이 안에 끝나 프로브·스레드 기동이 없다.
 const SOLO_LIMIT_US: u64 = 1_000;
 const SOLO_FILE_BYTES: u64 = 1024 * 1024;
 // 줄 하나(multiline은 파일)의 메모리 상한과 격리 전환 길이
@@ -147,7 +147,7 @@ const LOOK_LIMIT_MS: u64 = 50;
 const LOOK_MATCHES: usize = 50;
 // 상한 뒤 재집계 시간 (테스트는 부하에 흔들리지 않게 넉넉히)
 const COUNT_LIMIT_MS: u64 = if cfg!(test) { 10_000 } else { 50 };
-// find-paths-by-attributes 순회 규칙 (search-file-contents 목록 판정의 기준)
+// fs-find 순회 규칙 (fs-search 목록 판정의 기준)
 pub(super) fn ignore_walk_builder(
     root: &Path,
     include_hidden: bool,

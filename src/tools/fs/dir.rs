@@ -1,7 +1,7 @@
 //! dir.rs
 //! tools::fs::dir
 //!
-//! create-folder and show-folder-tree handlers with the native recursive walk and exclude-pattern matching.
+//! fs-mkdir and fs-tree handlers with the native recursive walk and exclude-pattern matching.
 //!
 
 use super::shared::{path_touched, usize_field};
@@ -20,7 +20,7 @@ use std::path::Path;
 const SHOWN_UNREADABLE: usize = 5;
 
 // 1. Directory tools ----------------------------------------------------------
-pub fn handle_create_folder(args: &Value) -> RawResult {
+pub fn handle_fs_mkdir(args: &Value) -> RawResult {
     let Some(paths) = args.get("paths").and_then(Value::as_array) else {
         return RawResult::error("paths must be an array (e.g. paths:[\"C:/absolute/path\"])");
     };
@@ -31,9 +31,9 @@ pub fn handle_create_folder(args: &Value) -> RawResult {
         .map(|path| json!({ "path": path }))
         .collect::<Vec<_>>();
     let results = run_batch_mutation(&items, path_touched, mkdir_item);
-    create_batch_response("create-folder", results, false)
+    create_batch_response("fs-mkdir", results, false)
 }
-pub fn handle_show_folder_tree(args: &Value) -> RawResult {
+pub fn handle_fs_tree(args: &Value) -> RawResult {
     let allow_missing = bool_field(args, "allowMissing", false);
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
@@ -44,7 +44,7 @@ pub fn handle_show_folder_tree(args: &Value) -> RawResult {
     let results = run_batch_parallel(items, parallel_plan(), move |item| {
         list_dir_item(item, allow_missing)
     });
-    create_batch_response("show-folder-tree", results, true)
+    create_batch_response("fs-tree", results, true)
 }
 fn mkdir_item(item: &Value) -> RawResult {
     let Some(path) = item.get("path").and_then(Value::as_str) else {
@@ -103,7 +103,7 @@ fn list_dir_item(item: &Value, allow_missing: bool) -> RawResult {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    // search-file-contents와 동일한 기본 제외: 대형 산출물 디렉터리는 리스팅 노이즈와
+    // fs-search와 동일한 기본 제외: 대형 산출물 디렉터리는 리스팅 노이즈와
     // maxEntries 소진의 주범. 대상 경로가 그 내부이거나 noDefaultExcludes:true면 끈다.
     let own_excludes = excludes.len();
     if !bool_field(item, "noDefaultExcludes", false) && !path_in_heavy_dir(&path) {
@@ -561,7 +561,7 @@ mod tests {
         fs::write(dir.join("target").join("skip.txt"), "skip").unwrap();
         fs::write(dir.join("src").join("keep.txt"), "keep").unwrap();
 
-        let result = handle_show_folder_tree(&json!({
+        let result = handle_fs_tree(&json!({
             "items": [{
                 "path": dir.display().to_string(),
                 "depth": 2,
@@ -665,7 +665,7 @@ mod tests {
         fs::create_dir_all(dir.join(".git")).unwrap();
         fs::create_dir_all(dir.join("src")).unwrap();
 
-        let hidden = handle_show_folder_tree(&json!({
+        let hidden = handle_fs_tree(&json!({
             "items": [{ "path": dir.display().to_string(), "depth": 2 }]
         }));
         assert!(!hidden.is_error, "{hidden:?}");
@@ -674,7 +674,7 @@ mod tests {
         assert!(!text.contains("node_modules"), "{text}");
         assert!(!text.contains(".git"), "{text}");
 
-        let listed = handle_show_folder_tree(&json!({
+        let listed = handle_fs_tree(&json!({
             "items": [{ "path": dir.display().to_string(), "depth": 2, "noDefaultExcludes": true }]
         }));
         assert!(!listed.is_error, "{listed:?}");

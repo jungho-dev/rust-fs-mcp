@@ -1,7 +1,7 @@
 //! render.rs
 //! tools::redis::render
 //!
-//! run-redis-command output: one JSON line per command, reply values mapped to JSON, and the stop and truncation tails.
+//! db-redis output: one JSON line per command, reply values mapped to JSON, and the stop and truncation tails.
 //! Bulk text stays a string when it is UTF-8, otherwise {"base64":..}; a cut reply carries truncated:true.
 //!
 

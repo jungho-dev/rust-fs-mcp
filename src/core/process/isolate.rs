@@ -29,7 +29,7 @@ pub(super) const GUARD_OP: &str = "guard";
 // 작업·응답 봉투 버전 (2: 스팬 기록 스트림)
 pub const PROTOCOL_VERSION: u64 = 2;
 pub(crate) const FANCY_BACKTRACK_LIMIT: usize = 1_000_000;
-// 수집형 응답 상한 (search-file-contents)
+// 수집형 응답 상한 (fs-search)
 const MAX_REPLY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_JOB_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_STDERR_BYTES: u64 = 64 * 1024;
@@ -364,7 +364,7 @@ fn run_child(
 
     // 2. 청크 전달, 파이프 종료, 기한 또는 요청 취소 대기
     // 취소된 요청은 응답을 보내지 않으므로 기한 초과와 같은 kill 경로를 타도 결과 의미가 없다.
-    // replace-pattern-in-files 는 쓰기 전 계획 단계에서만 이 경로를 쓰므로(all-or-nothing) 부분 쓰기가 없다.
+    // fs-replace 는 쓰기 전 계획 단계에서만 이 경로를 쓰므로(all-or-nothing) 부분 쓰기가 없다.
     let cancel = current_cancel_flag();
     let mut open_pipes = 2usize;
     let mut stdout_ok = true;
@@ -620,13 +620,13 @@ fn dispatch_job(
     let job = &envelope["job"];
     match job["op"].as_str() {
         Some("fancy-spans") => write_fancy_spans(job, out),
-        Some("search-file-contents") => Ok(search_job(job)),
+        Some("fs-search") => Ok(search_job(job)),
         other => Ok(Err(format!("unknown isolated job op {other:?}"))),
     }
 }
 
 // 5. Fancy-regex spans --------------------------------------------------------
-// replace-pattern-in-files 컴파일 옵션 (부모·워커 공용)
+// fs-replace 컴파일 옵션 (부모·워커 공용)
 pub(crate) struct FancyPattern<'p> {
     pub(crate) source: &'p str,
     pub(crate) ignore_case: bool,
@@ -1171,13 +1171,13 @@ mod tests {
     fn jobs_check_version_and_op() {
         let search = |_: &Value| Ok(json!("searched"));
         let mut out = Vec::new();
-        let stale = json!({ "v": 1, "job": { "op": "search-file-contents" } });
+        let stale = json!({ "v": 1, "job": { "op": "fs-search" } });
         let rejected = dispatch_job(&stale, search, &mut out).unwrap();
         assert!(rejected.unwrap_err().contains("version"));
         let unknown = json!({ "v": PROTOCOL_VERSION, "job": { "op": "nope" } });
         let rejected = dispatch_job(&unknown, search, &mut out).unwrap();
         assert!(rejected.unwrap_err().contains("unknown"));
-        let routed = json!({ "v": PROTOCOL_VERSION, "job": { "op": "search-file-contents" } });
+        let routed = json!({ "v": PROTOCOL_VERSION, "job": { "op": "fs-search" } });
         let routed = dispatch_job(&routed, search, &mut out).unwrap();
         assert_eq!(routed, Ok(json!("searched")));
         assert!(out.is_empty());

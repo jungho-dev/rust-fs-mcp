@@ -1,7 +1,7 @@
 //! edit.rs
 //! tools::fs::edit
 //!
-//! replace-text-block (exact block replace) and edit-lines-by-number (1-based line range replace) handlers.
+//! fs-edit (exact block replace) and fs-edit-lines (1-based line range replace) handlers.
 //! Both keep the file's legacy encoding, BOM, and dominant EOL style, and commit once per file and call.
 //! dryRun:true runs every validation and the encode, then returns the unified diff instead of writing.
 //!
@@ -27,7 +27,7 @@ enum EditKind {
 }
 
 // 1. Edit tools ---------------------------------------------------------------
-pub fn handle_replace_text_block(args: &Value) -> RawResult {
+pub fn handle_fs_edit(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -36,13 +36,9 @@ pub fn handle_replace_text_block(args: &Value) -> RawResult {
 
     // diff 줄바꿈 보존 (dryRun 한정)
     let full = items.iter().any(|item| bool_field(item, "dryRun", false));
-    create_batch_response(
-        "replace-text-block",
-        run_edits(items, EditKind::Block),
-        full,
-    )
+    create_batch_response("fs-edit", run_edits(items, EditKind::Block), full)
 }
-pub fn handle_edit_lines_by_number(args: &Value) -> RawResult {
+pub fn handle_fs_edit_lines(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -50,21 +46,17 @@ pub fn handle_edit_lines_by_number(args: &Value) -> RawResult {
     };
 
     let full = items.iter().any(|item| bool_field(item, "dryRun", false));
-    create_batch_response(
-        "edit-lines-by-number",
-        run_edits(items, EditKind::Lines),
-        full,
-    )
+    create_batch_response("fs-edit-lines", run_edits(items, EditKind::Lines), full)
 }
 pub(super) fn edit_item(item: &Value) -> RawResult {
     edit_group(&[item], EditKind::Block)
         .pop()
-        .unwrap_or_else(|| RawResult::error("replace-text-block lost an item result"))
+        .unwrap_or_else(|| RawResult::error("fs-edit lost an item result"))
 }
 fn edit_lines_item(item: &Value) -> RawResult {
     edit_group(&[item], EditKind::Lines)
         .pop()
-        .unwrap_or_else(|| RawResult::error("edit-lines-by-number lost an item result"))
+        .unwrap_or_else(|| RawResult::error("fs-edit-lines lost an item result"))
 }
 // 한 호출에서 같은 파일을 여러 번 고치면 판독과 기록을 한 번으로 묶는다
 fn run_edits(items: &[Value], kind: EditKind) -> Vec<BatchItem> {
@@ -901,14 +893,14 @@ mod tests {
                 "eol": "lf"
             }))
         );
-        let batch = handle_replace_text_block(&json!({"items": [{
+        let batch = handle_fs_edit(&json!({"items": [{
             "file_path": display,
             "old_string": "one",
             "new_string": "ONE"
         }]}));
         assert_eq!(
             batch.content[0]["text"],
-            format!("replace-text-block: 1/1 succeeded\n\n- [1] OK {display}")
+            format!("fs-edit: 1/1 succeeded\n\n- [1] OK {display}")
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "ONE\nTWO\nTHREE\n");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1086,7 +1078,7 @@ mod tests {
         let path = dir.join("sample.txt");
         std::fs::write(&path, "one\ntwo\n").unwrap();
 
-        let batch = handle_replace_text_block(&json!({"items": [{
+        let batch = handle_fs_edit(&json!({"items": [{
             "file_path": path.display().to_string(),
             "old_string": "two",
             "new_string": "TWO",
@@ -1098,7 +1090,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
-        let lines = handle_edit_lines_by_number(&json!({"items": [{
+        let lines = handle_fs_edit_lines(&json!({"items": [{
             "file_path": path.display().to_string(),
             "start_line": 1,
             "replacement": "ONE",
@@ -1288,7 +1280,7 @@ mod tests {
         std::fs::write(&path, &euc).unwrap();
         std::fs::write(&other, "keep\n").unwrap();
         let display = path.display().to_string();
-        let batch = handle_replace_text_block(&json!({"items": [
+        let batch = handle_fs_edit(&json!({"items": [
             { "file_path": display, "old_string": "하나", "new_string": "일" },
             { "file_path": display, "old_string": "둘", "new_string": "🙂" },
             { "file_path": other.display().to_string(), "old_string": "keep", "new_string": "kept" },
@@ -1305,7 +1297,7 @@ mod tests {
         // 앞 항목이 고친 파일을 뒤 항목이 본문으로 읽는 배치
         let source = dir.join("source.txt");
         std::fs::write(&source, "old").unwrap();
-        let chained = handle_replace_text_block(&json!({"items": [
+        let chained = handle_fs_edit(&json!({"items": [
             { "file_path": source.display().to_string(), "old_string": "old", "new_string": "mid" },
             { "file_path": source.display().to_string(), "old_string": "mid", "new_string": "new" },
             { "file_path": other.display().to_string(), "old_string": "kept",
@@ -1391,11 +1383,11 @@ mod tests {
             let (from, to) = (format!("{key}{index:03}=0"), format!("{key}{index:03}=1"));
             let line = 2 * index + if key == "a" { 1 } else { 2 };
             let result = match job["tool"].as_str().unwrap() {
-                "replace-text-block" => handle_replace_text_block(&json!({"items": [
+                "fs-edit" => handle_fs_edit(&json!({"items": [
                     { "file_path": path, "old_string": from, "new_string": to }]})),
-                "edit-lines-by-number" => handle_edit_lines_by_number(&json!({"items": [
+                "fs-edit-lines" => handle_fs_edit_lines(&json!({"items": [
                     { "file_path": path, "start_line": line, "replacement": to }]})),
-                _ => crate::tools::fs::handle_replace_pattern_in_files(&json!({"items": [
+                _ => crate::tools::fs::handle_fs_replace(&json!({"items": [
                     { "file_path": path, "pattern": from, "replacement": to }]})),
             };
             assert!(!result.is_error, "{result:?}");
@@ -1424,11 +1416,7 @@ mod tests {
     #[test]
     fn two_processes_keep_every_update() {
         let dir = make_temp_dir("rust-fs-mcp-edit-two-process");
-        for tool in [
-            "replace-text-block",
-            "edit-lines-by-number",
-            "replace-pattern-in-files",
-        ] {
+        for tool in ["fs-edit", "fs-edit-lines", "fs-replace"] {
             let path = dir.join(format!("{tool}.txt"));
             let initial: String = (0..150)
                 .map(|index| format!("a{index:03}=0\nb{index:03}=0\n"))
@@ -1498,7 +1486,7 @@ mod tests {
         std::fs::write(&source, "one").unwrap();
         std::fs::write(&path, "mark\n").unwrap();
         let source = source.display().to_string();
-        let batch = handle_replace_text_block(&json!({ "items": [
+        let batch = handle_fs_edit(&json!({ "items": [
             { "file_path": source, "old_string": "one", "new_string": "two" },
             { "file_path": path.display().to_string(), "old_string": "mark", "new_string_path": source },
             { "file_path": source, "old_string": "two", "new_string": "three" }
@@ -1522,7 +1510,7 @@ mod tests {
             .open(&path)
             .unwrap();
         let display = path.display().to_string();
-        let batch = handle_replace_text_block(&json!({ "items": [
+        let batch = handle_fs_edit(&json!({ "items": [
             { "file_path": display, "old_string": "one", "new_string": "1" },
             { "file_path": display, "old_string": "two", "new_string": "2" }
         ] }));
@@ -1572,7 +1560,7 @@ mod tests {
         std::fs::write(&path, "one\n").unwrap();
         let plain = path.display().to_string();
         let lower = dir.join("sample.txt").display().to_string();
-        let result = handle_replace_text_block(&json!({ "items": [
+        let result = handle_fs_edit(&json!({ "items": [
             { "file_path": plain, "old_string": "one", "new_string": "two" },
             { "file_path": lower, "old_string": "two", "new_string": "three" },
             { "file_path": plain, "old_string": "three", "new_string": "four" }

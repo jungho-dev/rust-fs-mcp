@@ -1,7 +1,7 @@
 //! fetch.rs
 //! tools::web::fetch
 //!
-//! fetch-page-text handler: native HTTPS fetch, bot-challenge fallback sources, dump rendering,
+//! web-fetch handler: native HTTPS fetch, bot-challenge fallback sources, dump rendering,
 //! PDF text through pdftotext, char-window paging over recently rendered pages, and errors for
 //! every response that carries no readable content (non-2xx, challenge, login wall, binary, empty).
 //! A nearly empty page that could not be completed carries a note.
@@ -29,7 +29,7 @@ const PAGE_CACHE_TTL: Duration = Duration::from_secs(300);
 const PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 static PAGE_CACHE: Mutex<VecDeque<CachedPage>> = Mutex::new(VecDeque::new());
 
-// 1. fetch-page-text (TIER-1 native HTTPS) ------------------------------------
+// 1. web-fetch (TIER-1 native HTTPS) ------------------------------------------
 // 렌더 결과 페이징 창 (문자 단위)
 #[derive(Clone, Copy)]
 struct PageWindow {
@@ -68,7 +68,7 @@ struct CachedPage {
     stored: Instant,
 }
 
-pub fn handle_fetch_page_text(args: &Value) -> RawResult {
+pub fn handle_web_fetch(args: &Value) -> RawResult {
     let default_dump = opt_str(args, "dump").unwrap_or("markdown").to_string();
     let opts = fetch_options(args, FetchOptions::default().max_bytes);
     let allow_private = false;
@@ -92,7 +92,7 @@ pub fn handle_fetch_page_text(args: &Value) -> RawResult {
     let results = run_batch_parallel(&items, FETCH_PLAN, move |item| {
         fetch_one(item, &opts, &default_dump, allow_private, window)
     });
-    create_batch_response("fetch-page-text", results, true)
+    create_batch_response("web-fetch", results, true)
 }
 
 fn fetch_one(
@@ -345,7 +345,7 @@ fn render_page(
     );
     let save_hint = |kind: &str| {
         format!(
-            "{origin} is {kind} ({} bytes, {}), not text; save it with download-url-to-file, then open it with read-whole-files",
+            "{origin} is {kind} ({} bytes, {}), not text; save it with web-download, then open it with fs-read",
             page.body.len(),
             page.content_type
         )
@@ -457,7 +457,7 @@ mod tests {
     fn web_fetch_blocks_private() {
         // loopback(localhost)은 이제 허용되지만, 메타데이터 등 사설 주소는 SSRF guard가 계속 차단한다.
         let result =
-            handle_fetch_page_text(&json!({ "url": "http://169.254.169.254/latest/meta-data/" }));
+            handle_web_fetch(&json!({ "url": "http://169.254.169.254/latest/meta-data/" }));
         assert!(result.is_error);
         let text = result.content[0]["text"].as_str().unwrap_or_default();
         assert!(text.contains("169.254.169.254") || text.to_lowercase().contains("blocked"));
@@ -474,7 +474,7 @@ mod tests {
                 body.len()
             )
         });
-        let result = handle_fetch_page_text(&json!({ "url": url }));
+        let result = handle_web_fetch(&json!({ "url": url }));
         server.join().unwrap();
         assert!(result.is_error, "{result:?}");
         let text = serde_json::to_string(&result.content).unwrap();
@@ -495,7 +495,7 @@ mod tests {
                     body.len()
                 )
             });
-            let result = handle_fetch_page_text(&json!({ "url": url, "fallback": fallback }));
+            let result = handle_web_fetch(&json!({ "url": url, "fallback": fallback }));
             server.join().unwrap();
             assert!(result.is_error, "{result:?}");
             let text = result.content[0]["text"].as_str().unwrap_or_default();
@@ -518,7 +518,7 @@ mod tests {
                 body.len()
             )
         });
-        let result = handle_fetch_page_text(&json!({ "url": url }));
+        let result = handle_web_fetch(&json!({ "url": url }));
         server.join().unwrap();
         assert!(result.is_error, "{result:?}");
         let text = result.content[0]["text"].as_str().unwrap_or_default();
@@ -537,7 +537,7 @@ mod tests {
                 body.len()
             )
         });
-        let result = handle_fetch_page_text(&json!({ "url": url, "offset": 10, "maxChars": 10 }));
+        let result = handle_web_fetch(&json!({ "url": url, "offset": 10, "maxChars": 10 }));
         server.join().unwrap();
         assert!(!result.is_error, "{result:?}");
         let text = result.content[0]["text"].as_str().unwrap_or_default();
@@ -561,7 +561,7 @@ mod tests {
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            let result = handle_fetch_page_text(&args);
+            let result = handle_web_fetch(&args);
             server.join().unwrap();
             let text = result.content[0]["text"].as_str().unwrap().to_string();
             (result.is_error, text)
@@ -570,10 +570,10 @@ mod tests {
         // 읽을 수 없는 PDF는 저장 안내
         let (failed, text) = fetch("%PDF-1.7 raw".to_string(), json!({}));
         assert!(failed, "{text}");
-        assert!(text.contains("save it with download-url-to-file"), "{text}");
+        assert!(text.contains("save it with web-download"), "{text}");
         let (failed, text) = fetch(two_page_pdf("", ""), json!({}));
         assert!(failed, "{text}");
-        assert!(text.contains("save it with download-url-to-file"), "{text}");
+        assert!(text.contains("save it with web-download"), "{text}");
 
         // pdftotext 미설치 시 생략
         if text.contains("pdftotext not found") {
@@ -596,7 +596,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
                 .to_string()
         });
-        let result = handle_fetch_page_text(&json!({ "url": url, "timeoutMs": u64::MAX }));
+        let result = handle_web_fetch(&json!({ "url": url, "timeoutMs": u64::MAX }));
         server.join().unwrap();
         assert!(!result.is_error, "{result:?}");
     }
@@ -610,7 +610,7 @@ mod tests {
                 body.len()
             )
         });
-        let result = handle_fetch_page_text(&json!({ "url": url, "dump": "markdown" }));
+        let result = handle_web_fetch(&json!({ "url": url, "dump": "markdown" }));
         server.join().unwrap();
         assert!(!result.is_error, "{result:?}");
         let text = result.content[0]["text"].as_str().unwrap_or_default();
@@ -629,7 +629,7 @@ mod tests {
             .iter()
             .map(|dump| json!({ "html": html, "dump": dump, "baseUrl": "https://ex.com/" }))
             .collect();
-        let result = crate::tools::web::handle_convert_html_to_text(&json!({ "items": items }));
+        let result = crate::tools::web::handle_web_extract(&json!({ "items": items }));
         assert!(!result.is_error, "{result:?}");
         let outcomes = &result.structured.as_ref().unwrap()["results"];
         for (index, dump) in dumps.iter().enumerate() {

@@ -6,8 +6,8 @@
 //! Parses the TOML subset the file needs: `[section]`, `key = "string" | integer | bool`, `#` comments.
 //! A missing file, unreadable file, or invalid key keeps the built-in defaults (warnings go to stderr).
 //! An unset output.compress leaves the choice to the detected MCP host (core::client).
-//! `[mysql]` with host and user turns on the query-mysql-readonly tool; the password comes from password_env, password_dpapi, or password.
-//! `[redis]` and `[redis.<name>]` sections with a host turn on the run-redis-command tool (core::config::redis).
+//! `[mysql]` with host and user turns on the db-mysql tool; the password comes from password_env, password_dpapi, or password.
+//! `[redis]` and `[redis.<name>]` sections with a host turn on the db-redis tool (core::config::redis).
 //! `[web]` sets web transport (`wreq` default or `ureq`), chrome profile, proxy, identity retry, and the browser step.
 //! `[tools]` defer names tools that a schema-deferring host should load on demand.
 //!
@@ -97,9 +97,9 @@ pub struct Settings {
     // None = 호스트 기본값
     pub compress: Option<CompressMode>,
     pub max_output_bytes: Option<usize>,
-    // None = query-mysql-readonly 끔
+    // None = db-mysql 끔
     pub mysql: Option<MysqlSettings>,
-    // 비어 있으면 run-redis-command 끔
+    // 비어 있으면 db-redis 끔
     pub redis: Vec<RedisTarget>,
     pub web: WebSettings,
     // 처음부터 싣지 않을 도구 이름
@@ -266,7 +266,7 @@ pub fn parse_settings(text: &str) -> (Settings, Vec<String>) {
             ("tools", "defer") => match parse_string_list(raw_value) {
                 Some(names) => settings.deferred_tools = names,
                 None => warnings.push(format!(
-                    "line {line_no}: tools.defer must be a one-line list such as [\"show-git-revision\", \"compare-two-files\"]"
+                    "line {line_no}: tools.defer must be a one-line list such as [\"git-show\", \"fs-diff\"]"
                 )),
             },
             (name, _) if RedisSections::claims(name) => {
@@ -318,10 +318,8 @@ pub fn parse_settings(text: &str) -> (Settings, Vec<String>) {
             (_, _, Err(_)) => {
                 warnings.push("mysql.port must be between 1 and 65535".to_string());
             }
-            _ => warnings.push(
-                "mysql.host and mysql.user are required; query-mysql-readonly stays off"
-                    .to_string(),
-            ),
+            _ => warnings
+                .push("mysql.host and mysql.user are required; db-mysql stays off".to_string()),
         }
     }
     settings.redis = redis_sections.finish(&mut warnings);
@@ -368,19 +366,16 @@ mod tests {
 
     #[test]
     fn parses_deferred_tools() {
-        let text = "[tools]\ndefer = [\"show-git-revision\", 'compare-two-files',] # on demand\n";
+        let text = "[tools]\ndefer = [\"git-show\", 'fs-diff',] # on demand\n";
         let (settings, warnings) = parse_settings(text);
-        assert_eq!(
-            settings.deferred_tools,
-            ["show-git-revision", "compare-two-files"]
-        );
+        assert_eq!(settings.deferred_tools, ["git-show", "fs-diff"]);
         assert!(warnings.is_empty(), "{warnings:?}");
         let (settings, warnings) = parse_settings("[tools]\ndefer = []\n");
         assert!(settings.deferred_tools.is_empty() && warnings.is_empty());
         for broken in [
-            "\"show-git-revision\"",
-            "[show-git-revision]",
-            "[\"show-git-revision\"",
+            "\"git-show\"",
+            "[git-show]",
+            "[\"git-show\"",
             "[\"a\",,\"b\"]",
         ] {
             let (settings, warnings) = parse_settings(&format!("[tools]\ndefer = {broken}\n"));

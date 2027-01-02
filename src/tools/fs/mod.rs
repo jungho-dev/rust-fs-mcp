@@ -2,8 +2,8 @@
 //! tools::fs::mod
 //!
 //! Collection of file / directory / metadata / image / HTTP read handlers.
-//! Exposes the two edit variants replace-text-block (exact block replace) and edit-lines-by-number (1-based line range replace) together.
-//! replace-pattern-in-files (sd-style regex replace) and compare-two-files (similar unified diff) share the edit pipeline's encoding rules.
+//! Exposes the two edit variants fs-edit (exact block replace) and fs-edit-lines (1-based line range replace) together.
+//! fs-replace (sd-style regex replace) and fs-diff (similar unified diff) share the edit pipeline's encoding rules.
 //! Submodules split by tool family: read, lines, write, dir, path_ops, edit, edit_hint, replace, compare, shared.
 //!
 
@@ -19,18 +19,16 @@ mod replace;
 mod shared;
 mod write;
 
-pub use compare::handle_compare_two_files;
+pub use compare::handle_fs_diff;
 pub(crate) use convert::pdf_text;
-pub use dir::{handle_create_folder, handle_show_folder_tree};
-pub use edit::{handle_edit_lines_by_number, handle_replace_text_block};
-pub use lines::handle_read_file_lines;
+pub use dir::{handle_fs_mkdir, handle_fs_tree};
+pub use edit::{handle_fs_edit, handle_fs_edit_lines};
+pub use lines::handle_fs_lines;
 pub(crate) use path_ops::text_line_count;
-pub use path_ops::{
-    handle_copy_path, handle_delete_path_permanently, handle_get_path_info, handle_move_path,
-};
-pub use read::handle_read_whole_files;
-pub use replace::handle_replace_pattern_in_files;
-pub use write::handle_write_file;
+pub use path_ops::{handle_fs_copy, handle_fs_delete, handle_fs_info, handle_fs_move};
+pub use read::handle_fs_read;
+pub use replace::handle_fs_replace;
+pub use write::handle_fs_write;
 
 // 1. Test fixtures ------------------------------------------------------------
 #[cfg(test)]

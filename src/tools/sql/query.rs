@@ -1,7 +1,7 @@
 //! query.rs
 //! tools::sql::query
 //!
-//! query-mysql-readonly handler: one read-only statement per call against the server in the config.toml `[mysql]` section.
+//! db-mysql handler: one read-only statement per call against the server in the config.toml `[mysql]` section.
 //! Order per call: configuration check, read-only gate, limits capped by the configured values, serialized run, JSON rows.
 //!
 
@@ -19,11 +19,11 @@ use serde_json::{Value, json};
 const REPLY_RESERVE_BYTES: usize = 1_024;
 
 // 1. MySQL query tool ---------------------------------------------------------
-pub fn handle_query_mysql_readonly(args: &Value) -> RawResult {
+pub fn handle_db_mysql(args: &Value) -> RawResult {
     // 1. 설정 확인
     let Some(config) = settings().mysql.as_ref() else {
         return RawResult::error(
-            "query-mysql-readonly is not configured: add a [mysql] section with host and user (plus database and password_env or password_dpapi) to the rust-fs-mcp config.toml, then restart the server",
+            "db-mysql is not configured: add a [mysql] section with host and user (plus database and password_env or password_dpapi) to the rust-fs-mcp config.toml, then restart the server",
         );
     };
 
@@ -135,7 +135,7 @@ mod tests {
             };
             let reply = build_rows_reply(&result, mode, 0);
             assert_eq!(reply.structured.as_ref().unwrap()["rowCount"], 1);
-            let sent = probe_sent_reply("query-mysql-readonly", reply, mode);
+            let sent = probe_sent_reply("db-mysql", reply, mode);
             assert_eq!(sent, [is_cut; 2], "{length} {mode:?}");
         }
     }

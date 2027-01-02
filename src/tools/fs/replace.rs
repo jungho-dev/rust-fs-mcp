@@ -1,7 +1,7 @@
 //! replace.rs
 //! tools::fs::replace
 //!
-//! replace-pattern-in-files handler: sd-style regex, literal, and ast-grep rewrites with all-or-nothing writes.
+//! fs-replace handler: sd-style regex, literal, and ast-grep rewrites with all-or-nothing writes.
 //! Phase 1 plans every item in memory (items on one file chain in order); phase 2 encodes, then writes each file once.
 //! Keeps the file's legacy encoding, BOM, and CRLF line endings; a dryRun item turns the whole call into an encoded preview.
 //! Fancy-regex match spans stream from a kill-able worker process (core::isolate) within the item's timeout_ms.
@@ -33,7 +33,7 @@ const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 // 치환 결과 상한 (디코드 입력 최대 96 MiB)
 const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_LISTED_LINES: usize = 10;
-// 항목 시간 예산 (search-file-contents timeout_ms 기본값)
+// 항목 시간 예산 (fs-search timeout_ms 기본값)
 const DEFAULT_TIMEOUT_MS: u64 = 25_000;
 // Instant 오버플로 방지 상한 (24시간)
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
@@ -99,7 +99,7 @@ enum CommitOutcome {
 }
 
 // 2. File replace tool --------------------------------------------------------
-pub fn handle_replace_pattern_in_files(args: &Value) -> RawResult {
+pub fn handle_fs_replace(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -111,9 +111,9 @@ pub fn handle_replace_pattern_in_files(args: &Value) -> RawResult {
     let batch = run_batch(items, |_| {
         results
             .next()
-            .unwrap_or_else(|| RawResult::error("replace-pattern-in-files lost an item result"))
+            .unwrap_or_else(|| RawResult::error("fs-replace lost an item result"))
     });
-    create_batch_response("replace-pattern-in-files", batch, true)
+    create_batch_response("fs-replace", batch, true)
 }
 fn replace_items(items: &[Value]) -> Vec<RawResult> {
     let dry_run = items.iter().any(|item| bool_field(item, "dryRun", false));
@@ -555,7 +555,7 @@ fn compile_matcher(
         return Ok(compiled);
     }
 
-    // 2. search-file-contents 와 같은 rg -w 래핑 ((?x) 주석 종료 개행)
+    // 2. fs-search 와 같은 rg -w 래핑 ((?x) 주석 종료 개행)
     let wrapped = format!(r"\b{{start-half}}(?:{body})\b{{end-half}}");
     match compile_source(&wrapped, flags, crlf) {
         Err(_) if body.contains('#') => {
@@ -728,7 +728,7 @@ struct Splice<'t> {
     line_pos: usize,
     max_out: usize,
     edits: Option<Vec<DiffEditSpan>>,
-    // 줄 밖의 빈 매치 제외 (search-file-contents 는 싣지 않음)
+    // 줄 밖의 빈 매치 제외 (fs-search 는 싣지 않음)
     word_match: bool,
 }
 impl<'t> Splice<'t> {
@@ -798,7 +798,7 @@ impl<'t> Splice<'t> {
         }
         if self.out.len() > self.max_out {
             return Err(format!(
-                "the replaced text would pass the {}-byte replace-pattern-in-files limit; nothing was written",
+                "the replaced text would pass the {}-byte fs-replace limit; nothing was written",
                 self.max_out
             ));
         }
@@ -823,7 +823,7 @@ impl<'t> Splice<'t> {
         self.out.push_str(rest);
         if self.out.len() > self.max_out {
             return Err(format!(
-                "the replaced text would pass the {}-byte replace-pattern-in-files limit; nothing was written",
+                "the replaced text would pass the {}-byte fs-replace limit; nothing was written",
                 self.max_out
             ));
         }
@@ -1055,7 +1055,7 @@ fn commit_files(files: &[FileState], encoded: &[Option<Cow<'_, [u8]>>]) -> Commi
             return CommitOutcome::Aborted {
                 file: index,
                 message: format!(
-                    "{} changed on disk after it was read; nothing was written, rerun replace-pattern-in-files",
+                    "{} changed on disk after it was read; nothing was written, rerun fs-replace",
                     state.display
                 ),
             };
@@ -1197,7 +1197,7 @@ mod tests {
     use crate::core::external::ast_grep_version;
     use crate::core::isolate::{PROTOCOL_VERSION, SpanStream, write_fancy_spans};
     use crate::tools::fs::make_temp_dir;
-    use crate::tools::search::handle_search_file_contents;
+    use crate::tools::search::handle_fs_search;
 
     fn run_items(items: Value) -> Vec<RawResult> {
         replace_items(items.as_array().unwrap())
@@ -1771,7 +1771,7 @@ mod tests {
         let outcome = splice_streamed(capped, &output, &grown, 1, 65_536);
         assert_eq!(
             outcome.err().unwrap_or_default(),
-            "the replaced text would pass the 64-byte replace-pattern-in-files limit; nothing was written"
+            "the replaced text would pass the 64-byte fs-replace limit; nothing was written"
         );
     }
     #[test]
@@ -1966,7 +1966,7 @@ mod tests {
     fn handler_wraps_results_in_one_batch() {
         let dir = make_temp_dir("rust-fs-mcp-replace-handler");
         let file = write_fixture(&dir, "a.txt", b"alpha\n");
-        let response = handle_replace_pattern_in_files(&json!({
+        let response = handle_fs_replace(&json!({
             "items": [{ "file_path": file, "pattern": "al(p)ha", "replacement": "${1}" }]
         }));
         assert!(!response.is_error, "{response:?}");
@@ -2279,7 +2279,7 @@ mod tests {
 
             // 1. 검색이 싣는 줄
             std::fs::write(&file, &source).unwrap();
-            let found = handle_search_file_contents(&json!({ "items": [{
+            let found = handle_fs_search(&json!({ "items": [{
                 "path": file, "pattern": pattern, "wordMatch": true, "contextLines": 0,
                 "literal": has('F'), "ignoreCase": has('i'), "multiline": has('U')
             }] }));

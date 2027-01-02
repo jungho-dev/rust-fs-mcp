@@ -1,7 +1,7 @@
 //! inspect.rs
 //! tools::git::inspect
 //!
-//! Read-only history handlers: show-git-diff (patch / name-only / stat / check) and multi-revision show-git-revision.
+//! Read-only history handlers: git-diff (patch / name-only / stat / check) and multi-revision git-show.
 //! Option-like revisions are rejected before git sees them, and path names are read from the requested folder.
 //!
 
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 const PLAIN_DIFF: [&str; 3] = ["--no-color", "--no-ext-diff", "--no-textconv"];
 
 // 1. Diff tool ----------------------------------------------------------------
-pub fn handle_show_git_diff(args: &Value) -> RawResult {
+pub fn handle_git_diff(args: &Value) -> RawResult {
     // 선행 '-' 값은 git이 옵션(--output 등)으로 해석해 샌드박스 밖 임의 파일에 쓸 수 있어 거부.
     let source = args.get("source").and_then(Value::as_str);
     let target = args.get("target").and_then(Value::as_str);
@@ -102,7 +102,7 @@ fn run_diff_check(scope: &GitScope, command: &[String]) -> RawResult {
     RawResult::structured(text.to_string(), structured)
 }
 // 2. Show tool ----------------------------------------------------------------
-pub fn handle_show_git_revision(args: &Value) -> RawResult {
+pub fn handle_git_show(args: &Value) -> RawResult {
     let mut objects = string_array(args, "objects").unwrap_or_default();
     let from_single = objects.is_empty();
     if from_single && let Some(object) = args.get("object").and_then(Value::as_str) {
@@ -207,7 +207,7 @@ pub fn handle_show_git_revision(args: &Value) -> RawResult {
 }
 #[cfg(test)]
 mod tests {
-    use super::super::handle_commit_git_staged;
+    use super::super::handle_git_commit;
     use super::super::repo::{git_args, temp_repo};
     use super::super::scope::temp_repo_with_subfolder;
     use super::*;
@@ -220,7 +220,7 @@ mod tests {
     }
     #[test]
     fn git_diff_rejects_option_like_revision() {
-        let result = handle_show_git_diff(&json!({ "source": "--output=escape" }));
+        let result = handle_git_diff(&json!({ "source": "--output=escape" }));
         assert!(result.is_error, "{result:?}");
         let text = result.content[0]["text"].as_str().unwrap_or("");
         assert!(text.contains("must not start with '-'"), "{text}");
@@ -228,21 +228,20 @@ mod tests {
     #[test]
     fn git_show_absorbs_stat_token_from_object() {
         let dir = temp_repo("rust-fs-mcp-show-stat");
-        let commit = handle_commit_git_staged(&json!({
+        let commit = handle_git_commit(&json!({
             "path": dir.display().to_string(),
             "message": "test: create show fixture",
             "allowEmpty": true
         }));
         assert!(!commit.is_error, "{commit:?}");
-        let result = handle_show_git_revision(
-            &json!({ "path": dir.display().to_string(), "object": "HEAD --stat" }),
-        );
+        let result =
+            handle_git_show(&json!({ "path": dir.display().to_string(), "object": "HEAD --stat" }));
         assert!(!result.is_error, "{result:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn git_show_rejects_unknown_token_in_object() {
-        let result = handle_show_git_revision(&json!({ "object": "HEAD --patch" }));
+        let result = handle_git_show(&json!({ "object": "HEAD --patch" }));
         assert!(result.is_error, "{result:?}");
     }
     #[test]
@@ -257,19 +256,19 @@ mod tests {
             (":/test: spaced", "test: spaced subject"),
             ("HEAD^{/spaced subject} --stat", "1 file changed"),
         ] {
-            let shown = handle_show_git_revision(&json!({ "path": root, "object": object }));
+            let shown = handle_git_show(&json!({ "path": root, "object": object }));
             assert!(!shown.is_error, "{shown:?}");
             assert!(text_of(&shown).contains(part), "{object}: {shown:?}");
         }
         for object in ["HEAD:base.txt --patch", "HEAD HEAD~1"] {
-            let refused = handle_show_git_revision(&json!({ "path": root, "object": object }));
+            let refused = handle_git_show(&json!({ "path": root, "object": object }));
             assert!(text_of(&refused).contains("unsupported token"), "{object}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn git_show_rejects_option_like_object() {
-        let result = handle_show_git_revision(&json!({ "object": "--output=escape" }));
+        let result = handle_git_show(&json!({ "object": "--output=escape" }));
         assert!(result.is_error, "{result:?}");
         let text = result.content[0]["text"].as_str().unwrap_or("");
         assert!(text.contains("must not start with '-'"), "{text}");
@@ -283,7 +282,7 @@ mod tests {
         }
         let sub = dir.join("s").display().to_string();
         let named = |names: &[&str]| {
-            handle_show_git_diff(&json!({ "path": sub, "paths": names, "nameOnly": true }))
+            handle_git_diff(&json!({ "path": sub, "paths": names, "nameOnly": true }))
         };
         assert_eq!(text_of(&named(&["a.txt"])), "s/a.txt");
         assert_eq!(text_of(&named(&["both.txt"])), "s/both.txt");
@@ -293,8 +292,7 @@ mod tests {
 
         // 이름 없는 호출은 저장소 전체
         assert_eq!(text_of(&named(&[])).lines().count(), 4);
-        let check =
-            handle_show_git_diff(&json!({ "path": sub, "paths": ["a.txt"], "check": true }));
+        let check = handle_git_diff(&json!({ "path": sub, "paths": ["a.txt"], "check": true }));
         assert_eq!(check.structured.as_ref().unwrap()["clean"], false);
         assert!(text_of(&check).contains("s/a.txt"), "{check:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -311,7 +309,7 @@ mod tests {
         std::fs::write(dir.join("옛글.txt"), legacy("가나다\r\n천 \r\n")).unwrap();
         std::fs::write(dir.join("새글.txt"), "라마바\n").unwrap();
 
-        let diff = handle_show_git_diff(&json!({ "path": root }));
+        let diff = handle_git_diff(&json!({ "path": root }));
         for part in [
             "b/옛글.txt",
             " 가나다\r\n-처\r\n+천",
@@ -321,10 +319,10 @@ mod tests {
             assert!(text_of(&diff).contains(part), "{part}: {diff:?}");
         }
         std::fs::write(dir.join("옛글.txt"), legacy("가나다 \r\n처\r\n")).unwrap();
-        let check = handle_show_git_diff(&json!({ "path": root, "check": true }));
+        let check = handle_git_diff(&json!({ "path": root, "check": true }));
         assert!(text_of(&check).contains("+가나다"), "{check:?}");
 
-        let show = handle_show_git_revision(&json!({ "path": root, "object": "HEAD" }));
+        let show = handle_git_show(&json!({ "path": root, "object": "HEAD" }));
         for part in [
             "feat: 한글 추가",
             "b/옛글.txt",
@@ -337,14 +335,9 @@ mod tests {
             json!({ "path": root, "object": "HEAD", "filePath": "옛글.txt" }),
             json!({ "path": root, "object": "HEAD:옛글.txt" }),
         ] {
-            assert_eq!(
-                text_of(&handle_show_git_revision(&args)),
-                "가나다\r\n처",
-                "{args}"
-            );
+            assert_eq!(text_of(&handle_git_show(&args)), "가나다\r\n처", "{args}");
         }
-        let search =
-            handle_show_git_revision(&json!({ "path": root, "object": ":/한글", "stat": true }));
+        let search = handle_git_show(&json!({ "path": root, "object": ":/한글", "stat": true }));
         assert!(text_of(&search).contains("feat: 한글 추가"), "{search:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -362,7 +355,7 @@ mod tests {
         run_git(&dir, &git_args(&["add", "."])).unwrap();
         run_git(&dir, &git_args(&["commit", "-qm", "test: 천"])).unwrap();
         let show = |objects: &[&str]| {
-            let shown = handle_show_git_revision(&json!({ "path": root, "objects": objects }));
+            let shown = handle_git_show(&json!({ "path": root, "objects": objects }));
             assert!(!shown.is_error, "{shown:?}");
             text_of(&shown).to_string()
         };
@@ -391,8 +384,7 @@ mod tests {
             run_git(&dir, &args).unwrap()
         };
         let mixed = ["HEAD", "HEAD:euc.txt", "HEAD~1", "HEAD:", "HEAD:utf.txt"];
-        let shown =
-            handle_show_git_revision(&json!({ "path": root, "objects": mixed, "stat": true }));
+        let shown = handle_git_show(&json!({ "path": root, "objects": mixed, "stat": true }));
         let commits = parts(&["HEAD", "HEAD~1", "HEAD:"]);
         let at = commits[1..].find("\ncommit ").unwrap() + 1;
         let expected = format!("{}{euc}{}{utf}", &commits[..at], &commits[at..]);
@@ -430,9 +422,7 @@ mod tests {
             (vec![hash.trim()], tail.to_string()),
             (vec!["HEAD:utf.txt", hash.trim()], format!("{utf}{tail}")),
         ] {
-            let shown = handle_show_git_revision(
-                &json!({ "path": root, "objects": objects, "stat": true }),
-            );
+            let shown = handle_git_show(&json!({ "path": root, "objects": objects, "stat": true }));
             assert_eq!(text_of(&shown), text, "{objects:?}");
         }
         assert_eq!(file_note(&show(&["filed"])), format!("test: 파일\n{tail}"));
@@ -448,7 +438,7 @@ mod tests {
         assert!(ranged.contains("+한글\n+처"), "{ranged}");
 
         // 5. 없는 객체
-        let refused = handle_show_git_revision(
+        let refused = handle_git_show(
             &json!({ "path": root, "objects": ["HEAD:euc.txt", "HEAD:none.txt", "HEAD:utf.txt"] }),
         );
         assert!(refused.is_error, "{refused:?}");
@@ -468,11 +458,11 @@ mod tests {
             for shape in ["none", "stat", "nameOnly", "check"] {
                 let mut args = diff.clone();
                 args[shape] = json!(true);
-                texts.push(text_of(&handle_show_git_diff(&args)).to_string());
+                texts.push(text_of(&handle_git_diff(&args)).to_string());
             }
             for (object, stat) in [("HEAD", false), ("HEAD", true), ("HEAD:base.txt", false)] {
                 let args = json!({ "path": root, "object": object, "stat": stat });
-                texts.push(text_of(&handle_show_git_revision(&args)).to_string());
+                texts.push(text_of(&handle_git_show(&args)).to_string());
             }
             texts
         };
@@ -496,7 +486,7 @@ mod tests {
         run_git(&dir, &git_args(&["rm", "s/both.txt"])).unwrap();
         run_git(&dir, &git_args(&["commit", "-m", "test: drop"])).unwrap();
         let sub = dir.join("s").display().to_string();
-        let diff = handle_show_git_diff(&json!({
+        let diff = handle_git_diff(&json!({
             "path": sub, "source": "HEAD~1", "target": "HEAD", "paths": ["both.txt"], "nameOnly": true
         }));
         assert_eq!(text_of(&diff), "s/both.txt", "{diff:?}");
@@ -511,10 +501,10 @@ mod tests {
         for side in ["source", "target"] {
             let mut args = json!({ "path": root, "staged": true, "nameOnly": true });
             args[side] = json!("HEAD~1");
-            assert_eq!(text_of(&handle_show_git_diff(&args)), "base.txt", "{side}");
+            assert_eq!(text_of(&handle_git_diff(&args)), "base.txt", "{side}");
         }
         for (source, target) in [("HEAD~1", json!("HEAD")), ("HEAD~1..HEAD", json!(null))] {
-            let refused = handle_show_git_diff(
+            let refused = handle_git_diff(
                 &json!({ "path": root, "staged": true, "source": source, "target": target }),
             );
             assert!(refused.is_error, "{refused:?}");
@@ -526,9 +516,9 @@ mod tests {
     fn revisions_are_never_read_as_file_names() {
         let dir = temp_repo_with_subfolder("rust-fs-mcp-diff-revision");
         let root = dir.display().to_string();
-        let diff = handle_show_git_diff(&json!({ "path": root, "source": "base.txt" }));
+        let diff = handle_git_diff(&json!({ "path": root, "source": "base.txt" }));
         assert!(diff.is_error, "{diff:?}");
-        let show = handle_show_git_revision(&json!({ "path": root, "object": "base.txt" }));
+        let show = handle_git_show(&json!({ "path": root, "object": "base.txt" }));
         assert!(show.is_error, "{show:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -539,8 +529,7 @@ mod tests {
         let names: Vec<String> = (0..1500)
             .map(|index| format!("generated-file-with-a-long-name-{index:05}.txt"))
             .collect();
-        let diff =
-            handle_show_git_diff(&json!({ "path": dir.display().to_string(), "paths": names }));
+        let diff = handle_git_diff(&json!({ "path": dir.display().to_string(), "paths": names }));
         assert!(diff.is_error, "{diff:?}");
         assert!(text_of(&diff).contains("too long"), "{diff:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -551,12 +540,12 @@ mod tests {
         std::fs::write(dir.join("s/both.txt"), "sub\n").unwrap();
         run_git(&dir, &git_args(&["commit", "-am", "test: sub"])).unwrap();
         let show = |path: &Path, file: &str| {
-            handle_show_git_revision(
+            handle_git_show(
                 &json!({ "path": path.display().to_string(), "object": "HEAD", "filePath": file }),
             )
         };
         // object 를 주지 않으면 HEAD
-        let latest = handle_show_git_revision(
+        let latest = handle_git_show(
             &json!({ "path": dir.display().to_string(), "filePath": "s/both.txt" }),
         );
         assert_eq!(text_of(&latest), "sub");

@@ -58,7 +58,7 @@ pub(in crate::tools) fn readable_path(path: &str) -> Result<PathBuf, String> {
     });
     if is_url {
         return Err(format!(
-            "{path} is a URL, not a path; read it with fetch-page-text or with read-whole-files and isUrl: true, or save it with download-url-to-file"
+            "{path} is a URL, not a path; read it with web-fetch or with fs-read and isUrl: true, or save it with web-download"
         ));
     }
     ensure_path_allowed(path)
@@ -72,7 +72,7 @@ pub(in crate::tools) fn char_byte_index(text: &str, offset: usize) -> usize {
         .map(|(index, _)| index)
         .unwrap_or(text.len())
 }
-// 검색 루트가 기본 제외 대상 디렉터리 내부인지 판별(명시 탐색 의도는 존중). show-folder-tree도 공유.
+// 검색 루트가 기본 제외 대상 디렉터리 내부인지 판별(명시 탐색 의도는 존중). fs-tree도 공유.
 pub(in crate::tools) fn path_in_heavy_dir(path: &Path) -> bool {
     path.components().any(|component| {
         let text = component.as_os_str().to_string_lossy().to_ascii_lowercase();
@@ -83,7 +83,7 @@ pub(in crate::tools) fn path_in_heavy_dir(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::core::config::{plant_missing_paths, resolve_path};
-    use crate::tools::fs::handle_write_file;
+    use crate::tools::fs::handle_fs_write;
     use serde_json::json;
     use std::{env, fs, process};
 
@@ -128,7 +128,7 @@ mod tests {
             let error = readable_path(url).unwrap_err();
             assert!(
                 error.starts_with(url)
-                    && error.contains("fetch-page-text")
+                    && error.contains("web-fetch")
                     && error.contains("isUrl: true"),
                 "{error}"
             );
@@ -142,7 +142,7 @@ mod tests {
         let root = make_root("target");
         let [(created, _), (blocked, _), (payload, hint)] = plant_missing_paths(&root);
         // 본문 파일만 안내
-        let refused = handle_write_file(&json!({
+        let refused = handle_fs_write(&json!({
             "items": [{
                 "path": blocked.display().to_string(),
                 "content_path": payload.display().to_string()
@@ -155,7 +155,7 @@ mod tests {
         assert!(!blocked.exists());
 
         // 새 대상 파일은 안내 없음
-        let written = handle_write_file(&json!({
+        let written = handle_fs_write(&json!({
             "items": [{ "path": created.display().to_string(), "content": "new" }]
         }));
         let text = written.content[0]["text"].as_str().unwrap();

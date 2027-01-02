@@ -16,7 +16,7 @@ rust-fs-mcp/
 │   │   │   └── stdio_tests.rs : exit after stdin closes, array calls, and memory of large lines
 │   │   └── catalog/
 │   │       ├── mod.rs : tool catalog gateway
-│   │       └── tools.rs : tool names, titles, one description per tool, input schemas with notes on the parameters whose names mislead, published schemas without rarely sent keys, annotations, always-load set minus [tools] defer, list-processes on Windows only, run-sqlite-sql always listed, query-mysql-readonly and run-redis-command listed only when configured
+│   │       └── tools.rs : tool names, titles, one description per tool, input schemas with notes on the parameters whose names mislead, published schemas without rarely sent keys, annotations, always-load set minus [tools] defer, os-processes on Windows only, db-sqlite always listed, db-mysql and db-redis listed only when configured
 │   ├── tools/
 │   │   ├── mod.rs : tool-name dispatcher, legacy module aliases
 │   │   ├── args/
@@ -27,59 +27,59 @@ rust-fs-mcp/
 │   │   │   └── common.rs : argument readers and path rules shared by all domains
 │   │   ├── fs/
 │   │   │   ├── mod.rs : fs domain gateway, cross-handler tests
-│   │   │   ├── read.rs : read-whole-files, encodings, images (converted and downscaled through convert.rs), PDF text, isUrl reads
-│   │   │   ├── lines.rs : read-file-lines
-│   │   │   ├── write.rs : write-file, atomic commit that keeps links, permissions, attributes, and CRLF line endings, changed-on-disk check
-│   │   │   ├── dir.rs : create-folder, show-folder-tree, links shown but not entered, exclude patterns
-│   │   │   ├── path_ops.rs : copy-path, move-path with staged moves across volumes that keep read-only items, delete-path-permanently, get-path-info
-│   │   │   ├── edit.rs : replace-text-block, edit-lines-by-number, dryRun previews
+│   │   │   ├── read.rs : fs-read, encodings, images (converted and downscaled through convert.rs), PDF text, isUrl reads
+│   │   │   ├── lines.rs : fs-lines
+│   │   │   ├── write.rs : fs-write, atomic commit that keeps links, permissions, attributes, and CRLF line endings, changed-on-disk check
+│   │   │   ├── dir.rs : fs-mkdir, fs-tree, links shown but not entered, exclude patterns
+│   │   │   ├── path_ops.rs : fs-copy, fs-move with staged moves across volumes that keep read-only items, fs-delete, fs-info
+│   │   │   ├── edit.rs : fs-edit, fs-edit-lines, dryRun previews
 │   │   │   ├── edit_hint.rs : nearest-text hint and ready retry when old_string is not found
-│   │   │   ├── replace.rs : replace-pattern-in-files, sd-style regex, literal, and ast rewrites, all-or-nothing writes, edit spans for large-file diffs
-│   │   │   ├── compare.rs : compare-two-files, git-free unified diff
+│   │   │   ├── replace.rs : fs-replace, sd-style regex, literal, and ast rewrites, all-or-nothing writes, edit spans for large-file diffs
+│   │   │   ├── compare.rs : fs-diff, git-free unified diff
 │   │   │   ├── convert.rs : PDF text through pdftotext and non-web images to WebP through magick, no shell
 │   │   │   └── shared.rs : item readers, touched-path extractors, write locks per real file across servers
 │   │   ├── search/
-│   │   │   ├── mod.rs : search-file-contents handler, engine choice, output modes, totalCount in the unit of the mode, notes on what was not searched
+│   │   │   ├── mod.rs : fs-search handler, engine choice, output modes, totalCount in the unit of the mode, notes on what was not searched
 │   │   │   ├── matcher.rs : regex and fancy-regex matchers, smart-case
 │   │   │   ├── walk.rs : parallel walk in path order, grep sink for lines, file names, counts, or matched parts, budgets, count past the cut, record of skipped items
-│   │   │   ├── find.rs : find-paths-by-attributes, fd-style name, type, size, and time filters, glob reading of patterns, second look at the skipped entries when nothing matched
-│   │   │   ├── passed.rs : find-paths-by-attributes walk filter, record of the hidden and default-excluded entries it passed over
-│   │   │   ├── ast.rs : ast-grep CLI rewrite edits for replace-pattern-in-files mode "ast", lang for any extension
-│   │   │   └── tests.rs : search-file-contents end-to-end tests
+│   │   │   ├── find.rs : fs-find, fd-style name, type, size, and time filters, glob reading of patterns, second look at the skipped entries when nothing matched
+│   │   │   ├── passed.rs : fs-find walk filter, record of the hidden and default-excluded entries it passed over
+│   │   │   ├── ast.rs : ast-grep CLI rewrite edits for fs-replace mode "ast", lang for any extension
+│   │   │   └── tests.rs : fs-search end-to-end tests
 │   │   ├── git/
 │   │   │   ├── mod.rs : git domain gateway
 │   │   │   ├── repo.rs : git CLI runner, ancestor-walk toplevel resolution with rev-parse fallback, detached work trees read-only
 │   │   │   ├── scope.rs : names read from the requested folder, pathspecs, turns of calls that change one work tree
 │   │   │   ├── snapshot.rs : index listing and HEAD commit read from the git folder without a git run, git asked for every other shape
-│   │   │   ├── worktree.rs : show-git-status, stage-git-changes
-│   │   │   ├── commit.rs : commit-git-staged, amend-git-commit, message checks, messagePath without its BOM
+│   │   │   ├── worktree.rs : git-status, git-add
+│   │   │   ├── commit.rs : git-commit, git-amend, message checks, messagePath without its BOM
 │   │   │   ├── content.rs : git output that carries file contents, UTF-8 or EUC-KR/CP949 decoding per file
-│   │   │   └── inspect.rs : show-git-diff, show-git-revision
+│   │   │   └── inspect.rs : git-diff, git-show
 │   │   ├── web/
 │   │   │   ├── mod.rs : web domain gateway, shared field readers
-│   │   │   ├── search.rs : search-web, engine choice, page reads for fetchTop
-│   │   │   ├── fetch.rs : fetch-page-text, fallback and page completion, notes on nearly empty pages, cached text for offset
-│   │   │   ├── pdf.rs : text of a fetched PDF through pdftotext, from a temporary file deleted afterwards, shared with search-web and read-whole-files, removal of files a killed server left
-│   │   │   ├── extract.rs : convert-html-to-text
-│   │   │   └── download.rs : download-url-to-file, removal of temporary files a killed server left
+│   │   │   ├── search.rs : web-search, engine choice, page reads for fetchTop
+│   │   │   ├── fetch.rs : web-fetch, fallback and page completion, notes on nearly empty pages, cached text for offset
+│   │   │   ├── pdf.rs : text of a fetched PDF through pdftotext, from a temporary file deleted afterwards, shared with web-search and fs-read, removal of files a killed server left
+│   │   │   ├── extract.rs : web-extract
+│   │   │   └── download.rs : web-download, removal of temporary files a killed server left
 │   │   ├── sys/
 │   │   │   ├── mod.rs : system tool domain gateway
-│   │   │   └── proc.rs : list-processes, in-process process table through wtsapi32, name and PID filters, first line with the listed and matching counts, Windows only
+│   │   │   └── proc.rs : os-processes, in-process process table through wtsapi32, name and PID filters, first line with the listed and matching counts, Windows only
 │   │   ├── sql/
 │   │   │   ├── mod.rs : sql domain gateway
-│   │   │   ├── query.rs : query-mysql-readonly handler, row and time limits capped by the config
+│   │   │   ├── query.rs : db-mysql handler, row and time limits capped by the config
 │   │   │   ├── gate.rs : read-only statement gate, blocked functions that wait, lock, or change server state
 │   │   │   ├── session.rs : one cached connection, READ ONLY transaction, one deadline per call, KILL QUERY on timeout or cancel
 │   │   │   └── render.rs : result rows as JSON objects
 │   │   ├── sqlite/
 │   │   │   ├── mod.rs : sqlite domain gateway
-│   │   │   ├── query.rs : run-sqlite-sql handler on bundled SQLite (rusqlite, compiled from C), connection per call, interrupt watchdog for time limit and cancel, optional transaction wrap, row and time limits
+│   │   │   ├── query.rs : db-sqlite handler on bundled SQLite (rusqlite, compiled from C), connection per call, interrupt watchdog for time limit and cancel, optional transaction wrap, row and time limits
 │   │   │   ├── guard.rs : lock waits that end at the deadline or on cancel, refusal of read-only VACUUM and process-wide PRAGMA values
 │   │   │   ├── params.rs : params and namedParams binding
 │   │   │   └── render.rs : result rows as JSON objects, BLOB as hex
 │   │   └── redis/
 │   │       ├── mod.rs : redis domain gateway
-│   │       ├── command.rs : run-redis-command handler, config.toml targets only, limits capped by the target values
+│   │       ├── command.rs : db-redis handler, config.toml targets only, limits capped by the target values
 │   │       ├── gate.rs : command gate for server escape and admin changes, streaming, connection state, Lua scripting, blocking waits, MULTI pairing
 │   │       ├── session.rs : serialized runs, one idle connection per target, PING before reuse, idle reaper
 │   │       └── render.rs : replies as one JSON line per command
@@ -155,7 +155,7 @@ rust-fs-mcp/
 │   ├── isolation.rs : runaway fancy-regex kill and worker crash checks against the real binary
 │   ├── process_cleanup.rs : no process or git lock file left after a cancelled call, a closed stdin, or a killed server
 │   ├── web_runtime.rs : web tools of the real binary against loopback servers, profile headers, SSRF rejection, unreadable and login pages, failed downloads
-│   ├── sqlite_query.rs : run-sqlite-sql against real database files, transactions, lock waits, cancel, read-only and row limits
+│   ├── sqlite_query.rs : db-sqlite against real database files, transactions, lock waits, cancel, read-only and row limits
 │   ├── performance.rs : ignored local timing workload
 │   ├── support/disk_watch.rs : disk counterpart of stopwatch.rs, measures how long the disk held a file step up
 │   └── fixtures/web-search/ : saved Yandex and Seznam result pages for the parser tests

@@ -1,7 +1,7 @@
 //! download.rs
 //! tools::web::download
 //!
-//! download-url-to-file handler: sandboxed URL -> file streaming through a same-directory temp file.
+//! web-download handler: sandboxed URL -> file streaming through a same-directory temp file.
 //! Only a complete 2xx body is published; every other outcome leaves the destination untouched.
 //!
 
@@ -35,8 +35,8 @@ static SWEPT_DIRS: Mutex<BTreeMap<SweepKey, Instant>> = Mutex::new(BTreeMap::new
 // 고아 판정 나이 겸 디렉터리별 정리 간격
 pub(super) const ORPHAN_AGE: Duration = Duration::from_secs(600);
 
-// 1. download-url-to-file (sandboxed URL -> file) -----------------------------
-pub fn handle_download_url_to_file(args: &Value) -> RawResult {
+// 1. web-download (sandboxed URL -> file) -------------------------------------
+pub fn handle_web_download(args: &Value) -> RawResult {
     let Some(items) = args.get("items").and_then(Value::as_array) else {
         return RawResult::error(
             "items must be an array; wrap a single operation as items:[{...}]",
@@ -56,7 +56,7 @@ pub fn handle_download_url_to_file(args: &Value) -> RawResult {
     } else {
         run_batch(items, |item| download_one(item, &opts, allow_private))
     };
-    create_batch_response("download-url-to-file", results, true)
+    create_batch_response("web-download", results, true)
 }
 
 fn download_one(item: &Value, base_opts: &FetchOptions, allow_private: bool) -> RawResult {
@@ -293,8 +293,7 @@ mod tests {
             item.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            let answer =
-                handle_download_url_to_file(&json!({ "items": [item], "timeoutMs": 3000 }));
+            let answer = handle_web_download(&json!({ "items": [item], "timeoutMs": 3000 }));
             if let Some((_, server)) = served {
                 server.join().unwrap();
             }
@@ -325,8 +324,7 @@ mod tests {
     }
     #[test]
     fn download_requires_url_and_path() {
-        let result =
-            handle_download_url_to_file(&json!({ "items": [{ "url": "https://example.com/" }] }));
+        let result = handle_web_download(&json!({ "items": [{ "url": "https://example.com/" }] }));
         assert!(result.is_error);
     }
     #[test]
@@ -335,7 +333,7 @@ mod tests {
         let target = dir.join("data.txt");
         fs::write(&target, "old").unwrap();
         let (url, server) = serve_text_body("new body");
-        let result = handle_download_url_to_file(&json!({
+        let result = handle_web_download(&json!({
             "items": [{ "url": url, "path": target.display().to_string(), "overwrite": true }]
         }));
         server.join().unwrap();
@@ -351,7 +349,7 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("keep.txt"), "keep").unwrap();
         let (url, server) = serve_text_body("new body");
-        let result = handle_download_url_to_file(&json!({
+        let result = handle_web_download(&json!({
             "items": [{ "url": url, "path": target.display().to_string(), "overwrite": true }]
         }));
         server.join().unwrap();
@@ -376,7 +374,7 @@ mod tests {
             .open(&target)
             .unwrap();
         let (url, server) = serve_text_body("new body");
-        let result = handle_download_url_to_file(&json!({
+        let result = handle_web_download(&json!({
             "items": [{ "url": url, "path": target.display().to_string(), "overwrite": true }]
         }));
         server.join().unwrap();
@@ -392,7 +390,7 @@ mod tests {
         let target = dir.join("data.txt").display().to_string();
         let (first_url, first_server) = serve_text_body("first");
         let (second_url, second_server) = serve_text_body("second");
-        let result = handle_download_url_to_file(&json!({
+        let result = handle_web_download(&json!({
             "items": [
                 { "url": first_url, "path": target },
                 { "url": second_url, "path": target }
@@ -424,7 +422,7 @@ mod tests {
             fs::write(&late_target, "external").unwrap();
             "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nnew".to_string()
         });
-        let result = handle_download_url_to_file(&json!({
+        let result = handle_web_download(&json!({
             "items": [{ "url": url, "path": target.display().to_string() }]
         }));
         server.join().unwrap();

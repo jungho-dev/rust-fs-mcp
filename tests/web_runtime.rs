@@ -1,7 +1,7 @@
 //! web_runtime.rs
 //!
-//! End-to-end stdio server checks for the web tools: loopback fetch-page-text, download-url-to-file,
-//! read-whole-files isUrl, default Chrome149 profile headers, bare-403 identity retry, SSRF rejection,
+//! End-to-end stdio server checks for the web tools: loopback web-fetch, web-download,
+//! fs-read isUrl, default Chrome149 profile headers, bare-403 identity retry, SSRF rejection,
 //! invalid search engine, the [web] transport="ureq" config fallback, and the rule that an error,
 //! empty, garbled, late, or cancelled response is never reported as a success.
 //!
@@ -336,11 +336,7 @@ fn web_fetch_reads_loopback_response() {
     );
     let mut mcp = Server::start();
     let started = Instant::now();
-    let response = mcp.call(
-        "fetch-page-text",
-        json!({ "url": url, "dump": "text" }),
-        WAIT,
-    );
+    let response = mcp.call("web-fetch", json!({ "url": url, "dump": "text" }), WAIT);
     let elapsed = started.elapsed();
     let requests = server.join().unwrap();
     println!("LOOPBACK_WEB_FETCH_MS={}", elapsed.as_millis());
@@ -367,7 +363,7 @@ fn download_to_file_writes_loopback_response() {
     let mut mcp = Server::start();
     let started = Instant::now();
     let response = mcp.call(
-        "download-url-to-file",
+        "web-download",
         json!({ "items": [{ "url": url, "path": destination.display().to_string() }] }),
         WAIT,
     );
@@ -394,7 +390,7 @@ fn file_read_isurl_reads_loopback_response() {
     let mut mcp = Server::start();
     let started = Instant::now();
     let response = mcp.call(
-        "read-whole-files",
+        "fs-read",
         json!({ "items": [{ "path": url, "isUrl": true }] }),
         WAIT,
     );
@@ -421,11 +417,7 @@ fn default_transport_sends_chrome149_profile_headers() {
         }],
     );
     let mut mcp = Server::start();
-    let response = mcp.call(
-        "fetch-page-text",
-        json!({ "url": url, "dump": "text" }),
-        WAIT,
-    );
+    let response = mcp.call("web-fetch", json!({ "url": url, "dump": "text" }), WAIT);
     let requests = server.join().unwrap();
     assert!(!is_error(&response), "{response}");
     assert_eq!(requests.len(), 1);
@@ -482,7 +474,7 @@ fn bare_403_retries_once_with_alternate_profile() {
     );
     let mut mcp = Server::start();
     let response = mcp.call(
-        "fetch-page-text",
+        "web-fetch",
         json!({ "url": url, "dump": "text", "fallback": false }),
         WAIT,
     );
@@ -517,7 +509,7 @@ fn bare_403_retries_once_with_alternate_profile() {
 fn private_addresses_are_rejected() {
     let mut mcp = Server::start();
     let direct = mcp.call(
-        "fetch-page-text",
+        "web-fetch",
         json!({ "url": "http://169.254.169.254/latest/meta-data/", "fallback": false }),
         WAIT,
     );
@@ -535,7 +527,7 @@ fn private_addresses_are_rejected() {
         }],
     );
     let redirected = mcp.call(
-        "fetch-page-text",
+        "web-fetch",
         json!({ "url": redirect_url, "fallback": false }),
         WAIT,
     );
@@ -549,7 +541,7 @@ fn private_addresses_are_rejected() {
     assert_eq!(requests.len(), 1, "{requests:?}");
 
     let is_url = mcp.call(
-        "read-whole-files",
+        "fs-read",
         json!({ "items": [{ "path": "http://192.168.1.1/private", "isUrl": true }] }),
         WAIT,
     );
@@ -563,7 +555,7 @@ fn private_addresses_are_rejected() {
     let dir = TempDir::new("blocked-download");
     let destination = dir.path().join("blocked.bin");
     let download = mcp.call(
-        "download-url-to-file",
+        "web-download",
         json!({ "items": [{ "url": "http://10.0.0.1/file", "path": destination.display().to_string() }] }),
         WAIT,
     );
@@ -586,11 +578,7 @@ fn direct_differential_url_is_rejected_before_connecting() {
         format!("http://{addr}\\@example.com/"),
         format!("http://{addr}/a b"),
     ] {
-        let response = mcp.call(
-            "fetch-page-text",
-            json!({ "url": url, "fallback": false }),
-            WAIT,
-        );
+        let response = mcp.call("web-fetch", json!({ "url": url, "fallback": false }), WAIT);
         assert!(is_error(&response), "{url}: {response}");
         let text = result_text(&response);
         assert!(text.contains("Invalid URL"), "{url}: {text}");
@@ -605,11 +593,7 @@ fn redirect_differential_url_is_rejected_before_connecting() {
     let location = format!("http://127.0.0.1:{target_port}\\@example.com/");
     let (url, server) = serve_loopback(1, vec![Reply::Redirect { location }]);
     let mut mcp = Server::start();
-    let response = mcp.call(
-        "fetch-page-text",
-        json!({ "url": url, "fallback": false }),
-        WAIT,
-    );
+    let response = mcp.call("web-fetch", json!({ "url": url, "fallback": false }), WAIT);
     let requests = server.join().unwrap();
     assert!(is_error(&response), "{response}");
     let text = result_text(&response);
@@ -637,7 +621,7 @@ fn mixed_case_localhost_loopback_still_works() {
     let localhost_url = format!("http://LOCALHOST:{port}/ok");
     let mut mcp = Server::start();
     let response = mcp.call(
-        "fetch-page-text",
+        "web-fetch",
         json!({ "url": localhost_url, "dump": "text" }),
         WAIT,
     );
@@ -658,7 +642,7 @@ fn mixed_case_localhost_loopback_still_works() {
 fn invalid_search_engine_is_rejected() {
     let mut mcp = Server::start();
     let invalid = mcp.call(
-        "search-web",
+        "web-search",
         json!({ "query": "rust programming language", "engine": "altavista" }),
         WAIT,
     );
@@ -684,11 +668,7 @@ fn ureq_config_transport_falls_back_to_legacy_client() {
         }],
     );
     let mut mcp = Server::start_with_config(Some(&config));
-    let response = mcp.call(
-        "fetch-page-text",
-        json!({ "url": url, "dump": "text" }),
-        WAIT,
-    );
+    let response = mcp.call("web-fetch", json!({ "url": url, "dump": "text" }), WAIT);
     let requests = server.join().unwrap();
     assert!(!is_error(&response), "{response}");
     let text = result_text(&response);
@@ -818,7 +798,7 @@ fn rejected_responses_never_replace_a_file() {
         let (url, server) = serve_loopback(1, vec![reply]);
         let (failed, text) = call_text(
             &mut mcp,
-            "download-url-to-file",
+            "web-download",
             json!({ "items": [{ "url": url, "path": target.display().to_string(), "overwrite": true }] }),
         );
         server.join().unwrap();
@@ -839,7 +819,7 @@ fn cancelled_download_leaves_the_file() {
         let mut mcp = Server::start_with_config(config);
         let id = mcp.send_request(
             "tools/call",
-            json!({ "name": "download-url-to-file", "arguments": {
+            json!({ "name": "web-download", "arguments": {
                 "items": [{ "url": server.url, "path": target.display().to_string(), "overwrite": true }]
             }}),
         );
@@ -882,7 +862,7 @@ fn timed_out_download_names_timeout_and_leaves_the_file() {
             let deadline = watch.started + Duration::from_millis(timeout_ms);
             let (failed, text) = call_text(
                 &mut mcp,
-                "download-url-to-file",
+                "web-download",
                 json!({ "timeoutMs": timeout_ms, "items": [
                     { "url": server.url, "path": target.display().to_string(), "overwrite": true }
                 ]}),
@@ -914,7 +894,7 @@ fn hard_ceiling_error_does_not_advise_a_larger_limit() {
     let mut mcp = Server::start();
     let (failed, text) = call_text(
         &mut mcp,
-        "download-url-to-file",
+        "web-download",
         json!({ "items": [{ "url": url, "path": target }] }),
     );
     server.join().unwrap();
@@ -949,7 +929,7 @@ fn abandoned_temp_files_are_swept() {
     let target = dir.path().join("new.txt").display().to_string();
     let (failed, text) = call_text(
         &mut mcp,
-        "download-url-to-file",
+        "web-download",
         json!({ "items": [{ "url": url, "path": target }] }),
     );
     server.join().unwrap();
@@ -979,7 +959,7 @@ fn proxy_variables_do_not_break_the_ureq_transport() {
             ("NO_PROXY", ""),
         ],
     );
-    let (failed, text) = call_text(&mut mcp, "fetch-page-text", json!({ "url": url }));
+    let (failed, text) = call_text(&mut mcp, "web-fetch", json!({ "url": url }));
     let requests = server.join().unwrap();
     assert!(!failed, "{text}");
     assert!(text.ends_with("direct"), "{text}");
@@ -1000,7 +980,7 @@ fn raw_utf8_location_is_followed() {
             ],
         );
         let mut mcp = Server::start_with_config(config);
-        let (failed, text) = call_text(&mut mcp, "fetch-page-text", json!({ "url": url }));
+        let (failed, text) = call_text(&mut mcp, "web-fetch", json!({ "url": url }));
         let requests = server.join().unwrap();
         assert!(!failed, "{text}");
         assert!(text.ends_with("arrived"), "{text}");
@@ -1035,7 +1015,7 @@ fn declared_and_detected_charsets_decode() {
     let mut mcp = Server::start();
     for (content_type, body) in cases {
         let (url, server) = serve_loopback(1, vec![page(content_type, &body)]);
-        let (failed, text) = call_text(&mut mcp, "fetch-page-text", json!({ "url": url }));
+        let (failed, text) = call_text(&mut mcp, "web-fetch", json!({ "url": url }));
         server.join().unwrap();
         assert!(!failed, "{content_type}: {text}");
         assert!(text.contains("한글"), "{content_type}: {text}");
@@ -1062,7 +1042,7 @@ fn web_extract_reads_legacy_files_and_rejects_unreadable_ones() {
     ] {
         let (failed, text) = call_text(
             &mut mcp,
-            "convert-html-to-text",
+            "web-extract",
             json!({ "items": [{ "path": path }] }),
         );
         assert!(!failed, "{text}");
@@ -1075,7 +1055,7 @@ fn web_extract_reads_legacy_files_and_rejects_unreadable_ones() {
     ] {
         let (failed, text) = call_text(
             &mut mcp,
-            "convert-html-to-text",
+            "web-extract",
             json!({ "items": [{ "path": path }] }),
         );
         assert!(failed, "{expected}: {text}");
@@ -1094,7 +1074,7 @@ fn dns_lookup_stays_inside_the_time_limit() {
         let watch = Stopwatch::start();
         let (failed, text) = call_text(
             &mut mcp,
-            "fetch-page-text",
+            "web-fetch",
             json!({ "url": url, "timeoutMs": 200, "fallback": false }),
         );
         let lap = watch.stop();
@@ -1108,7 +1088,7 @@ fn unreadable_pages_are_errors_with_a_next_step() {
         (
             page("application/pdf", b"%PDF-1.7\n1 0 obj"),
             "markdown",
-            "download-url-to-file",
+            "web-download",
         ),
         (
             page("application/octet-stream", b"\x00\x01\x02data"),
@@ -1137,11 +1117,7 @@ fn unreadable_pages_are_errors_with_a_next_step() {
     let mut mcp = Server::start();
     for (reply, dump, expected) in cases {
         let (url, server) = serve_loopback(1, vec![reply]);
-        let (failed, text) = call_text(
-            &mut mcp,
-            "fetch-page-text",
-            json!({ "url": url, "dump": dump }),
-        );
+        let (failed, text) = call_text(&mut mcp, "web-fetch", json!({ "url": url, "dump": dump }));
         server.join().unwrap();
         assert!(failed, "{expected}: {text}");
         assert!(text.contains(expected), "{expected}: {text}");
@@ -1150,7 +1126,7 @@ fn unreadable_pages_are_errors_with_a_next_step() {
     let (url, server) = serve_loopback(1, vec![page("text/html", b"<p>plain</p>")]);
     let (failed, text) = call_text(
         &mut mcp,
-        "fetch-page-text",
+        "web-fetch",
         json!({ "url": url, "dump": "links" }),
     );
     server.join().unwrap();
@@ -1162,17 +1138,17 @@ fn login_redirect_is_never_a_success() {
     let target = dir.path().join("saved.html").display().to_string();
     let mut mcp = Server::start();
     for (tool, key) in [
-        ("fetch-page-text", "url"),
-        ("read-whole-files", "path"),
-        ("download-url-to-file", "url"),
+        ("web-fetch", "url"),
+        ("fs-read", "path"),
+        ("web-download", "url"),
     ] {
         let login = page("text/html", b"<a href=#m>Skip to main content</a>");
         let location = "/login/?reason=closed".to_string();
         let (url, server) = serve_loopback(2, vec![Reply::Redirect { location }, login]);
         let mut item = json!({ key: format!("{url}topic") });
         match tool {
-            "read-whole-files" => item["isUrl"] = json!(true),
-            "download-url-to-file" => item["path"] = json!(target),
+            "fs-read" => item["isUrl"] = json!(true),
+            "web-download" => item["path"] = json!(target),
             _ => {}
         }
         let (failed, text) = call_text(&mut mcp, tool, json!({ "items": [item] }));
@@ -1207,8 +1183,7 @@ fn download_judges_a_login_address_by_its_page() {
             ];
             let (url, server) = serve_loopback(2, replies);
             let item = json!({ "url": format!("{url}r/2"), "path": target.display().to_string() });
-            let (failed, text) =
-                call_text(&mut mcp, "download-url-to-file", json!({ "items": [item] }));
+            let (failed, text) = call_text(&mut mcp, "web-download", json!({ "items": [item] }));
             server.join().unwrap();
             assert_eq!(!failed, is_saved, "{name}: {text}");
             assert_eq!(target.exists(), is_saved, "{name}");
@@ -1241,7 +1216,7 @@ fn nearly_empty_shell_carries_a_note_and_short_pages_do_not() {
             let (url, server) = serve_loopback(1, vec![page(content_type, body.as_bytes())]);
             let arguments =
                 json!({ "url": format!("{url}{path}"), "dump": dump, "fallback": fallback });
-            let (failed, text) = call_text(&mut mcp, "fetch-page-text", arguments);
+            let (failed, text) = call_text(&mut mcp, "web-fetch", arguments);
             server.join().unwrap();
             assert!(!failed, "{body:.40}: {text:.300}");
             assert_eq!(
@@ -1260,7 +1235,7 @@ fn gzip_bodies_are_decoded() {
     for config in [None, Some(config.as_path())] {
         let (url, server) = serve_loopback(1, vec![raw("200 OK", headers, GZIP_BODY)]);
         let mut mcp = Server::start_with_config(config);
-        let (failed, text) = call_text(&mut mcp, "fetch-page-text", json!({ "url": url }));
+        let (failed, text) = call_text(&mut mcp, "web-fetch", json!({ "url": url }));
         let requests = server.join().unwrap();
         assert!(!failed, "{text}");
         assert!(text.ends_with("gzip loopback ok"), "{text}");
@@ -1275,7 +1250,7 @@ fn undecodable_content_encoding_is_an_error() {
     let headers = "Content-Type: text/plain\r\nContent-Encoding: br\r\n";
     let (url, server) = serve_loopback(1, vec![raw("200 OK", headers, b"\x0b\x02\x80abc")]);
     let mut mcp = Server::start_with_config(Some(&config));
-    let (failed, text) = call_text(&mut mcp, "fetch-page-text", json!({ "url": url }));
+    let (failed, text) = call_text(&mut mcp, "web-fetch", json!({ "url": url }));
     server.join().unwrap();
     assert!(failed, "{text}");
     assert!(text.contains("Content-Encoding br"), "{text}");
@@ -1294,7 +1269,7 @@ fn later_offset_pages_reuse_the_rendered_page() {
     for offset in [0, 4, 8, 0] {
         let (failed, text) = call_text(
             &mut mcp,
-            "fetch-page-text",
+            "web-fetch",
             json!({ "url": url, "offset": offset, "maxChars": 4 }),
         );
         assert!(!failed, "{text}");
@@ -1321,7 +1296,7 @@ fn self_redirect_that_sets_a_cookie_is_followed() {
     );
     let (url, server) = serve_loopback(2, vec![bounce, page("text/plain", b"let in")]);
     let mut mcp = Server::start();
-    let (failed, text) = call_text(&mut mcp, "fetch-page-text", json!({ "url": url }));
+    let (failed, text) = call_text(&mut mcp, "web-fetch", json!({ "url": url }));
     let requests = server.join().unwrap();
     assert!(!failed, "{text}");
     assert!(text.ends_with("let in"), "{text}");
@@ -1341,7 +1316,7 @@ fn self_redirect_loop_with_cookies_stays_bounded() {
     let mut mcp = Server::start();
     let (failed, text) = call_text(
         &mut mcp,
-        "fetch-page-text",
+        "web-fetch",
         json!({ "url": url, "maxRedirects": 3 }),
     );
     let requests = server.join().unwrap();
@@ -1363,7 +1338,7 @@ fn public_page_cannot_redirect_to_loopback() {
     let mut mcp = Server::start_with_config(Some(&config));
     let (failed, text) = call_text(
         &mut mcp,
-        "fetch-page-text",
+        "web-fetch",
         json!({ "url": "http://8.8.8.8/", "timeoutMs": 3000 }),
     );
     let requests = server.join().unwrap();

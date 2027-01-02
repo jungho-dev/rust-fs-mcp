@@ -52,7 +52,7 @@ const ROOTED_KEYS: [&str; 7] = [
     "replacement_path",
     "pattern_path",
 ];
-// run-sqlite-sql 전용 path 별칭 (run-redis-command의 db는 자기 옵션)
+// db-sqlite 전용 path 별칭 (db-redis의 db는 자기 옵션)
 const SQLITE_PATH_KEYS: [&str; 4] = ["database", "db", "file", "db_path"];
 const MODE_FLAGS: [&str; 2] = ["append", "literal"];
 // 배치 도구의 최상위 대상 키
@@ -128,10 +128,10 @@ fn settle_args(tool_name: &str, schema: &'static Value, map: &mut Fields) -> Res
     drop_blank(map, &TARGET_LISTS, &TARGET_LISTS);
     drop_blank(map, &TARGET_LISTS, &TARGET_NAMES);
 
-    // 4. 최상위의 항목 키 분리 (delete-path-permanently 플래그는 핸들러가 항목만 읽음)
+    // 4. 최상위의 항목 키 분리 (fs-delete 플래그는 핸들러가 항목만 읽음)
     let loose_keys: Vec<&String> = item_keys
         .keys()
-        .filter(|key| own[key.as_str()].is_null() || tool_name == "delete-path-permanently")
+        .filter(|key| own[key.as_str()].is_null() || tool_name == "fs-delete")
         .filter(|key| map.contains_key(key.as_str()))
         .collect();
     let mut loose = Fields::new();
@@ -148,10 +148,7 @@ fn settle_args(tool_name: &str, schema: &'static Value, map: &mut Fields) -> Res
     let takes_paths = item_keys.contains_key("path") && !item_keys.contains_key("content");
     let fold_paths = takes_paths
         && map.get("paths").is_some_and(Value::is_array)
-        && (listed
-            || !loose.is_empty()
-            || tool_name == "delete-path-permanently"
-            || own["paths"].is_null());
+        && (listed || !loose.is_empty() || tool_name == "fs-delete" || own["paths"].is_null());
     if fold_paths && let Some(Value::Array(paths)) = map.remove("paths") {
         if paths.is_empty() {
             return Err(format!("paths is empty; send {}", example_of(schema)));
@@ -292,10 +289,7 @@ fn settle_item(
     }
 
     // 5. path 없는 검색 항목 = root 전체
-    let searches = matches!(
-        tool_name,
-        "search-file-contents" | "find-paths-by-attributes"
-    );
+    let searches = matches!(tool_name, "fs-search" | "fs-find");
     let root = item_root.as_ref().or(map.get("root"));
     if searches && root.is_some_and(|root| root != "") {
         item.entry("path").or_insert_with(|| json!("."));
@@ -358,8 +352,8 @@ fn tidy_fields(
                 "force" => rule_of("destination").is_some(),
                 _ => true,
             });
-        let db_file = tool_name == "run-sqlite-sql"
-            && SQLITE_PATH_KEYS.iter().any(|name| same_name(name, &key));
+        let db_file =
+            tool_name == "db-sqlite" && SQLITE_PATH_KEYS.iter().any(|name| same_name(name, &key));
         let target = spelled
             .or(alias.map(|(_, to)| *to))
             .or(db_file.then_some("path"));
@@ -587,7 +581,7 @@ fn settle_payloads(
         }
 
         // 4. 본문 누락 (빈 값으로 단정하면 텍스트 삭제)
-        let optional = matches!(tool_name, "compare-two-files" | "amend-git-commit");
+        let optional = matches!(tool_name, "fs-diff" | "git-amend");
         if !optional && !fields.contains_key(inline_key) {
             let strays: Vec<&str> = fields
                 .keys()
@@ -609,20 +603,20 @@ fn settle_payloads(
 
     // 5. 둘 중 하나만 쓰는 키
     let either = match tool_name {
-        "convert-html-to-text" => ["html", "path"],
-        "show-git-revision" => ["object", "objects"],
-        "compare-two-files" => ["content", "otherPath"],
+        "web-extract" => ["html", "path"],
+        "git-show" => ["object", "objects"],
+        "fs-diff" => ["content", "otherPath"],
         _ => return Ok(()),
     };
     drop_blank(fields, &either, &either);
-    // compare-two-files는 핸들러가 해당 항목만 거부
-    if tool_name != "compare-two-files" && either.iter().all(|key| fields.contains_key(*key)) {
+    // fs-diff는 핸들러가 해당 항목만 거부
+    if tool_name != "fs-diff" && either.iter().all(|key| fields.contains_key(*key)) {
         let [first, second] = either;
         return Err(format!(
             "{first} and {second} were both sent; send only one"
         ));
     }
-    if tool_name == "convert-html-to-text" && !either.iter().any(|key| fields.contains_key(*key)) {
+    if tool_name == "web-extract" && !either.iter().any(|key| fields.contains_key(*key)) {
         return Err("html is missing; send html or path".to_string());
     }
     Ok(())
@@ -701,18 +695,17 @@ mod tests {
 
     #[test]
     fn absorbs_flat_single_item_args() {
-        let listed =
-            absorb_arg_shape("show-folder-tree", json!({ "path": "C:/x", "depth": 1 })).unwrap();
+        let listed = absorb_arg_shape("fs-tree", json!({ "path": "C:/x", "depth": 1 })).unwrap();
         assert_eq!(listed["items"][0]["path"], "C:/x");
         assert_eq!(listed["items"][0]["depth"], 1);
         let written = absorb_arg_shape(
-            "write-file",
+            "fs-write",
             json!({ "file_path": "C:/x.txt", "content": "a" }),
         )
         .unwrap();
         assert_eq!(written["items"][0]["path"], "C:/x.txt");
         let edited = absorb_arg_shape(
-            "replace-text-block",
+            "fs-edit",
             json!({ "path": "C:/x.txt", "old_string": "a", "new_string": "b" }),
         )
         .unwrap();
@@ -722,13 +715,13 @@ mod tests {
     #[test]
     fn aliases_item_keys_inside_items() {
         let written = absorb_arg_shape(
-            "write-file",
+            "fs-write",
             json!({ "items": [{ "file_path": "C:/y.txt", "content": "b" }] }),
         )
         .unwrap();
         assert_eq!(written["items"][0]["path"], "C:/y.txt");
         let copied = absorb_arg_shape(
-            "copy-path",
+            "fs-copy",
             json!({ "items": [{ "from": "C:/a", "to": "C:/b" }] }),
         )
         .unwrap();
@@ -738,38 +731,32 @@ mod tests {
     #[test]
     fn promotes_single_read_path_with_range_keys() {
         let ranged = absorb_arg_shape(
-            "read-file-lines",
+            "fs-lines",
             json!({ "path": "C:/a.txt", "start_line": 3, "line_count": 2 }),
         )
         .unwrap();
         assert_eq!(ranged["items"][0]["path"], "C:/a.txt");
         assert_eq!(ranged["items"][0]["start_line"], 3);
-        let read = absorb_arg_shape("read-whole-files", json!({ "path": "C:/a.txt" })).unwrap();
+        let read = absorb_arg_shape("fs-read", json!({ "path": "C:/a.txt" })).unwrap();
         assert_eq!(read["items"][0]["path"], "C:/a.txt");
     }
     #[test]
     fn normalizes_paths_only_tools() {
-        let stat = absorb_arg_shape(
-            "get-path-info",
-            json!({ "items": [{ "path": "C:/a" }, "C:/b"] }),
-        )
-        .unwrap();
+        let stat =
+            absorb_arg_shape("fs-info", json!({ "items": [{ "path": "C:/a" }, "C:/b"] })).unwrap();
         assert_eq!(stat["paths"], json!(["C:/a", "C:/b"]));
-        let created = absorb_arg_shape("create-folder", json!({ "path": "C:/new" })).unwrap();
+        let created = absorb_arg_shape("fs-mkdir", json!({ "path": "C:/new" })).unwrap();
         assert_eq!(created["paths"], json!(["C:/new"]));
     }
     #[test]
     fn keeps_tail_lines_and_path_stat_options() {
-        let tail = absorb_arg_shape(
-            "read-file-lines",
-            json!({ "path": "C:/a.log", "tail_lines": 3 }),
-        )
-        .unwrap();
+        let tail =
+            absorb_arg_shape("fs-lines", json!({ "path": "C:/a.log", "tail_lines": 3 })).unwrap();
         assert_eq!(tail["items"][0]["path"], "C:/a.log");
         assert_eq!(tail["items"][0]["tail_lines"], 3);
         assert!(tail.get("tail_lines").is_none());
         let stat = absorb_arg_shape(
-            "get-path-info",
+            "fs-info",
             json!({ "path": "C:/a.log", "lines": true, "hash": "sha256" }),
         )
         .unwrap();
@@ -780,7 +767,7 @@ mod tests {
     #[test]
     fn single_items_object_becomes_array() {
         let shaped = absorb_arg_shape(
-            "write-file",
+            "fs-write",
             json!({ "items": { "path": "C:/z.txt", "content": "c" } }),
         )
         .unwrap();
@@ -790,14 +777,14 @@ mod tests {
     fn leaves_proper_batch_args_untouched() {
         let args =
             json!({ "items": [{ "path": "C:/a" }, { "path": "C:/b" }], "allowMissing": true });
-        let shaped = absorb_arg_shape("show-folder-tree", args.clone()).unwrap();
+        let shaped = absorb_arg_shape("fs-tree", args.clone()).unwrap();
         assert_eq!(shaped, args);
     }
     #[test]
     fn path_remove_accepts_simple_paths_array() {
-        // get-path-info/create-folder 처럼 단순 paths 배열을 받아 items 로 승격하고 공유 플래그를 접어 넣는다.
+        // fs-info/fs-mkdir 처럼 단순 paths 배열을 받아 items 로 승격하고 공유 플래그를 접어 넣는다.
         let shaped = absorb_arg_shape(
-            "delete-path-permanently",
+            "fs-delete",
             json!({ "paths": ["C:/a", "C:/b"], "recursive": true }),
         )
         .unwrap();
@@ -811,45 +798,38 @@ mod tests {
     #[test]
     fn coerces_json_string_encoded_arrays() {
         // 에이전트가 배열을 JSON 문자열로 보내도(스키마 오용 실패 재현) 파싱해 정상 shape 로 흡수한다.
-        let removed = absorb_arg_shape(
-            "delete-path-permanently",
-            json!({ "paths": "[\"C:/a\", \"C:/b\"]" }),
-        )
-        .unwrap();
+        let removed =
+            absorb_arg_shape("fs-delete", json!({ "paths": "[\"C:/a\", \"C:/b\"]" })).unwrap();
         assert_eq!(removed["items"][0]["path"], "C:/a");
         assert_eq!(removed["items"][1]["path"], "C:/b");
-        let stat = absorb_arg_shape("get-path-info", json!({ "paths": "[\"C:/x\"]" })).unwrap();
+        let stat = absorb_arg_shape("fs-info", json!({ "paths": "[\"C:/x\"]" })).unwrap();
         assert_eq!(stat["paths"][0], "C:/x");
     }
     #[test]
     fn wraps_flat_calls_for_integrated_tools() {
         let replaced = absorb_arg_shape(
-            "replace-pattern-in-files",
+            "fs-replace",
             json!({ "path": "C:/a.rs", "pattern": "a", "replacement": "b", "expected_replacements": 2 }),
         ).unwrap();
         assert_eq!(replaced["items"][0]["file_path"], "C:/a.rs");
         assert_eq!(replaced["items"][0]["expectedReplacements"], 2);
-        let found = absorb_arg_shape(
-            "find-paths-by-attributes",
-            json!({ "path": "C:/r", "glob": "*.rs" }),
-        )
-        .unwrap();
+        let found = absorb_arg_shape("fs-find", json!({ "path": "C:/r", "glob": "*.rs" })).unwrap();
         assert_eq!(found["items"][0]["glob"], "*.rs");
         let diffed = absorb_arg_shape(
-            "compare-two-files",
+            "fs-diff",
             json!({ "file_path": "C:/a", "other_path": "C:/b" }),
         )
         .unwrap();
         assert_eq!(diffed["items"][0]["path"], "C:/a");
         assert_eq!(diffed["items"][0]["otherPath"], "C:/b");
         let previewed = absorb_arg_shape(
-            "replace-text-block",
+            "fs-edit",
             json!({ "path": "C:/x", "old_string": "a", "new_string": "b", "dryRun": true }),
         )
         .unwrap();
         assert_eq!(previewed["items"][0]["dryRun"], true);
         let snake = absorb_arg_shape(
-            "edit-lines-by-number",
+            "fs-edit-lines",
             json!({ "items": [{ "file_path": "C:/x", "start_line": 1, "replacement": "a", "dry_run": true }] }),
         )
         .unwrap();
@@ -858,7 +838,7 @@ mod tests {
     }
     #[test]
     fn a_lone_pattern_or_number_becomes_a_list() {
-        for tool in ["find-paths-by-attributes", "search-file-contents"] {
+        for tool in ["fs-find", "fs-search"] {
             let sent = json!({ "path": "C:/a", "pattern": "x", "excludePatterns": "*.{js,ts}" });
             let shaped = absorb_arg_shape(tool, sent).unwrap();
             assert_eq!(
@@ -882,9 +862,9 @@ mod tests {
             );
         }
         if cfg!(windows) {
-            let shaped = absorb_arg_shape("list-processes", json!({ "pids": "4" })).unwrap();
+            let shaped = absorb_arg_shape("os-processes", json!({ "pids": "4" })).unwrap();
             assert_eq!(shaped["pids"], json!([4]));
-            let refused = absorb_arg_shape("list-processes", json!({ "pids": "x" })).unwrap_err();
+            let refused = absorb_arg_shape("os-processes", json!({ "pids": "x" })).unwrap_err();
             assert!(refused.contains("such as [1]"), "{refused}");
         }
     }
@@ -895,7 +875,7 @@ mod tests {
             sent.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            absorb_arg_shape("read-file-lines", sent)
+            absorb_arg_shape("fs-lines", sent)
         };
         let shaped = window(json!({ "startLine": 3, "endLine": 5 })).unwrap();
         assert_eq!(shaped["items"][0]["start_line"], 3);
@@ -919,26 +899,25 @@ mod tests {
     #[test]
     fn a_missing_body_names_the_keys_sent_instead() {
         let sent = json!({ "path": "C:/a.txt", "old_text": "a", "new_text": "b" });
-        let refused = absorb_arg_shape("replace-text-block", sent).unwrap_err();
+        let refused = absorb_arg_shape("fs-edit", sent).unwrap_err();
         assert!(
-            refused.contains("(replace-text-block has no new_text, old_text)"),
+            refused.contains("(fs-edit has no new_text, old_text)"),
             "{refused}"
         );
-        let plain = absorb_arg_shape("write-file", json!({ "path": "C:/a.txt" })).unwrap_err();
+        let plain = absorb_arg_shape("fs-write", json!({ "path": "C:/a.txt" })).unwrap_err();
         assert!(plain.contains("content is missing; send"), "{plain}");
     }
     #[test]
     fn refuses_broken_json_paths() {
         // [ 로 시작하는 깨진 JSON은 경로 하나로 추측하지 않고 오류를 낸다.
-        let broken =
-            absorb_arg_shape("get-path-info", json!({ "paths": "[\"C:/a\"" })).unwrap_err();
+        let broken = absorb_arg_shape("fs-info", json!({ "paths": "[\"C:/a\"" })).unwrap_err();
         assert!(broken.contains("not valid JSON"), "{broken}");
     }
     #[test]
     fn promotes_stringified_scalars_by_schema_type() {
         // 1. 불리언, 숫자
         let found = absorb_arg_shape(
-            "find-paths-by-attributes",
+            "fs-find",
             json!({ "items": [{ "path": "C:/a", "lines": "true", "maxResults": "10", "timeout_ms": 1500.5 }] }),
         )
         .unwrap();
@@ -948,14 +927,11 @@ mod tests {
         assert_eq!(item["timeout_ms"], 1501);
 
         // 2. 숫자처럼 보이는 글자는 그대로
-        let shown = absorb_arg_shape(
-            "show-git-revision",
-            json!({ "path": "C:/r", "object": "123456" }),
-        );
+        let shown = absorb_arg_shape("git-show", json!({ "path": "C:/r", "object": "123456" }));
         assert_eq!(shown.unwrap()["object"], "123456");
         for (key, value) in [("maxResults", "10x"), ("lines", "yes")] {
             let args = json!({ "path": "C:/a", key: value });
-            let refused = absorb_arg_shape("find-paths-by-attributes", args).unwrap_err();
+            let refused = absorb_arg_shape("fs-find", args).unwrap_err();
             assert!(
                 refused.contains(key) && refused.contains(value),
                 "{refused}"
@@ -966,21 +942,21 @@ mod tests {
     fn keeps_redis_argv_shapes() {
         let flat = json!({ "commands": ["LRANGE", "list", 0, -1] });
         let expected = json!([["LRANGE", "list", "0", "-1"]]);
-        let shaped = absorb_arg_shape("run-redis-command", flat).unwrap();
+        let shaped = absorb_arg_shape("db-redis", flat).unwrap();
         assert_eq!(shaped["commands"], expected);
         let text = json!({ "commands": "[[\"LRANGE\",\"list\",0,-1]]" });
-        let shaped = absorb_arg_shape("run-redis-command", text).unwrap();
+        let shaped = absorb_arg_shape("db-redis", text).unwrap();
         assert_eq!(shaped["commands"], expected);
     }
     #[test]
     fn options_beside_items_reach_every_item() {
         let args = json!({ "items": ["C:/a", { "path": "C:/b" }], "recursive": "true" });
-        let shaped = absorb_arg_shape("delete-path-permanently", args).unwrap();
+        let shaped = absorb_arg_shape("fs-delete", args).unwrap();
         let flags: Vec<&Value> = (0..2).map(|at| &shaped["items"][at]["recursive"]).collect();
         assert_eq!(flags, [true, true]);
         assert!(shaped.get("recursive").is_none());
         let args = json!({ "paths": ["C:/a"], "items": [{ "path": "C:/b", "force": false }], "force": true });
-        let refused = absorb_arg_shape("delete-path-permanently", args).unwrap_err();
+        let refused = absorb_arg_shape("fs-delete", args).unwrap_err();
         assert!(refused.contains("items[1].force differs"), "{refused}");
     }
     #[test]
@@ -992,7 +968,7 @@ mod tests {
         ];
         for (key, flag) in flags {
             let args = json!({ "source": "C:/a", "destination": "C:/b", key: flag });
-            let shaped = absorb_arg_shape("move-path", args).unwrap();
+            let shaped = absorb_arg_shape("fs-move", args).unwrap();
             let expected = json!([{ "source": "C:/a", "destination": "C:/b", "force": true }]);
             assert_eq!(shaped, json!({ "items": expected }), "{key}");
         }
@@ -1001,37 +977,37 @@ mod tests {
     fn refuses_calls_with_two_readings() {
         let calls = [
             (
-                "find-paths-by-attributes",
+                "fs-find",
                 json!({ "path": "C:/a", "maxDepth": 1, "max_depth": 2 }),
                 "maxDepth",
             ),
             (
-                "copy-path",
+                "fs-copy",
                 json!({ "from": "a", "source": "b", "to": "c" }),
                 "source",
             ),
             (
-                "delete-path-permanently",
+                "fs-delete",
                 json!({ "path": "C:/a", "overwrite": true }),
                 "overwrite",
             ),
             (
-                "write-file",
+                "fs-write",
                 json!({ "paths": ["C:/a", "C:/b"], "content": "x" }),
                 "paths",
             ),
             (
-                "show-git-diff",
+                "git-diff",
                 json!({ "path": "C:/r", "file_path": "a.rs" }),
                 "file_path",
             ),
             (
-                "convert-html-to-text",
+                "web-extract",
                 json!({ "html": "<p>", "path": "C:/a.html" }),
                 "only one",
             ),
             (
-                "read-file-lines",
+                "fs-lines",
                 json!({ "path": "C:/a", "start_line": 9, "end_line": 3 }),
                 "end_line",
             ),
@@ -1048,92 +1024,92 @@ mod tests {
         // (도구, 호출, 정리된 호출)
         let calls = [
             (
-                "read-whole-files",
+                "fs-read",
                 json!({ "paths": [], "items": item }),
                 json!({ "items": item }),
             ),
             (
-                "read-whole-files",
+                "fs-read",
                 json!({ "paths": ["C:/a"], "items": [] }),
                 json!({ "paths": ["C:/a"] }),
             ),
             (
-                "read-whole-files",
+                "fs-read",
                 json!({ "path": "C:/a", "paths": "[]", "items": "" }),
                 json!({ "items": item }),
             ),
             (
-                "read-whole-files",
+                "fs-read",
                 json!({ "path": "", "items": item }),
                 json!({ "items": item }),
             ),
             (
-                "read-file-lines",
+                "fs-lines",
                 json!({ "paths": [], "items": item }),
                 json!({ "items": item }),
             ),
             (
-                "get-path-info",
+                "fs-info",
                 json!({ "paths": ["C:/a"], "items": [] }),
                 json!({ "paths": ["C:/a"] }),
             ),
             (
-                "get-path-info",
+                "fs-info",
                 json!({ "paths": [], "items": item }),
                 json!({ "paths": ["C:/a"] }),
             ),
             (
-                "delete-path-permanently",
+                "fs-delete",
                 json!({ "paths": [], "items": item }),
                 json!({ "items": item }),
             ),
             (
-                "delete-path-permanently",
+                "fs-delete",
                 json!({ "paths": ["C:/a"], "items": [] }),
                 json!({ "items": item }),
             ),
             (
-                "fetch-page-text",
+                "web-fetch",
                 json!({ "url": "https://a.test", "items": [] }),
                 json!({ "url": "https://a.test" }),
             ),
             (
-                "fetch-page-text",
+                "web-fetch",
                 json!({ "url": "", "items": page }),
                 json!({ "items": page }),
             ),
             (
-                "search-web",
+                "web-search",
                 json!({ "query": "x", "queries": [], "items": [] }),
                 json!({ "query": "x" }),
             ),
             (
-                "search-web",
+                "web-search",
                 json!({ "query": "", "queries": ["x"], "items": [] }),
                 json!({ "queries": ["x"] }),
             ),
             (
-                "convert-html-to-text",
+                "web-extract",
                 json!({ "path": "C:/a", "html": "" }),
                 json!({ "items": item }),
             ),
             (
-                "convert-html-to-text",
+                "web-extract",
                 json!({ "items": [{ "html": "<p>", "path": "" }] }),
                 json!({ "items": [{ "html": "<p>" }] }),
             ),
             (
-                "show-git-revision",
+                "git-show",
                 json!({ "path": "C:/r", "object": "HEAD", "objects": [] }),
                 json!({ "path": "C:/r", "object": "HEAD" }),
             ),
             (
-                "show-git-revision",
+                "git-show",
                 json!({ "path": "C:/r", "object": "", "objects": ["HEAD"] }),
                 json!({ "path": "C:/r", "objects": ["HEAD"] }),
             ),
             (
-                "compare-two-files",
+                "fs-diff",
                 json!({ "path": "C:/a", "otherPath": "C:/b", "content": "" }),
                 json!({ "items": [{ "path": "C:/a", "otherPath": "C:/b" }] }),
             ),
@@ -1146,40 +1122,40 @@ mod tests {
     #[test]
     fn blank_targets_alone_are_still_refused() {
         let calls = [
-            ("read-whole-files", json!({ "paths": [] }), "paths is empty"),
+            ("fs-read", json!({ "paths": [] }), "paths is empty"),
             (
-                "read-whole-files",
+                "fs-read",
                 json!({ "paths": [], "items": [] }),
                 "paths is empty",
             ),
             (
-                "delete-path-permanently",
+                "fs-delete",
                 json!({ "paths": [], "items": [], "recursive": true }),
                 "paths is empty",
             ),
             (
-                "delete-path-permanently",
+                "fs-delete",
                 json!({ "path": "", "items": [], "recursive": true }),
                 "items is empty",
             ),
             (
-                "find-paths-by-attributes",
+                "fs-find",
                 json!({ "path": "", "glob": "*" }),
                 "path is empty",
             ),
             (
-                "download-url-to-file",
+                "web-download",
                 json!({ "url": "https://a.test", "path": "", "items": [] }),
                 "path is empty",
             ),
-            ("fetch-page-text", json!({ "items": [] }), "items is empty"),
+            ("web-fetch", json!({ "items": [] }), "items is empty"),
             (
-                "show-git-revision",
+                "git-show",
                 json!({ "path": "C:/r", "objects": [] }),
                 "objects is empty",
             ),
             (
-                "write-file",
+                "fs-write",
                 json!({ "path": "C:/a", "items": [] }),
                 "content is missing",
             ),
@@ -1193,24 +1169,21 @@ mod tests {
     fn empty_text_and_empty_choices_keep_their_meaning() {
         // 1. 빈 본문은 값
         let bodies = [
-            ("write-file", json!([{ "path": "C:/a", "content": "" }])),
+            ("fs-write", json!([{ "path": "C:/a", "content": "" }])),
             (
-                "replace-text-block",
+                "fs-edit",
                 json!([{ "file_path": "C:/a", "old_string": "x", "new_string": "" }]),
             ),
             (
-                "edit-lines-by-number",
+                "fs-edit-lines",
                 json!([{ "file_path": "C:/a", "start_line": 1, "replacement": "" }]),
             ),
             (
-                "replace-pattern-in-files",
+                "fs-replace",
                 json!([{ "file_path": "C:/a", "pattern": "x", "replacement": "" }]),
             ),
-            (
-                "compare-two-files",
-                json!([{ "path": "C:/a", "content": "" }]),
-            ),
-            ("convert-html-to-text", json!([{ "html": "" }])),
+            ("fs-diff", json!([{ "path": "C:/a", "content": "" }])),
+            ("web-extract", json!([{ "html": "" }])),
         ];
         for (tool, items) in bodies {
             let shaped = absorb_arg_shape(tool, json!({ "items": items, "paths": [] }));
@@ -1219,21 +1192,21 @@ mod tests {
 
         // 2. 빈 선택값은 미지정
         let args = json!({ "path": "C:/a", "content": "x", "mode": "", "append": true });
-        let written = absorb_arg_shape("write-file", args).unwrap();
+        let written = absorb_arg_shape("fs-write", args).unwrap();
         assert_eq!(written["items"][0]["mode"], "append");
         let args = json!({ "path": "C:/r", "object": "HEAD", "format": "" });
-        let shown = absorb_arg_shape("show-git-revision", args).unwrap();
+        let shown = absorb_arg_shape("git-show", args).unwrap();
         assert_eq!(shown, json!({ "path": "C:/r", "object": "HEAD" }));
         let args = json!({ "items": [{ "url": "https://a.test", "dump": "" }], "dump": "" });
-        let fetched = absorb_arg_shape("fetch-page-text", args).unwrap();
+        let fetched = absorb_arg_shape("web-fetch", args).unwrap();
         assert_eq!(fetched, json!({ "items": [{ "url": "https://a.test" }] }));
     }
     #[test]
     fn unwraps_one_item_for_single_call_tools() {
         let args = json!({ "items": [{ "path": "C:/a.db", "sql": "SELECT 1", "sql_path": "" }] });
-        let shaped = absorb_arg_shape("run-sqlite-sql", args).unwrap();
+        let shaped = absorb_arg_shape("db-sqlite", args).unwrap();
         assert_eq!(shaped, json!({ "path": "C:/a.db", "sql": "SELECT 1" }));
         let args = json!({ "items": [{ "name": "a" }, { "name": "b" }] });
-        assert!(absorb_arg_shape("list-processes", args).is_err());
+        assert!(absorb_arg_shape("os-processes", args).is_err());
     }
 }
